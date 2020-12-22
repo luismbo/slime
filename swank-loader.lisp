@@ -263,6 +263,7 @@ If LOAD is true, load the fasl file."
     #+sbcl swank-sbcl-exts
     swank-mrepl
     swank-trace-dialog
+    swank-trace
     swank-macrostep
     swank-quicklisp)
   "List of names for contrib modules.")

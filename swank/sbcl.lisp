@@ -1239,10 +1239,16 @@ Return a list of the form (NAME LOCATION)."
                    (sb-ext:step-condition #'sb-impl::invoke-stepper))
       (call-with-break-hook hook fun))))
 
-(defun nth-frame (index)
-  (do ((frame *sldb-stack-top* (sb-di:frame-down frame))
-       (i index (1- i)))
-      ((zerop i) frame)))
+;; HACK: experiment with accepting frame objects in addition to indices.
+;;
+;; TODO: maybe move NTH-FRAME into definterface (or keep track of frame objects
+;; returned by compute-backtrace).
+(defun nth-frame (index-or-frame)
+  (if (integerp index-or-frame)
+      (do ((frame *sldb-stack-top* (sb-di:frame-down frame))
+           (i index-or-frame (1- i)))
+          ((zerop i) frame))
+      index-or-frame))
 
 (defimplementation compute-backtrace (start end)
   "Return a list of frames starting with frame number START and

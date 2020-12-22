@@ -125,6 +125,8 @@ inspecting details of traced functions. Invoke this dialog with C-c T."
     `("Trace"
       ["Toggle trace" slime-trace-dialog-toggle-trace ,connected]
       ["Trace complex spec" slime-trace-dialog-toggle-complex-trace ,connected]
+      ["Include backtrace" slime-trace-dialog-toggle-include-backtrace
+       :active ,connected :style toggle :selected (slime-trace-dialog-include-backtrace-p)]
       ["Open Trace dialog" slime-trace-dialog (and ,connected (not ,in-dialog))]
       "--"
       [ "Refresh traces and progress" slime-trace-dialog-fetch-status ,dialog-live]
@@ -132,6 +134,15 @@ inspecting details of traced functions. Invoke this dialog with C-c T."
       [ "Clear all fetched traces" slime-trace-dialog-clear-fetched-traces ,dialog-live]
       [ "Toggle details" slime-trace-dialog-hide-details-mode ,in-dialog]
       [ "Toggle autofollow" slime-trace-dialog-autofollow-mode ,in-dialog])))
+
+(defun slime-trace-dialog-toggle-include-backtrace ()
+  "Toggle the dialog-trace include backtrace."
+  (interactive)
+  (message "%s" (slime-eval `(swank-trace-dialog::toggle-include-backtrace))))
+
+(defun slime-trace-dialog-include-backtrace-p ()
+  "Returns the dialog-trace include stack backtrace."
+  (slime-eval `(swank-trace-dialog::include-backtrace-p)))
 
 (define-minor-mode slime-trace-dialog-hide-details-mode
   "Hide details in `slime-trace-dialog-mode'"
@@ -490,9 +501,14 @@ inspecting details of traced functions. Invoke this dialog with C-c T."
                (slime-trace-dialog--go-replace-char-at pos "|")
                (goto-char pos)))))
 
+(defvar *slime-trace-dialog--tree-indent-length* 2)
+
 (defun slime-trace-dialog--make-indent (depth suffix)
-  (concat (make-string (* 3 (max 0 (1- depth))) ? )
+  (concat (make-string (* *slime-trace-dialog--tree-indent-length* depth) ? )
           (if (cl-plusp depth) suffix)))
+
+(defun slime-trace-dialog--tree-indent-hline (n)
+  (concat "`" (make-string (- n 1) ?-)))
 
 (defun slime-trace-dialog--make-collapse-button (trace)
   (slime-trace-dialog--button (if (slime-trace-dialog--trace-collapsed-p trace)
@@ -505,17 +521,16 @@ inspecting details of traced functions. Invoke this dialog with C-c T."
                                    trace
                                    button))))
 
-
 (defun slime-trace-dialog--insert-trace (trace)
   (let* ((id (slime-trace-dialog--trace-id trace))
          (parent (slime-trace-dialog--trace-parent trace))
          (has-children-p (slime-trace-dialog--trace-children-end trace))
          (indent-spec (slime-trace-dialog--make-indent
                        (slime-trace-dialog--trace-depth trace)
-                       "`--"))
+                       "`-"))
          (indent-summary (slime-trace-dialog--make-indent
                           (slime-trace-dialog--trace-depth trace)
-                          "   "))
+                          "  "))
          (autofollow-fn (slime-trace-dialog--make-autofollow-fn id))
          (id-string (slime-trace-dialog--button
                      (format "%4s" id)

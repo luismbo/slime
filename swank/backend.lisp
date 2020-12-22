@@ -1191,7 +1191,18 @@ SPEC can be:
  (:defgeneric NAME)                     ; a generic function with all methods
  (:call CALLER CALLEE)                  ; trace calls from CALLER to CALLEE.
  (:labels TOPLEVEL LOCAL)
- (:flet TOPLEVEL LOCAL) ")
+ (:flet TOPLEVEL LOCAL)")
+
+(definterface set-trace-hook (fn globally)
+  "Hook into CL:TRACE so that trace reports can be handled by FN, a function
+that takes a non-negative integer denoting tracing depth, a s-exp describing the
+function being traced, one of :enter, :exit or :non-local-exit, a frame and a
+list of arguments or return values.
+
+If FN is nil, revert back to the implementation's default trace report.
+
+If GLOBALLY is t, "
+  :unsupported)
 
 
 ;;;; Inspector

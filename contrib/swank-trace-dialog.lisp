@@ -24,13 +24,19 @@
 
 (in-package :swank-trace-dialog)
 
-(defparameter *record-backtrace* nil
+(defparameter *record-backtrace* t
   "Record a backtrace of the last 20 calls for each trace.
 
 Beware that this may have a drastic performance impact on your
 program.")
 
-(defparameter *traces-per-report* 150
+(defun include-backtrace-p ()
+  *record-backtrace*)
+
+(defun toggle-include-backtrace ()
+  (setf *record-backtrace* (not *record-backtrace*)))
+
+(defparameter *traces-per-report* 300
   "Number of traces to report to emacs in each batch.")
 
 
@@ -45,7 +51,6 @@ program.")
 
 (defclass trace-entry ()
   ((id         :reader   id-of)
-   (children   :accessor children-of :initform nil)
    (backtrace  :accessor backtrace-of :initform (when *record-backtrace*
                                                   (useful-backtrace)))
 
@@ -60,8 +65,8 @@ program.")
 
 (defmethod initialize-instance :after ((entry trace-entry) &rest initargs)
   (declare (ignore initargs))
-  (if (parent-of entry)
-      (nconc (children-of (parent-of entry)) (list entry)))
+  ;;The use of a lock seems to be a huge penalty that only makes sense
+  ;;if there are functions being traced in different threads.
   (swank/backend:call-with-lock-held
    *trace-lock*
    #'(lambda ()
@@ -260,5 +265,132 @@ program.")
     (if found
         (swank::inspect-object obj)
         (error "No object found with ~a, ~a and ~a" trace-id part-id type))))
+
+;;;;
+
+(eval-when (:compile-toplevel :load-toplevel)
+  (import (mapcar (lambda (k) (find-symbol (symbol-name k) #.(find-package :swank)))
+		  '(:emacs-inspect :lcons* :iline :lcons :inspect-list-aux))))
+
+(defmethod emacs-inspect ((te trace-entry))
+  (list*
+   (iline "Spec" (spec-of te))
+   (iline "Args" (args-of te))
+   (iline "Returns" (retlist-of te))
+   "Backtrace:"
+   (mapcan (lambda (l) (list '(:newline) (cadr l)))
+	   (backtrace-of te))))
+
+;;This is the actual patch
+
+(defun safe-princ-to-string (object)
+  (handler-case
+      (princ-to-string object)
+    (error (c)
+      (declare (ignore c))
+      "#<error printing object>")))
+
+(defun trace-depth (entry)
+  (do ((depth 0 (1+ depth))
+       (entry entry (parent-of entry)))
+      ((null entry) depth)))
+
+#+SBCL
+(defun trace-before-func (frame &rest args)
+  (let* ((spec (sb-debug::frame-call frame))
+	 (entry (make-instance 'trace-entry
+			       :spec      spec
+			       :args      args
+			       :parent    (current-trace))))
+    (setf (current-trace) entry)
+    (swank:ed-rpc '#:slime-trace-enter-emit
+		  (princ-to-string spec)
+		  (mapcar #'safe-princ-to-string args)
+		  (trace-depth entry)
+		  (swank::save-presented-object entry)
+		  (mapcar #'swank::save-presented-object args)))
+  (values)) ;;To avoid any printing
+
+#+SBCL
+(defun trace-after-func (frame &rest retlist)
+  (let* ((spec (sb-debug::frame-call frame))
+	 (entry (current-trace)))
+    (when entry
+      (setf (retlist-of entry) retlist
+	    (current-trace) (parent-of entry))
+      (swank:ed-rpc '#:slime-trace-exit-emit
+		    (princ-to-string spec)
+		    (mapcar #'safe-princ-to-string retlist)
+		    (trace-depth entry)
+		    (swank::save-presented-object entry)
+		    (mapcar #'swank::save-presented-object retlist))))
+  (values)) ;;To avoid any printing
+
+(defun useful-backtrace ()
+  (swank/backend:call-with-debugging-environment
+   #'(lambda ()
+       (loop for i from 0
+             for frame in (swank/backend:compute-backtrace 0 20)
+             collect (list i (swank::frame-to-string frame))))))
+
+(defparameter *trace-all-methods* t)
+
+(defun trace-all-methods-p ()
+  *trace-all-methods*)
+
+(defun toggle-trace-all-methods ()
+  (setf *trace-all-methods* (not *trace-all-methods*)))
+
+(defun trace-fspec&args (spec)
+  (if (consp spec)
+      (ecase (car spec)
+	((setf)
+	 (values spec (list)))
+	((:defmethod)
+	 (if *trace-all-methods*
+	     (values  (second spec) (list :methods t))
+	     (values `(method ,@(rest spec)) (list))))
+	((:defgeneric)
+	 (values (second spec) (list :methods t)))
+	((:labels :flet)
+	 (error "SBCL's trace does not support spec ~A" spec))
+	((:call)
+	 (destructuring-bind (caller callee) (cdr spec)
+	   (values callee (list :wherein (second caller))))))
+      (values spec (list))))
+
+(defparameter *extended-trace* nil)
+
+(defslimefun dialog-trace (spec)
+  (when (dialog-traced-p spec)
+    (warn "~a is apparently already traced! Untracing and retracing." spec)
+    (dialog-untrace spec))
+  (flet ((before-hook (args)
+           (setf (current-trace) (make-instance 'trace-entry
+                                   :spec      spec
+                                   :args      args
+                                   :parent    (current-trace))))
+         (after-hook (retlist)
+           (let ((trace (current-trace)))
+             (when trace
+               ;; the current trace might have been wiped away if the
+               ;; user cleared the tree in the meantime. no biggie,
+               ;; don't do anything.
+               ;;
+               (setf (retlist-of trace) retlist
+                     (current-trace) (parent-of trace))))))
+    (swank/backend:wrap spec 'trace-dialog
+                        :before #'before-hook
+                        :after #'after-hook))
+  (pushnew spec *traced-specs*)
+  (format nil "~a is now traced for trace dialog" spec))
+
+(defslimefun dialog-untrace (spec)
+  #+SBCL
+  (eval `(untrace ,spec))
+  #-SBCL
+  (swank/backend:unwrap spec 'trace-dialog)
+  (setq *traced-specs* (remove spec *traced-specs* :test #'equal))
+  (format nil "~a is now untraced for trace dialog" spec))
 
 (provide :swank-trace-dialog)

@@ -1,0 +1,247 @@
+Clone this repo/branch with:
+
+#+BEGIN_SRC sh
+  git clone "ssh://gerrit.siscog:29418/open-source/slime" -b slime-trace
+#+END_SRC
+
+Load this version of SLIME *before sc-emacs* using:
+
+#+BEGIN_SRC emacs-lisp
+  ;; For this setup to work you need this soon-to-be-submitted change:
+  ;; https://gerrit.siscog/c/dpo/sc-emacs/+/10964
+  (add-to-list 'load-path "z:/siscog/slime")
+  (require 'slime)
+  (slime-setup '(slime-fancy slime-banner slime-indentation slime-mdot-fu slime-trace))
+#+END_SRC
+
+Maybe have a quick look at the *New Features* and *Known Issues*
+sections. The other sections are disorganised.
+
+Quick test:
+
+#+BEGIN_SRC lisp
+  (load (compile-file "z:/siscog/slime/trace-test.lisp"))
+  (trace fact bar gfoo :methods t simple-flet (flet inner :in simple-flet))
+  (progn (fact 5) (bar) (gfoo 2.0d0) (simple-flet))
+#+END_SRC
+
+* New Features
+*** Improved SBCL tracing (via patch in this repo)
+    + Add hook for SLIME integration with CL:TRACE
+    + Fixed (trace foo :wherein bar) aka "trace inside"
+    + Implemented single-method tracing (trace (method foo :before (class1 class2)))
+    + Implemented tracing with flets/labels (trace (flet foo :in bar))
+    + Disabled flet/label inlining when optimization policy contains (debug 3)
+      (otherwise they can't be traced)
+    + (TODO) Detect non-local exits
+*** New slime-trace contrib intended to replace slime-trace-dialog
+***** Use plain (trace ...), (untrace ...) at the REPL if you wish
+***** Use C-c C-t for tracing functions
+      (rather than specific command for the SLIME Trace Dialog)
+***** Use C-u C-c C-t for tracing methods, labels, flets and tracing inside/within
+      + Note C-u C-c C-t on a defgeneric form will trace (:defgeneric
+        foo) which traces all methods. Alternatively use (trace foo
+        :methods t) at the REPL.
+***** Trace output is displayed automatically in Emacs as it occurs
+***** Trace tree can be partially collapsed using "TAB"
+***** RET displays details about a trace entry
+      + backtrace (with find-definition for each frame: "v")
+***** M-n and M-p jump to the next or previous trace entry and displays its details
+***** M-. jumps to the traced function definition
+***** M-RET prepares a function call in the REPL
+***** SWANK:TRACE-FORMAT similar to IDE:TRACE-FORMAT
+* Known Issues / Feedback [2/5]
+*** DONE Performance
+    Might be too slow.
+*** TODO Throttling outside the REPL thread unimplemented
+*** TODO Clearing the REPL invalidates trace buffer presentations
+*** TODO Non-local exits are not reported (SBCL bug)
+*** DONE slime-trace-pop-buffer option is unimplemented
+*** TODO M-RET behaviour in trace buffer non intuitive
+*** TODO Menus
+*** TODO trace-format save in a core will try to access a non-existing connection
+    + fallback to printing something to *trace-output* (also useful
+      when connection is lost)
+*** TODO cores compiled in SLIME really want to trace
+    + fallback to printing something to *trace-output* (e.g., when connection is lost?)
+    + restore sb-debug:*trace-report-default* on swank disconnect?
+    + would need to set it up on swank connect too instead.
+* Goals [3/3]
+*** DONE Tracing should be done using CL:TRACE or its underlying mechanism
+    + Better integration with CL:TRACE / CL:UNTRACE.
+      + EXCL:FTRACE in ACL's case.
+    + Probably only way to do things like tracing methods and labels.
+    + Probably easiest way to trace inside and the like.
+*** DONE C-c C-t should do the right thing
+    + No need to use yet another key binding to have improved tracing.
+    + Raw tracing can perhaps be moved to another binding.
+    + C-u C-c C-t or something similar should ask for options such as
+      (methods), all inside, etc.
+    + C-c C-t on labels, methods, should probably do the expected
+      thing by default.
+*** Use swank-trace:foo to not depend on a specific Lisp
+    + Integrate with CL:TRACE when possible.
+*** slime-trace-list to display and manage what's currently traced
+    + List things traced with CL:TRACE too, why not?
+*** Trace to repl by default, trace to (and pop) buffer if open
+*** Throttle runaway tracing
+    + Perhaps pause Emacs-side tracing when we can't keep up and have
+      an option to fetch the last (not the next!) x calls.
+*** DONE Support (when possible)
+    + Methods
+    + All Methods
+    + Labels
+    + Inside
+*** Find definition (à la sldb-show-source in the SLIME debugger)
+* MVP
+*** DONE implement simple TAB
+*** DONE add colors
+*** DONE copy down to repl
+*** DONE handle multiple threads
+*** DONE enable presentation shortcuts somehow
+    should be minor mode?
+*** TODO add shortcut to open trace buffer
+    (slime-selector and global shortcut?)
+*** TODO fix presentations (generalise to not be repl-only)
+*** DONE implement show all (Ctrl+TAB?)
+*** DONE implement show all within level (Shift+TAB?)
+*** DONE n/p should recenter the buffer?
+*** TODO global menu entry to open trace buffer
+*** TODO slime trace mode menu with all options
+    although it would probably also be useful in the repl, use a minor mode?
+*** CANCELLED list traced things with options
+*** STARTED add option to not pop-up the trace buffer all the time
+    default to pop-up only when creating for the first time, maybe.
+* Ideas [4/24]
+*** TODO implement :wherein (method ...) / (labels ...)
+*** DONE add trace details buffer
+*** TODO Implement SWANK:TRACE operations [1/2]
+***** Investigation / Brainstorming
+      Note: some kinds of tracing don't work with the default
+      encapsulation method (t).
+
+      => (trace (method meth (string)) :encapsulate nil)
+      => (trace bar :wherein foo :encapsulate nil)
+      (fixed in TRACE-WHEREIN-P)
+
+      Ideally, users could simply use CL:TRACE and SLIME would hook into
+      that (and introspect) similarly to what's done for the
+      debugger. Two options:
+
+      a. implement a SWANK:TRACE* operation that stores metadata and
+      injects hooks via TRACE's options (:break-before, :break-after,
+      etc)
+
+      b. implement/hack hooking into SBCL and support SBCL only at
+      first.
+
+      The big advantage of (b) is that users don't need to unlearn
+      CL:TRACE and will not be confused if they mix SWANK:TRACE* with
+      CL:TRACE.
+
+      OTOH, having trace via SLIME be fancy and (TRACE) on the REPL be
+      plain would not be completely unreasonable. (Consistent with how
+      INSPECT works which triggers the built-in inspectors, but not
+      INVOKE-DEBUGGER which triggers SLIME's inspector.)
+
+      + A TRACE outside the SLIME being picked up by SLIME might be
+	surprising for Lisps with built-in IDEs.
+
+      + Not sure we can guess what do for runtime TRACEs (not triggered
+	by SLIME, not within the REPL).
+
+      Conclusion, we probably want to support TRACE integration
+      optionally.
+
+      Implementation idea for SBCL: (setq sb-debug:*default-trace-report* {trace, nil, #'custom})
+***** TODO Get existing code working in contrib
+***** TODO Make it independent of SWANK-TRACE-DIALOG
+***** TODO Implement SWANK trace operations
+      + [ ] SWANK-TRACE: SWANK:TRACE-1 (function)
+      + [ ] SWANK-TRACE: SWANK:TRACE-N (function)
+      + [ ] SWANK:TRACEDP
+      + [ ] SWANK-TRACE: SWANK:TRACE-FORMAT (not yet)
+      + [ ] SWANK:UNTRACE-{ALL,1,N}
+      + [ ] SWANK:LIST-TRACED
+      + [ ] SWANK-TRACE: SWANK:PAUSE-TRACE (&rest fspecs)
+	- Shows specs traced via CL:TRACE with options.
+***** DONE Implement sb-debug:*default-trace-report* [3/3]
+      + [X] add variable
+      + [X] use it in ntrace.lisp
+      + [X] define protocol for custom trace reports
+*** TODO Implement slime-trace-list
+***** TODO New trace list operator
+      Allow for metadata.
+
+***** TODO New trace list CLI
+      ; # Spec                 Status
+      ; 1 method :inside foo   Traced
+      ; 2 labels ...           Inactive
+      ; 3 foo ...
+
+      Options: toggle between trace, inactive, break
+***** TODO New slime-trace-list mode thingie (see multi-magit)
+*** TODO Implement/extend SWANK trace operator
+    + break before/after
+    + print before/after
+    + all methods
+    + save extra spec info for later listing
+*** TODO Implement textual trace using new operator
+*** TODO Implement presentation trace using new operator
+*** TODO Implement redirection to trace dialog buffer
+*** TODO Implement slime-trace option using transient
+Trace spec
+  foo
+  (:method foo (string))
+  (:labels foo :in bar)
+
+Trace options
+  :break-before nil
+  :break-after nil
+  :inside bar
+  :methods nil
+
+Actions
+  t: Trace  u: Untrace  RET: Toggle  l: List
+*** TODO Detect non-local exits in TRACE
+    + Seems easy to implement via encapsulation.
+    + Not so much via breakpoints, but the non-local exits could
+      possibly be detected via DISCARD-INVALID-ENTRIES and the MEMBER
+      call in TRACE-END-BREAKPOINT-FUN.
+*** TODO test trace labels within methods
+*** TODO test trace within methods
+*** TODO test trace within labels
+*** TODO Add fallback implementation to WRAP
+    (or plain trace, which will work OK if we can redirect *trace-output*)
+*** TODO Implement trace-output redirection
+*** TODO Move trace menu to within SLIME menu
+*** TODO Display trace tree using SVG or tree-widget icons?
+(require 'svg)
+(let ((svg (svg-create 20 20)))
+  (svg-circle svg 10 10 10 :fill-color "red")
+  (insert ?\n)
+  (svg-insert-image svg))
+*** TODO Display trace tree using Unicode symbols?
+FOO
+├─ BAR
+│  └─ BAZ...
+├─ XPTO
+└─ COISO
+
+FOO
+│ X: 12  
+│ Y: 13
+├─╴BARZASDF
+│  ╷ Z: 12
+│  ├─ BAZ
+│  │  │...
+│  ╰ ...
+│ 0: 12
+╰ 1: 42  
+*** DONE Display timings
+*** DONE Segregate by threads?
+    (or make it clear which thread for each call)
+*** DONE Allow tracing of compiler macros
+*** TODO Fix re-tracing of macros (and compiler macros)
+*** TODO highlight current trace
+*** TODO display something in the modeline when there are new traces
