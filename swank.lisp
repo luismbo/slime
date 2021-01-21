@@ -1058,14 +1058,16 @@ The processing is done in the extent of the toplevel restart."
   "Send EVENT to Emacs."
   ;;(log-event "send-to-emacs: ~a" event)
   (without-slime-interrupts
-    (let ((c *emacs-connection*))
-      (etypecase c
-        (multithreaded-connection
-         (send (mconn.control-thread c) event))
-        (singlethreaded-connection
-         (dispatch-event c event)))
-      (maybe-slow-down))))
-  
+    ;; TODO: manage thread-local connection context
+    (let ((c (or *emacs-connection* (default-connection))))
+      (with-connection (c)
+        (etypecase c
+          (multithreaded-connection
+           (send (mconn.control-thread c) event))
+          (singlethreaded-connection
+           (dispatch-event c event)))
+        (maybe-slow-down)))))
+
 
 ;;;;;; Flow control
 
