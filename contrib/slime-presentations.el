@@ -297,7 +297,7 @@ presentation is complete."
   (cl-multiple-value-bind (presentation start end whole-p)
       (slime-presentation-around-or-before-point point)
     (unless presentation
-      (error "No presentation at point"))
+      (user-error "No presentation at point"))
     (cl-values presentation start end whole-p)))
 
 (cl-defun slime-for-each-presentation-in-region (from to function
@@ -355,7 +355,7 @@ Also return the start position, end position, and buffer of the presentation."
       (cl-multiple-value-bind (presentation start end)
           (slime-presentation-around-point point)
         (unless presentation
-          (error "No presentation at click"))
+          (user-error "No presentation at click"))
         (cl-values presentation start end (current-buffer))))))
 
 (defun slime-check-presentation (from to buffer presentation)
@@ -559,7 +559,7 @@ A negative argument means move backward instead."
 	  (goto-char end)))
       (let ((p (next-single-property-change (point) 'slime-repl-presentation)))
 	(unless p
-	  (error "No next presentation"))
+	  (user-error "No next presentation"))
 	(cl-multiple-value-bind (presentation start end)
 	    (slime-presentation-around-or-before-point-or-error p)
 	  (goto-char start)))))
@@ -572,7 +572,7 @@ A negative argument means move backward instead."
 	  (goto-char start)))
       (let ((p (previous-single-property-change (point) 'slime-repl-presentation)))
 	(unless p
-	  (error "No previous presentation"))
+	  (user-error "No previous presentation"))
 	(cl-multiple-value-bind (presentation start end)
 	    (slime-presentation-around-or-before-point-or-error p)
 	  (goto-char start)))))))
@@ -643,7 +643,7 @@ A negative argument means move backward instead."
         (with-current-buffer buffer
           (slime-presentation-around-point point))
       (unless presentation
-        (error "No presentation at event position"))
+        (user-error "No presentation at event position"))
       (let ((menu (slime-menu-choices-for-presentation
                    presentation buffer from to choice-to-lambda)))
         (let ((choice (x-popup-menu event menu)))
