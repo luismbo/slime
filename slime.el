@@ -1081,7 +1081,7 @@ CODING-SYSTEM a symbol for the coding system. The default is
 ENV environment variables for the subprocess (see `process-environment').
 INIT-FUNCTION function to call right after the connection is established.
 BUFFER the name of the buffer to use for the subprocess.
-NAME a symbol to describe the Lisp implementation
+NAME a symbol or string to describe the Lisp implementation.
 DIRECTORY change to this directory before starting the process.
 "
   (let ((args (list :program program :program-args program-args :buffer buffer
@@ -1883,7 +1883,9 @@ This is automatically synchronized from Lisp.")
         (when name
           (unless (string= (slime-lisp-implementation-name) name)
             (setf (slime-connection-name)
-                  (slime-generate-connection-name (symbol-name name))))))
+                  (slime-generate-connection-name (cl-etypecase name
+                                                    (symbol (symbol-name name))
+                                                    (string name)))))))
       (slime-load-contribs)
       (run-hooks 'slime-connected-hook)
       (let ((fun (plist-get args ':init-function)))
