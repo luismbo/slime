@@ -68,6 +68,10 @@ ALIST is a list of the form ((VAR . VAL) ...)."
   "See `call-with-bindings'."
   `(call-with-bindings ,alist (lambda () ,@body)))
 
+(defmacro with-lock-held (lock &body body)
+  "See `call-with-lock-held'."
+  `(call-with-lock-held ,lock (lambda () ,@body)))
+
 ;;; The `DEFSLIMEFUN' macro defines a function that Emacs can call via
 ;;; RPC.
 
