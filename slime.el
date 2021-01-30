@@ -3735,13 +3735,13 @@ function name is prompted."
 (defun slime-edit-definition-cont (xrefs name where)
   (cl-destructuring-bind (1loc file-alist) (slime-analyze-xrefs xrefs)
     (cond ((null xrefs)
-           (error "No known definition for: %s (in %s)"
-                  name (slime-current-package)))
+           (user-error "No known definition for: %s (in %s)"
+                       name (slime-current-package)))
           (1loc
            (slime-push-definition-stack)
            (slime-pop-to-location (slime-xref.location (car xrefs)) where))
           ((slime-length= xrefs 1)      ; ((:error "..."))
-           (error "%s" (cadr (slime-xref.location (car xrefs)))))
+           (user-error "%s" (cadr (slime-xref.location (car xrefs)))))
           (t
            (slime-push-definition-stack)
            (slime-show-xrefs file-alist 'definition name
@@ -3856,7 +3856,7 @@ locations."
            (message "Using tag file...")
            (slime-edit-definition-cont xrefs name nil))
           (t
-           (error "No known definition for: %s" name)))))
+           (user-error "No known definition for: %s" name)))))
 
 (defun slime-etags-to-locations (name)
   "Search for definitions matching `name' in the currently active
