@@ -55,7 +55,7 @@ The result is a string."
            (((:labels :flet) &rest _)
             (slime-read-from-minibuffer "(Un)trace local function: "
                                         (prin1-to-string spec)))
-           (t (error "Don't know how to trace the spec %S" spec))))))
+           (t (user-error "Don't know how to trace the spec %S" spec))))))
 
 (defun slime-toggle-fancy-trace (&optional using-context-p)
   "Toggle trace."
