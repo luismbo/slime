@@ -158,6 +158,16 @@ For other contexts we return the symbol at point."
                 (slime-parse-context symbol))
               symbol)))))
 
+(defun slime-parse--method ()
+  (unless (looking-at "\\s ")
+    ;; skip over method name or :method
+    (forward-sexp 1))
+  (let (qualifiers arglist)
+    (cl-loop for e = (read (current-buffer))
+	     until (listp e) do (push e qualifiers)
+	     finally (setq arglist e))
+    `(,@qualifiers ,(slime-arglist-specializers arglist))))
+
 (defun slime-parse-context (name)
   (save-excursion
     (cond ((slime-in-expression-p '(defun *))          `(:defun ,name))
@@ -167,15 +177,15 @@ For other contexts we return the symbol at point."
            ;;a setf-definition, but which?
            (backward-up-list 1)
            (slime-parse-context `(setf ,name)))
+	  ((slime-in-expression-p '(defgeneric (:method)))
+	   (let ((gf-name (save-excursion
+			    (backward-up-list 2)
+			    (forward-char)
+			    (forward-sexp)
+			    (read (current-buffer)))))
+	     `(:defmethod ,gf-name ,@(slime-parse--method))))
           ((slime-in-expression-p '(defmethod *))
-           (unless (looking-at "\\s ")
-             (forward-sexp 1)) ; skip over the methodname
-           (let (qualifiers arglist)
-             (cl-loop for e = (read (current-buffer))
-                      until (listp e) do (push e qualifiers)
-                      finally (setq arglist e))
-             `(:defmethod ,name ,@qualifiers
-                          ,(slime-arglist-specializers arglist))))
+           `(:defmethod ,name ,@(slime-parse--method)))
           ((and (symbolp name)
                 (slime-in-expression-p `(,name)))
            ;; looks like a regular call
