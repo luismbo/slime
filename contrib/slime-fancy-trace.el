@@ -23,6 +23,10 @@ The result is a string."
          (slime-dcase spec
            ((setf n)
             (slime-read-from-minibuffer "(Un)trace: " (prin1-to-string spec)))
+	   ((:defmacro n)
+            (slime-read-from-minibuffer "(Un)trace: " (prin1-to-string n)))
+	   ((:define-compiler-macro n)
+            (slime-read-from-minibuffer "(Un)trace: " (prin1-to-string spec)))
            ((:defun n)
             (slime-read-from-minibuffer "(Un)trace: " (prin1-to-string n)))
            ((:defgeneric n)
