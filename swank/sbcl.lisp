@@ -1728,8 +1728,8 @@ stack."
     (sb-thread:make-thread fn :name name))
 
   (defimplementation thread-name (thread)
-    ;; sometimes the name is not a string (e.g. NIL)
-    (sb-thread:thread-name thread))
+    (or (sb-thread:thread-name thread)
+        "anonymous thread"))
 
   (defimplementation thread-status (thread)
     #+sb-thread
