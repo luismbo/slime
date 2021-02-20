@@ -1848,44 +1848,49 @@ Return the full package-name and the string to use in the prompt."
           (ellipsis (cat (subseq string 0 width) ellipsis))
           (t (subseq string 0 width)))))
 
-(defun call/truncated-output-to-string (length function 
+(defun call/truncated-output-to-string (length single-line function
                                         &optional (ellipsis ".."))
   "Call FUNCTION with a new stream, return the output written to the stream.
-If FUNCTION tries to write more than LENGTH characters, it will be
-aborted and return immediately with the output written so far."
+If FUNCTION tries to write more than LENGTH characters or tries to write a
+newline -- when SINGLE-LINE is true --, it will be aborted and return
+immediately with the output written so far."
   (let ((buffer (make-string (+ length (length ellipsis))))
         (fill-pointer 0))
     (block buffer-full
       (flet ((write-output (string)
-               (let* ((free (- length fill-pointer))
-                      (count (min free (length string))))
+               (let* ((newline (when single-line (position #\Newline string)))
+                      (free (- length fill-pointer))
+                      (count (min free (or newline (length string)))))
                  (replace buffer string :start1 fill-pointer :end2 count)
                  (incf fill-pointer count)
-                 (when (> (length string) free)
+                 (when (or (and single-line newline)
+                           (> (length string) free))
                    (replace buffer ellipsis :start1 fill-pointer)
-                   (return-from buffer-full buffer)))))
+                   (incf fill-pointer (length ellipsis))
+                   (return-from buffer-full)))))
         (let ((stream (make-output-stream #'write-output)))
           (funcall function stream)
-          (finish-output stream)
-          (subseq buffer 0 fill-pointer))))))
+          (finish-output stream))))
+    (subseq buffer 0 fill-pointer)))
 
-(defmacro with-string-stream ((var &key length bindings)
+(defmacro with-string-stream ((var &key length single-line bindings)
                               &body body)
-  (cond ((and (not bindings) (not length))
+  (cond ((and (not bindings) (not length) (not single-line))
          `(with-output-to-string (,var) . ,body))
         ((not bindings)
-         `(call/truncated-output-to-string 
-           ,length (lambda (,var) . ,body)))
+         `(call/truncated-output-to-string
+           ,length ,single-line (lambda (,var) . ,body)))
         (t
-         `(with-bindings ,bindings 
-            (with-string-stream (,var :length ,length)
+         `(with-bindings ,bindings
+            (with-string-stream (,var :length ,length
+                                      :single-line ,single-line)
               . ,body)))))
 
 (defun to-line (object &optional width)
   "Print OBJECT to a single line. Return the string."
   (let ((width (or width 512)))
     (without-printing-errors (:object object :stream nil)
-      (with-string-stream (stream :length width)
+      (with-string-stream (stream :single-line t :length width)
         (write object :stream stream :right-margin width :lines 1)))))
 
 (defun escape-string (string stream &key length (map '((#\" . "\\\"")

@@ -1180,10 +1180,9 @@ Second, a boolean value telling whether the returned string can be cached."
         (*print-length* 10) (*print-lines* 1)
         (*print-readably* nil)
         (value (symbol-value symbol)))
-    (call/truncated-output-to-string
-     75 (lambda (s)
-          (without-printing-errors (:object value :stream s)
-            (format s "~A ~A~S" symbol *echo-area-prefix* value))))))
+    (with-string-stream (s :length 75)
+      (without-printing-errors (:object value :stream s)
+        (format s "~A ~A~S" symbol *echo-area-prefix* value)))))
 
 
 (defslimefun complete-form (raw-form)
