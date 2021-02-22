@@ -2790,7 +2790,7 @@ Each newlines and following indentation is replaced by a single space."
   (slime-create-compilation-log notes)
   (with-struct (slime-compilation-result. notes duration successp)
       slime-last-compilation-result
-    (unless successp
+    (when (or notes (not successp))
       (with-current-buffer (slime-buffer-name :compilation)
         (let ((inhibit-read-only t))
           (goto-char (point-max))
