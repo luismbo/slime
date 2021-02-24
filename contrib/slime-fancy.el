@@ -20,10 +20,10 @@
                        slime-references
                        slime-package-fu
                        slime-fontifying-fu
-                       slime-trace-dialog
+                       slime-trace
                        slime-indentation)
   (:on-load
-   (slime-trace-dialog-init)
+   (slime-trace-init)
    (slime-repl-init)
    (slime-autodoc-init)
    (slime-browse-class-init)
