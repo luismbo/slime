@@ -95,18 +95,6 @@ TARGET can be nil (regular process output) or :repl-result."
 
 (cl-defstruct slime-presentation text id)
 
-(defvar slime-presentation-syntax-table
-  (let ((table (copy-syntax-table lisp-mode-syntax-table)))
-    ;; We give < and > parenthesis syntax, so that #< ... > is treated
-    ;; as a balanced expression.  This allows to use C-M-k, C-M-SPC,
-    ;; etc. to deal with a whole presentation.  (For Lisp mode, this
-    ;; is not desirable, since we do not wish to get a mismatched
-    ;; paren highlighted everytime we type < or >.)
-    (modify-syntax-entry ?< "(>" table)
-    (modify-syntax-entry ?> ")<" table)
-    table)
-  "Syntax table for presentations.")
-
 ;; We used to use overlays here but, as the Emacs Lisp Reference Manual warns,
 ;; overlays don't scale and simple things like navigating a buffer slow down to
 ;; a crawl when there are many overlays in a buffer. Overlays were meant to
@@ -126,7 +114,10 @@ RESULT-P decides whether a face for a return value or output text is used."
                            (list 'modification-hooks '(slime-after-change-function)
                                  'insert-in-front-hooks '(slime-after-change-function)
                                  'insert-behind-hooks '(slime-after-change-function)
-                                 'syntax-table slime-presentation-syntax-table
+                                 ;; Mark presentation using the "symbol" syntax
+                                 ;; class so that it's handled as an atom by
+                                 ;; forward-sexp, kill-sexp, mark-sexp, etc.
+                                 'syntax-table '(3) ; symbol syntax class
                                  'rear-nonsticky t
                                  'slime-repl-presentation presentation
                                  'mouse-face 'slime-repl-output-mouseover-face
