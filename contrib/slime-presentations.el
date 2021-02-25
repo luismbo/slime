@@ -107,6 +107,15 @@ TARGET can be nil (regular process output) or :repl-result."
     table)
   "Syntax table for presentations.")
 
+;; We used to use overlays here but, as the Emacs Lisp Reference Manual warns,
+;; overlays don't scale and simple things like navigating a buffer slow down to
+;; a crawl when there are many overlays in a buffer. Overlays were meant to
+;; support nested presentations, which we don't really use except in the
+;; slime-presentation-streams contrib which is not enabled by default anymore
+;; and has bitrotted on SBCL. Should we want to add back support for nested
+;; presentations in the future -- bits that support nested presentations but are
+;; not related to overlays are still in place --, we should find a solution that
+;; avoids overlays.
 (defun slime-add-presentation-properties (start end id result-p)
   "Make the text between START and END a presentation with ID.
 RESULT-P decides whether a face for a return value or output text is used."
@@ -114,62 +123,38 @@ RESULT-P decides whether a face for a return value or output text is used."
          (presentation (make-slime-presentation :text text :id id)))
     (let ((inhibit-modification-hooks t))
       (add-text-properties start end
-                           `(modification-hooks (slime-after-change-function)
-                             insert-in-front-hooks (slime-after-change-function)
-                             insert-behind-hooks (slime-after-change-function)
-                             syntax-table ,slime-presentation-syntax-table
-                             rear-nonsticky t))
+                           (list 'modification-hooks '(slime-after-change-function)
+                                 'insert-in-front-hooks '(slime-after-change-function)
+                                 'insert-behind-hooks '(slime-after-change-function)
+                                 'syntax-table slime-presentation-syntax-table
+                                 'rear-nonsticky t
+                                 'slime-repl-presentation presentation
+                                 'mouse-face 'slime-repl-output-mouseover-face
+                                 'face 'slime-repl-inputed-output-face
+                                 'keymap slime-presentation-map))
       ;; Use the presentation as the key of a text property
       (cl-case (- end start)
         (0)
         (1
-         (add-text-properties start end
-                              `(slime-repl-presentation ,presentation
-                                ,presentation :start-and-end)))
+         (add-text-properties start end `(,presentation :start-and-end)))
         (t
-         (add-text-properties start (1+ start)
-                              `(slime-repl-presentation ,presentation
-                                ,presentation :start))
+         (add-text-properties start (1+ start) `(,presentation :start))
          (when (> (- end start) 2)
-           (add-text-properties (1+ start) (1- end)
-                                `(,presentation :interior)))
-         (add-text-properties (1- end) end
-                              `(slime-repl-presentation ,presentation
-                                ,presentation :end))))
-      ;; Also put an overlay for the face and the mouse-face.  This enables
-      ;; highlighting of nested presentations.  However, overlays get lost
-      ;; when we copy a presentation; their removal is also not undoable.
-      ;; In these cases the mouse-face text properties need to take over ---
-      ;; but they do not give nested highlighting.
-      (slime-ensure-presentation-overlay start end presentation))))
+           (add-text-properties (1+ start) (1- end) `(,presentation :interior)))
+         (add-text-properties (1- end) end `(,presentation :end)))))))
 
 (defvar slime-presentation-map (make-sparse-keymap))
-
-(defun slime-ensure-presentation-overlay (start end presentation)
-  (unless (cl-find presentation (overlays-at start)
-                   :key (lambda (overlay)
-                          (overlay-get overlay 'slime-repl-presentation)))
-    (let ((overlay (make-overlay start end (current-buffer) t nil)))
-      (overlay-put overlay 'slime-repl-presentation presentation)
-      (overlay-put overlay 'mouse-face 'slime-repl-output-mouseover-face)
-      (overlay-put overlay 'help-echo
-                   (if (eq major-mode 'slime-repl-mode)
-                       "mouse-2: copy to input; mouse-3: menu"
-                     "mouse-2: inspect; mouse-3: menu"))
-      (overlay-put overlay 'face 'slime-repl-inputed-output-face)
-      (overlay-put overlay 'keymap slime-presentation-map))))
 
 (defun slime-remove-presentation-properties (from to presentation)
   (let ((inhibit-read-only t))
     (remove-text-properties from to
-                            `(,presentation t syntax-table t rear-nonsticky t))
-    (when (eq (get-text-property from 'slime-repl-presentation) presentation)
-      (remove-text-properties from (1+ from) `(slime-repl-presentation t)))
-    (when (eq (get-text-property (1- to) 'slime-repl-presentation) presentation)
-      (remove-text-properties (1- to) to `(slime-repl-presentation t)))
-    (dolist (overlay (overlays-at from))
-      (when (eq (overlay-get overlay 'slime-repl-presentation) presentation)
-        (delete-overlay overlay)))))
+                            (list presentation t
+                                  'syntax-table t
+                                  'rear-nonsticky t
+                                  'slime-repl-presentation t
+                                  'mouse-face t
+                                  'face t
+                                  'keymap t))))
 
 (defun slime-insert-presentation (string output-id &optional rectangle)
   "Insert STRING in current buffer and mark it as a presentation
@@ -333,13 +318,9 @@ When a presentation has been altered, change it to plain text."
       (slime-for-each-presentation-in-region
        real-start real-end
        (lambda (presentation from to whole-p)
-         (cond
-          (whole-p
-           (slime-ensure-presentation-overlay from to presentation))
-          ((not undo-in-progress)
-           (slime-remove-presentation-properties from to
-                                                 presentation)
-           (setq any-change t)))))
+         (when (and (not whole-p) (not undo-in-progress))
+           (slime-remove-presentation-properties from to presentation)
+           (setq any-change t))))
       (when any-change
         (undo-boundary)))))
 
@@ -428,11 +409,7 @@ Also return the start position, end position, and buffer of the presentation."
         (slime-M-.-presentation presentation start end (current-buffer) where)))))
 
 (defun slime-copy-presentation-to-repl (presentation start end buffer)
-  (let ((text (with-current-buffer buffer
-                ;; we use the buffer-substring rather than the
-                ;; presentation text to capture any overlays
-                (buffer-substring start end)))
-        (id (slime-presentation-id presentation)))
+  (let ((id (slime-presentation-id presentation)))
     (unless (integerp id)
       (setq id (slime-eval `(swank:lookup-and-save-presented-object-or-lose ',id))))
     (unless (eql major-mode 'slime-repl-mode)
@@ -440,7 +417,7 @@ Also return the start position, end position, and buffer of the presentation."
     (cl-flet ((do-insertion ()
                 (unless (looking-back "\\s-" (- (point) 1))
                   (insert " "))
-                (slime-insert-presentation text id)
+                (slime-insert-presentation (slime-presentation-text presentation) id)
                 (unless (or (eolp) (looking-at "\\s-"))
                   (insert " "))))
       (if (>= (point) slime-repl-prompt-start-mark)
