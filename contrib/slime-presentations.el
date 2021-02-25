@@ -151,13 +151,11 @@ RESULT-P decides whether a face for a return value or output text is used."
   "Insert STRING in current buffer and mark it as a presentation
 corresponding to OUTPUT-ID.  If RECTANGLE is true, indent multi-line
 strings to line up below the current point."
-  (cl-labels ((insert-it ()
-                       (if rectangle
-                           (slime-insert-indented string)
-                         (insert string))))
-    (let ((start (point)))
-      (insert-it)
-      (slime-add-presentation-properties start (point) output-id t))))
+  (let ((start (point)))
+    (if rectangle
+        (slime-insert-indented string)
+      (insert string))
+    (slime-add-presentation-properties start (point) output-id t)))
 
 (defun slime-presentation-whole-p (presentation start end &optional object)
   (let ((object (or object (current-buffer))))
