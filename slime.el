@@ -1661,6 +1661,9 @@ Return nil if there's no connection."
       slime-buffer-connection
       slime-default-connection))
 
+(defun slime-connection-open-p (connection)
+  (eq (process-status connection) 'open))
+
 (defun slime-connection ()
   "Return the connection to use for Lisp interaction.
 Signal an error if there's no connection."
@@ -1671,7 +1674,7 @@ Signal an error if there's no connection."
           ((not conn)
            (or (slime-auto-start)
                (error "Not connected.")))
-          ((not (eq (process-status conn) 'open))
+          ((not (slime-connection-open-p conn))
            (error "Connection closed."))
           (t conn))))
 
@@ -1957,8 +1960,7 @@ Return nil if there's no process object for the connection."
 
 (defun slime-background-activities-enabled-p ()
   (and (let ((con (slime-current-connection)))
-         (and con
-              (eq (process-status con) 'open)))
+         (and con (slime-connection-open-p con)))
        (or (not (slime-busy-p))
            (not slime-inhibit-pipelining))))
 
@@ -2123,7 +2125,7 @@ or nil if nothing suitable can be found.")
              (inhibit-quit nil)
              (conn (slime-connection)))
          (while t
-           (unless (eq (process-status conn) 'open)
+           (unless (slime-connection-open-p conn)
              (error "Lisp connection closed unexpectedly"))
            (accept-process-output nil 0.01)))))))
 
