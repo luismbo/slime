@@ -22,9 +22,11 @@
   :group 'slime-ui)
 
 ;;;###autoload
-(defcustom slime-autodoc-mode-string (purecopy " adoc")
+(defcustom slime-autodoc-mode-string nil
   "String to display in mode line when Autodoc Mode is enabled; nil for none."
-  :type '(choice string (const :tag "None" nil))
+  :type '(choice string
+                 (const :tag "None" nil)
+                 (const :tag "adoc" (purecopy " adoc")))
   :group 'slime-ui)
 
 
