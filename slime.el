@@ -429,12 +429,90 @@ PROPERTIES specifies any default face properties."
                   '(:inherit highlight)))
 
 
+;;;;; Pull-down menu
+
+(defvar slime-easy-menu
+  (let ((C '(slime-connected-p)))
+    `("SLIME"
+      [ "Edit Definition..."       slime-edit-definition ,C ]
+      [ "Return From Definition"   slime-pop-find-definition-stack ,C ]
+      [ "Complete Symbol"          completion-at-point ,C ]
+      "--"
+      ("Evaluation"
+       [ "Eval Defun"              slime-eval-defun ,C ]
+       [ "Eval Last Expression"    slime-eval-last-expression ,C ]
+       [ "Eval And Pretty-Print"   slime-pprint-eval-last-expression ,C ]
+       [ "Eval Region"             slime-eval-region ,C ]
+       [ "Eval Region And Pretty-Print" slime-pprint-eval-region ,C ]
+       [ "Interactive Eval..."     slime-interactive-eval ,C ]
+       [ "Edit Lisp Value..."      slime-edit-value ,C ]
+       [ "Call Defun"              slime-call-defun ,C ])
+      ("Debugging"
+       [ "Macroexpand Once..."     slime-macroexpand-1 ,C ]
+       [ "Macroexpand All..."      slime-macroexpand-all ,C ]
+       [ "Create Trace Buffer"     slime-redirect-trace-output ,C ]
+       [ "Toggle Trace..."         slime-toggle-trace-fdefinition ,C ]
+       [ "Untrace All"             slime-untrace-all ,C]
+       [ "Disassemble..."          slime-disassemble-symbol ,C ]
+       [ "Inspect..."              slime-inspect ,C ])
+      ("Compilation"
+       [ "Compile Defun"           slime-compile-defun ,C ]
+       [ "Compile/Load File"       slime-compile-and-load-file ,C ]
+       [ "Compile File"            slime-compile-file ,C ]
+       [ "Compile Region"          slime-compile-region ,C ]
+       "--"
+       [ "Next Note"               slime-next-note t ]
+       [ "Previous Note"           slime-previous-note t ]
+       [ "Remove Notes"            slime-remove-notes t ]
+       [ "List Notes"              slime-list-compiler-notes ,C ])
+      ("Cross Reference"
+       [ "Who Calls..."            slime-who-calls ,C ]
+       [ "Who References... "      slime-who-references ,C ]
+       [ "Who Sets..."             slime-who-sets ,C ]
+       [ "Who Binds..."            slime-who-binds ,C ]
+       [ "Who Macroexpands..."     slime-who-macroexpands ,C ]
+       [ "Who Specializes..."      slime-who-specializes ,C ]
+       [ "List Callers..."         slime-list-callers ,C ]
+       [ "List Callees..."         slime-list-callees ,C ]
+       [ "Next Location"           slime-next-location t ])
+      ("Editing"
+       [ "Check Parens"            check-parens t]
+       [ "Update Indentation"      slime-update-indentation ,C]
+       [ "Select Buffer"           slime-selector t])
+      ("Profiling"
+       [ "Toggle Profiling..."     slime-toggle-profile-fdefinition ,C ]
+       [ "Profile Package"         slime-profile-package ,C]
+       [ "Profile by Substring"    slime-profile-by-substring ,C ]
+       [ "Unprofile All"           slime-unprofile-all ,C ]
+       [ "Show Profiled"           slime-profiled-functions ,C ]
+       "--"
+       [ "Report"                  slime-profile-report ,C ]
+       [ "Reset Counters"          slime-profile-reset ,C ])
+      ("Documentation"
+       [ "Describe Symbol..."      slime-describe-symbol ,C ]
+       [ "Lookup Documentation..." slime-documentation-lookup t ]
+       [ "Apropos..."              slime-apropos ,C ]
+       [ "Apropos all..."          slime-apropos-all ,C ]
+       [ "Apropos Package..."      slime-apropos-package ,C ]
+       [ "Hyperspec..."            slime-hyperspec-lookup t ])
+      "--"
+      [ "Interrupt Command"        slime-interrupt ,C ]
+      [ "Abort Async. Command"     slime-quit ,C ]
+      [ "Sync Package & Directory" slime-sync-package-and-default-directory ,C]
+      )))
+
+(defvar slime-mode-map nil
+  "Keymap for slime-mode.")
+
+(easy-menu-define menubar-slime slime-mode-map "SLIME" slime-easy-menu)
+
+
 ;;;; Minor modes
 
 ;;;;; slime-mode
 
 (defvar slime-mode-indirect-map (make-sparse-keymap)
-  "Empty keymap which has `slime-mode-map' as it's parent.
+  "Empty keymap which has `slime-mode-map' as its parent.
 This is a hack so that we can reinitilize the real slime-mode-map
 more easily. See `slime-init-keymaps'.")
 
@@ -483,33 +561,73 @@ Evaluation commands:
 Full set of commands:
 \\{slime-mode-map}"
   :keymap slime-mode-indirect-map
-  :lighter (:eval (slime-modeline-string))
   (cond (slime-mode (slime--on))
         (t (slime--off))))
 
 
-;;;;;; Modeline
+;;;;;; Mode line
 
-(defun slime-modeline-string ()
-  "Return the string to display in the modeline.
-\"Slime\" only appears if we aren't connected.  If connected,
+(defface slime-mode-line-connection
+  '((t (:inherit font-lock-constant-face :weight bold)))
+  "Face for connection-specific information in SLIME's mode line."
+  :group 'slime)
+
+(defface slime-mode-line-active-sldbs
+  '((t (:inherit warning)))
+  "Face for connection-specific information in SLIME's mode line."
+  :group 'slime)
+
+(defvar slime--mode-line-connection-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [mode-line down-mouse-1] menubar-slime)
+    (define-key map [mode-line mouse-2] 'slime-list-connections)
+    (define-key map [mode-line mouse-3] 'slime-next-connection)
+    map))
+
+(defvar slime--mode-line-connection-help
+  (concat "mouse-1: Display SLIME menu\n"
+          "mouse-2: List connections\n"
+          "mouse-3: Next connection\n"))
+
+(defvar slime--mode-line-sldb-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [mode-line mouse-1] 'sldb-pop-to-debugger)
+    map))
+
+(defvar slime--mode-line-format '(:eval (slime--mode-line-format)))
+(put 'slime--mode-line-format 'risky-local-variable t)
+
+(defvar slime-mode-line-extra nil
+  "A list of mode-line constructs to augment SLIME's mode-line.")
+
+(defvar-local slime--mode-line-omit-package nil)
+
+(defun slime--mode-line-format ()
+  "Return the string to display in the mode line.
+\"SLIME\" only appears if we aren't connected.  If connected,
 include package-name, connection-name, and possibly some state
 information."
   (let ((conn (slime-current-connection)))
     ;; Bail out early in case there's no connection, so we won't
     ;; implicitly invoke `slime-connection' which may query the user.
     (if (not conn)
-        (and slime-mode " Slime")
+        (and slime-mode " SLIME")
       (let ((local (eq conn slime-buffer-connection))
-            (pkg   (slime-current-package)))
-        (concat " "
-                (if local "{" "[")
-                (if pkg (string-replace "%" "%%" (slime-pretty-package-name pkg)) "?")
-                " "
-                ;; ignore errors for closed connections
-                (ignore-errors (slime-connection-name conn))
-                (slime-modeline-state-string conn)
-                (if local "}" "]"))))))
+            (pkg (slime-current-package)))
+        `(,(if local "{" "[")
+          ;; ignore errors for closed connections
+          (:propertize ,(ignore-errors (slime-connection-name conn))
+                       face slime-mode-line
+                       keymap ,slime--mode-line-connection-map
+                       mouse-face mode-line-highlight
+                       help-echo ,slime--mode-line-connection-help)
+          ,(unless slime--mode-line-omit-package " ")
+          ,(cond (slime--mode-line-omit-package nil)
+                 (pkg (string-replace "%" "%%" (slime-pretty-package-name pkg)))
+                 (t "?"))
+          ,(slime--mode-line-state-string conn)
+          ,@slime-mode-line-extra
+          ,(if local "}" "]"))))))
 
 (defun slime-pretty-package-name (name)
   "Return a pretty version of a package name NAME."
@@ -519,18 +637,40 @@ information."
          (match-string 1 name))
         (t name)))
 
-(defun slime-modeline-state-string (conn)
+(defun slime--mode-line-state-string (conn)
   "Return a string possibly describing CONN's state."
-  (cond ((not (eq (process-status conn) 'open))
-         (format " %s" (process-status conn)))
-        ((let ((pending (length (slime-rex-continuations conn)))
-               (sldbs (length (sldb-buffers conn))))
-           (cond ((and (zerop sldbs) (zerop pending)) nil)
-                 ((zerop sldbs) (format " %s" pending))
-                 (t (format " %s/%s" pending sldbs)))))))
+  (if (not (slime-connection-open-p conn))
+      (format " %s" (process-status conn))
+    (let* ((pending (length (slime-rex-continuations conn)))
+           (sldbs (length (sldb-buffers conn)))
+           (pending-construct
+            ;; display 0 rather than the empty string to avoid flickering in the
+            ;; mode line when quick events are fired such as autodoc requests.
+            `(:propertize ,(number-to-string pending)
+                          help-echo ,(cond ((zerop pending) "No pending events")
+                                           ((eql pending 1) "1 pending event")
+                                           (t (format "%d pending events" pending)))
+                          mouse-face mode-line-highlight)))
+      (if (zerop sldbs)
+          `(" " ,pending-construct)
+        `(" "
+          ,pending-construct
+          "/"
+          (:propertize ,(number-to-string sldbs)
+                       face slime-mode-line-active-sldbs
+                       help-echo ,(format "%d active debugger%s\n%s"
+                                          sldbs
+                                          (if (eql 1 sldbs) "" "s")
+                                          "mouse-1: Display debugger")
+                       mouse-face mode-line-highlight
+                       keymap ,slime--mode-line-sldb-map))))))
 
 (defun slime--recompute-modelines ()
   (force-mode-line-update t))
+
+(let ((construct '("" slime--mode-line-format " ")))
+  (add-to-list 'mode-line-misc-info `(slime-mode ,construct))
+  (add-to-list 'mode-line-misc-info `(slime-editing-mode ,construct)))
 
 
 ;;;;; Key bindings
@@ -5300,6 +5440,11 @@ Full list of commands:
 The chosen buffer the default connection's it if exists."
   (car (sldb-buffers slime-default-connection)))
 
+(defun sldb-pop-to-debugger ()
+  (interactive)
+  (pop-to-buffer (or (sldb-get-default-buffer)
+                     (user-error "No debugger buffer"))))
+
 (defun sldb-get-buffer (thread &optional connection)
   "Find or create a sldb-buffer for THREAD."
   (let ((connection (or connection (slime-connection))))
@@ -7096,76 +7241,6 @@ is setup, unless the user already set one explicitly."
 
 ;;;;; Pull-down menu
 
-(defvar slime-easy-menu
-  (let ((C '(slime-connected-p)))
-    `("SLIME"
-      [ "Edit Definition..."       slime-edit-definition ,C ]
-      [ "Return From Definition"   slime-pop-find-definition-stack ,C ]
-      [ "Complete Symbol"          completion-at-point ,C ]
-      "--"
-      ("Evaluation"
-       [ "Eval Defun"              slime-eval-defun ,C ]
-       [ "Eval Last Expression"    slime-eval-last-expression ,C ]
-       [ "Eval And Pretty-Print"   slime-pprint-eval-last-expression ,C ]
-       [ "Eval Region"             slime-eval-region ,C ]
-       [ "Eval Region And Pretty-Print" slime-pprint-eval-region ,C ]
-       [ "Interactive Eval..."     slime-interactive-eval ,C ]
-       [ "Edit Lisp Value..."      slime-edit-value ,C ]
-       [ "Call Defun"              slime-call-defun ,C ])
-      ("Debugging"
-       [ "Macroexpand Once..."     slime-macroexpand-1 ,C ]
-       [ "Macroexpand All..."      slime-macroexpand-all ,C ]
-       [ "Create Trace Buffer"     slime-redirect-trace-output ,C ]
-       [ "Toggle Trace..."         slime-toggle-trace-fdefinition ,C ]
-       [ "Untrace All"             slime-untrace-all ,C]
-       [ "Disassemble..."          slime-disassemble-symbol ,C ]
-       [ "Inspect..."              slime-inspect ,C ])
-      ("Compilation"
-       [ "Compile Defun"           slime-compile-defun ,C ]
-       [ "Compile/Load File"       slime-compile-and-load-file ,C ]
-       [ "Compile File"            slime-compile-file ,C ]
-       [ "Compile Region"          slime-compile-region ,C ]
-       "--"
-       [ "Next Note"               slime-next-note t ]
-       [ "Previous Note"           slime-previous-note t ]
-       [ "Remove Notes"            slime-remove-notes t ]
-       [ "List Notes"              slime-list-compiler-notes ,C ])
-      ("Cross Reference"
-       [ "Who Calls..."            slime-who-calls ,C ]
-       [ "Who References... "      slime-who-references ,C ]
-       [ "Who Sets..."             slime-who-sets ,C ]
-       [ "Who Binds..."            slime-who-binds ,C ]
-       [ "Who Macroexpands..."     slime-who-macroexpands ,C ]
-       [ "Who Specializes..."      slime-who-specializes ,C ]
-       [ "List Callers..."         slime-list-callers ,C ]
-       [ "List Callees..."         slime-list-callees ,C ]
-       [ "Next Location"           slime-next-location t ])
-      ("Editing"
-       [ "Check Parens"            check-parens t]
-       [ "Update Indentation"      slime-update-indentation ,C]
-       [ "Select Buffer"           slime-selector t])
-      ("Profiling"
-       [ "Toggle Profiling..."     slime-toggle-profile-fdefinition ,C ]
-       [ "Profile Package"         slime-profile-package ,C]
-       [ "Profile by Substring"    slime-profile-by-substring ,C ]
-       [ "Unprofile All"           slime-unprofile-all ,C ]
-       [ "Show Profiled"           slime-profiled-functions ,C ]
-       "--"
-       [ "Report"                  slime-profile-report ,C ]
-       [ "Reset Counters"          slime-profile-reset ,C ])
-      ("Documentation"
-       [ "Describe Symbol..."      slime-describe-symbol ,C ]
-       [ "Lookup Documentation..." slime-documentation-lookup t ]
-       [ "Apropos..."              slime-apropos ,C ]
-       [ "Apropos all..."          slime-apropos-all ,C ]
-       [ "Apropos Package..."      slime-apropos-package ,C ]
-       [ "Hyperspec..."            slime-hyperspec-lookup t ])
-      "--"
-      [ "Interrupt Command"        slime-interrupt ,C ]
-      [ "Abort Async. Command"     slime-quit ,C ]
-      [ "Sync Package & Directory" slime-sync-package-and-default-directory ,C]
-      )))
-
 (defvar slime-sldb-easy-menu
   (let ((C '(slime-connected-p)))
     `("SLDB"
@@ -7193,8 +7268,6 @@ is setup, unless the user already set one explicitly."
       "--"
       [ "Quit (throw)" sldb-quit ,C ]
       [ "Break With Default Debugger" sldb-break-with-default-debugger ,C ])))
-
-(easy-menu-define menubar-slime slime-mode-map "SLIME" slime-easy-menu)
 
 (defun slime-add-easy-menu ()
   (easy-menu-add slime-easy-menu 'slime-mode-map))

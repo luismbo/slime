@@ -501,6 +501,7 @@ joined together."))
   (setq slime-current-thread :repl-thread)
   (set (make-local-variable 'scroll-conservatively) 20)
   (set (make-local-variable 'scroll-margin) 0)
+  (setq-local slime--mode-line-omit-package t)
   (when slime-repl-history-file
     (slime-repl-safe-load-history)
     (add-hook 'kill-buffer-hook
