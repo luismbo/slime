@@ -276,7 +276,7 @@ If LOAD is true, load the fasl file."
   (append-dir base-dir "contrib"))
 
 (defun load-swank (&key (src-dir *source-directory*)
-                     (fasl-dir *fasl-directory*)
+                        (fasl-dir *fasl-directory*)
                         quiet)
   (with-compilation-unit ()
     (compile-files (src-files *swank-files* src-dir) fasl-dir t quiet))
