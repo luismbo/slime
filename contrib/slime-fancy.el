@@ -7,6 +7,7 @@
   (:license "GPL")
   (:slime-dependencies slime-repl
                        slime-autodoc
+                       slime-browse-class
                        slime-c-p-c
                        slime-editing-commands
                        slime-fancy-inspector
@@ -25,6 +26,7 @@
    (slime-trace-dialog-init)
    (slime-repl-init)
    (slime-autodoc-init)
+   (slime-browse-class-init)
    (slime-c-p-c-init)
    (slime-editing-commands-init)
    (slime-fancy-inspector-init)

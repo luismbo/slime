@@ -3624,6 +3624,47 @@ The server port is written to PORT-FILE-NAME."
       (:superclasses 
        (mop-helper symbol #'swank-mop:class-direct-superclasses)))))
 
+;;; TODO: move to contrib
+
+(defun sorted-direct-subclasses (class)
+  (sort (copy-list (swank-mop:class-direct-subclasses class))
+        #'string<
+        :key #'class-name))
+
+(defslimefun superclass-hierarchy (class-name)
+  (with-buffer-syntax ()
+    (let ((target-class (find-class (parse-symbol class-name) nil)))
+      (cond ((null target-class)
+             `(:error ,(format nil "Class ~a not found." class-name)))
+            (t
+             (unless (swank-mop:class-finalized-p target-class)
+               (swank-mop:finalize-inheritance target-class))
+             (let ((superclasses (swank-mop:class-precedence-list target-class)))
+               (labels ((rec (class)
+                          (when (member class superclasses)
+                            (list (to-line (class-name class))
+                                  (length (swank-mop:class-direct-superclasses class))
+                                  (length (swank-mop:class-direct-subclasses class))
+                                  (unless (eq class target-class)
+                                    (delete nil (mapcar #'rec (sorted-direct-subclasses class))))))))
+                 `(:ok ,(rec (find-class t))))))))))
+
+(defslimefun subclasses (class-name)
+  (with-buffer-syntax ()
+    (let ((class (find-class (parse-symbol class-name) nil)))
+      (cond ((null class)
+             `(:error ,(format nil "Class ~a not found." class-name)))
+            (t
+             `(:ok ,(loop for subclass in (sorted-direct-subclasses class)
+                          collect (list (to-line (class-name subclass))
+                                        (length (swank-mop:class-direct-superclasses subclass))
+                                        (length (swank-mop:class-direct-subclasses subclass))))))))))
+
+(defslimefun inspect-class (class-name)
+  (with-buffer-syntax ()
+    (reset-inspector)
+    (inspect-object (find-class (parse-symbol class-name)))))
+
 
 ;;;; Automatically synchronized state
 ;;;
