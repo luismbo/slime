@@ -3873,8 +3873,15 @@ Collisions are caused because package information is ignored."
   (setq *swank-wire-protocol-version* version)
   (setq *load-path* load-path))
 
+(defvar cl-user::*swank-after-init-hook* nil)
+
 (defun init ()
-  (run-hook *after-init-hook*))
+  (run-hook *after-init-hook*)
+  (dolist (hook (symbol-value 'cl-user::*swank-after-init-hook*))
+    (handler-case (funcall hook)
+      (error (e)
+        (format *error-output* "~&~a error while executing ~s (via ~s):~%~a~%"
+                (type-of e) hook 'cl-user::*swank-after-init-hook* e)))))
 
 ;; Local Variables:
 ;; coding: latin-1-unix
