@@ -2613,10 +2613,6 @@ If the variable @code{slime-use-autodoc-mode} is set (default), Emacs
 starts a timer, otherwise the information is only displayed after
 pressing SPC.
 
-@vindex slime-autodoc-use-multiline-p
-If @code{slime-autodoc-use-multiline-p} is set to non-nil,
-allow long autodoc messages to resize echo area display.
-
 @vindex slime-autodoc-mode-string
 @code{slime-autodoc-mode-string} is a string that will be displayed in
 the mode line when autodoc-mode is enabled, or nil, if you prefer no
