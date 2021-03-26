@@ -10,6 +10,14 @@ swank:swank-toggle-trace backends. Invoke via C-u C-t."
   (:license "GPL")
   (:slime-dependencies slime-parse))
 
+(defun slime-fancy-trace--strip-quotes (spec)
+  (nconc (butlast spec)
+         (list (mapcar (lambda (argument)
+                         (pcase argument
+                           (`(eql ',val) `(eql ,val))
+                           (_ argument)))
+                       (car (last spec))))))
+
 (defun slime-trace-query (spec)
   "Ask the user which function to trace; SPEC is the default.
 The result is a string."
@@ -40,7 +48,9 @@ The result is a string."
                     (t
                      answer))))
            ((:defmethod &rest _)
-            (slime-read-from-minibuffer "(Un)trace: " (prin1-to-string spec)))
+            (slime-read-from-minibuffer "(Un)trace: "
+                                        (prin1-to-string
+                                         (slime-fancy-trace--strip-quotes spec))))
            ((:call caller callee)
             (let* ((callerstr (prin1-to-string caller))
                    (calleestr (prin1-to-string callee))
