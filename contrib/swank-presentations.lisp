@@ -20,11 +20,11 @@
   "Non-nil means that REPL results are saved for later lookup.")
 
 (defvar *object-to-presentation-id*
-  (make-weak-key-hash-table :test 'eq)
+  (make-hash-table :test 'eq)
   "Store the mapping of objects to numeric identifiers")
 
 (defvar *presentation-id-to-object*
-  (make-weak-value-hash-table :test 'eql)
+  (make-hash-table :test 'eql)
   "Store the mapping of numeric identifiers to objects")
 
 (defun clear-presentation-tables ()
@@ -33,40 +33,21 @@
 
 (defvar *presentation-counter* 0 "identifier counter")
 
-(defvar *nil-surrogate* (make-symbol "nil-surrogate"))
-
-;; XXX thread safety? [2006-09-13] mb: not in the slightest (fwiw the
-;; rest of slime isn't thread safe either), do we really care?
 (defun save-presented-object (object)
   "Save OBJECT and return the assigned id.
 If OBJECT was saved previously return the old id."
-  (let ((object (if (null object) *nil-surrogate* object)))
-    ;; We store *nil-surrogate* instead of nil, to distinguish it from
-    ;; an object that was garbage collected.
-    (or (gethash object *object-to-presentation-id*)
-        (let ((id (incf *presentation-counter*)))
-          (setf (gethash id *presentation-id-to-object*) object)
-          (setf (gethash object *object-to-presentation-id*) id)
-          id))))
+  (or (gethash object *object-to-presentation-id*)
+      (let ((id (incf *presentation-counter*)))
+        (setf (gethash id *presentation-id-to-object*) object)
+        (setf (gethash object *object-to-presentation-id*) id)
+        id)))
 
 (defslimefun lookup-presented-object (id)
   "Retrieve the object corresponding to ID.
 The secondary value indicates the absence of an entry."
   (etypecase id
     (integer
-     ;;
-     (multiple-value-bind (object foundp)
-         (gethash id *presentation-id-to-object*)
-       (cond
-         ((eql object *nil-surrogate*)
-          ;; A stored nil object
-          (values nil t))
-         ((null object)
-          ;; Object that was replaced by nil in the weak hash table
-          ;; when the object was garbage collected.
-          (values nil nil))
-         (t
-          (values object foundp)))))
+     (gethash id *presentation-id-to-object*))
     (cons
      (dcase id
        ((:frame-var thread-id frame index)
