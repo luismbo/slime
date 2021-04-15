@@ -1,3 +1,5 @@
+;;;; -*- lexical-binding: t -*-
+
 (require 'slime)
 (require 'bridge)
 (require 'cl-lib)
@@ -133,6 +135,22 @@ RESULT-P decides whether a face for a return value or output text is used."
          (when (> (- end start) 2)
            (add-text-properties (1+ start) (1- end) `(,presentation :interior)))
          (add-text-properties (1- end) end `(,presentation :end)))))))
+
+(defun slime-adjust-presentation-properties (start end presentation)
+  (add-text-properties start end
+                       (list 'mouse-face 'slime-repl-output-mouseover-face
+                             'keymap slime-presentation-map))
+  ;; FIXME: generalize this id change for other kinds of buffers. (E.g.,
+  ;; probably each buffer should keep track of its presentations.)
+  (when (and (eq major-mode 'slime-repl-mode)
+             (not (integerp (slime-presentation-id presentation))))
+    (let ((new-presentation (copy-slime-presentation presentation)))
+      (remove-text-properties start end (list presentation t))
+      (add-text-properties start end (list new-presentation t))
+      (slime-eval-async `(swank:lookup-and-save-presented-object-or-lose
+                          ',(slime-presentation-id presentation))
+        (lambda (id)
+          (setf (slime-presentation-id new-presentation) id))))))
 
 (defvar slime-presentation-map (make-sparse-keymap))
 
@@ -307,9 +325,12 @@ When a presentation has been altered, change it to plain text."
       (slime-for-each-presentation-in-region
        real-start real-end
        (lambda (presentation from to whole-p)
-         (when (and (not whole-p) (not undo-in-progress))
+         (cond
+          (whole-p
+           (slime-adjust-presentation-properties from to presentation))
+          ((not undo-in-progress)
            (slime-remove-presentation-properties from to presentation)
-           (setq any-change t))))
+           (setq any-change t)))))
       (when any-change
         (undo-boundary)))))
 
