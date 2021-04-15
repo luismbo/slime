@@ -11,10 +11,17 @@
   (:license "GPL")
   (:swank-dependencies swank-fuzzy)
   (:on-load
+   (when slime-fuzzy-enabled-by-default
+     (cl-pushnew 'slime-fuzzy-complete-symbol slime-completion-at-point-functions))
    (define-key slime-mode-map "\C-c\M-i" 'slime-fuzzy-complete-symbol)
    (when (featurep 'slime-repl)
      (define-key slime-repl-mode-map "\C-c\M-i"
        'slime-fuzzy-complete-symbol))))
+
+(defcustom slime-fuzzy-enabled-by-default t
+  "When non-NIL, fuzzy symbol completion is activated by default."
+  :group 'slime-mode
+  :type 'boolean)
 
 (defcustom slime-fuzzy-completion-in-place t
   "When non-NIL the fuzzy symbol completion is done in place as
