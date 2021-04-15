@@ -42,6 +42,23 @@ If OBJECT was saved previously return the old id."
         (setf (gethash object *object-to-presentation-id*) id)
         id)))
 
+(defgeneric lookup-presented-object* (kind info))
+
+(defmethod lookup-presented-object* ((kind (eql :frame-var)) info)
+  (destructuring-bind (thread-id frame index) info
+    (declare (ignore thread-id))        ; later
+    (handler-case
+        (frame-var-value frame index)
+      (t (condition)
+        (declare (ignore condition))
+        (values nil nil))
+      (:no-error (value)
+        (values value t)))))
+
+(defmethod lookup-presented-object* ((kind (eql :inspected-part)) info)
+  (destructuring-bind (part-index) info
+    (inspector-nth-part part-index)))
+
 (defslimefun lookup-presented-object (id)
   "Retrieve the object corresponding to ID.
 The secondary value indicates the absence of an entry."
@@ -49,18 +66,7 @@ The secondary value indicates the absence of an entry."
     (integer
      (gethash id *presentation-id-to-object*))
     (cons
-     (dcase id
-       ((:frame-var thread-id frame index)
-        (declare (ignore thread-id)) ; later
-        (handler-case
-            (frame-var-value frame index)
-          (t (condition)
-            (declare (ignore condition))
-            (values nil nil))
-          (:no-error (value)
-            (values value t))))
-       ((:inspected-part part-index)
-        (inspector-nth-part part-index))))))
+     (lookup-presented-object* (first id) (rest id)))))
 
 (defslimefun lookup-presented-object-or-lose (id)
   "Get the result of the previous REPL evaluation with ID."
