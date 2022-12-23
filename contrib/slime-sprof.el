@@ -11,12 +11,13 @@
   (:swank-dependencies swank-sprof)
   (:on-load
    (let ((C '(and (slime-connected-p)
-              (equal (slime-lisp-implementation-type) "SBCL"))))
+                  (equal (slime-lisp-implementation-type) "SBCL"))))
      (setf (cdr (last (assoc "Profiling" slime-easy-menu)))
            `("--"
              [ "Start sb-sprof"  slime-sprof-start ,C ]
              [ "Stop sb-sprof"   slime-sprof-stop ,C ]
-             [ "Report sb-sprof" slime-sprof-report ,C ])))))
+             [ "Report sb-sprof" slime-sprof-report ,C ]
+             [ "Report sb-sprof (Firefox Profiler)" slime-sprof-display-firefox-profiler ,C ])))))
 
 (defvar slime-sprof-exclude-swank nil
   "*Display swank functions in the report.")
@@ -221,5 +222,57 @@
             (ding))
            (t
             (slime-show-source-location source-location))))))))
+
+;; Firefox Profiler
+
+(defvar slime-sprof-firefox-profiler-url "https://profiler.firefox.com")
+
+(defun slime-sprof--reply-with-json (process json)
+  (with-temp-buffer
+    (insert "HTTP/1.1 200 OK\r\n")
+    (insert "Access-Control-Allow-Origin: *\r\n")
+    (insert "Content-Type: application/json\r\n")
+    (insert "Connection: close\r\n")
+    (insert "\r\n")
+    (insert json)
+    (process-send-region process (point-min) (point-max))
+    (process-send-eof process)
+    (delete-process "slime-sprof")))
+
+(defun slime-sprof--serve-json (json)
+  (when (process-status "slime-sprof")
+    (delete-process "slime-sprof"))
+  (let* ((process (make-network-process
+                   :name "slime-sprof"
+                   :service t
+                   :server 0
+                   :host 'local
+                   :coding 'utf-8
+                   :filter (lambda (process _chunk)
+                             (slime-sprof--reply-with-json process json))))
+         (contact (process-contact process :local)))
+    (aref contact (1- (length contact)))))
+
+(defun slime-sprof-display-firefox-profiler ()
+  "Launches a browser with the Firefox Profiler and loads the current profile.
+
+Customize `slime-sprof-firefox-profiler-url' to point to an alternative
+URL if profiler.firefox.com is not desired.
+
+Customize `browse-url-browser-function' if your default browser
+is not adequate the Firefox Profiler web app."
+  (interactive)
+  (message "slime-sprof: exporting profile for the Firefox Profiler...")
+  (slime-eval-async
+      `(swank:swank-sprof-make-firefox-profiler-json)
+    (lambda (reply)
+      (slime-dcase reply
+        ((:error message)
+         (user-error "slime-sprof: %s" message))
+        ((:json json)
+         (let ((port (slime-sprof--serve-json json)))
+           (browse-url (format "%s/from-url/http%%3A%%2F%%2Flocalhost%%3A%s"
+                               slime-sprof-firefox-profiler-url
+                               port))))))))
 
 (provide 'slime-sprof)

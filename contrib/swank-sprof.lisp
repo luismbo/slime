@@ -152,6 +152,15 @@
 (defslimefun swank-sprof-stop ()
   (sb-sprof:stop-profiling))
 
+(defslimefun swank-sprof-make-firefox-profiler-json ()
+  (let ((fn (find-symbol "EXPORT-TO-FIREFOX-PROFILER-JSON-STREAM" :sb-sprof)))
+    (cond ((null sb-sprof::*samples*)
+           `(:error "no profile data available."))
+          ((null fn)
+           `(:error "this version of sb-sprof does not support the Firefox Profiler."))
+          (t
+           `(:json ,(with-output-to-string (stream)
+                      (funcall fn stream)))))))
 )
 
 (provide :swank-sprof)
