@@ -42,7 +42,9 @@
 
 ;; Start / stop profiling
 
-(cl-defun slime-sprof-start (&optional (mode :cpu))
+(defvar slime-sprof-default-mode :time)
+
+(cl-defun slime-sprof-start (&optional (mode slime-sprof-default-mode))
   (interactive)
   (slime-eval `(swank:swank-sprof-start :mode ,mode)))
 
@@ -53,6 +55,10 @@
 (defun slime-sprof-start-time ()
   (interactive)
   (slime-sprof-start :time))
+
+(defun slime-sprof-start-cpu ()
+  (interactive)
+  (slime-sprof-start :cpu))
 
 (defun slime-sprof-stop ()
   (interactive)
