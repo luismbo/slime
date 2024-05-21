@@ -9,7 +9,7 @@
   (:authors "António Leitão <antonio.menezes.leitao@gmail.com>"
             "Luís Oliveira <lbo@siscog.pt>")
   (:license "GPL")
-  (:slime-dependencies slime-repl)
+  (:slime-dependencies slime-repl slime-presentations)
   (:swank-dependencies swank-trace))
 
 ;;;; Faces
@@ -229,7 +229,7 @@ when new traces are displayed."
               (if (invisible-p (point))
                   (slime-trace--delete-overlays recursively)
                 ;; FIXME: handle incomplete trees
-                (let ((end-match (text-property-search-forward 'slime-trace-depth depth))
+                (let ((_end-match (text-property-search-forward 'slime-trace-depth depth))
                       (end (1- (point))))
                   (when recursively
                     (remove-overlays start end 'invisible 'slime-trace))
@@ -333,10 +333,10 @@ when new traces are displayed."
         (recenter -1)))))
 
 (defun slime-trace--swank-trace-format (depth message)
-  (cl-loop for lines = (split-string message "\n") then (rest lines)
+  (cl-loop for lines = (split-string message "\n") then (cl-rest lines)
            while lines
-           do (insert (first lines))
-           when (rest lines)
+           do (insert (cl-first lines))
+           when (cl-rest lines)
            do (progn
                 (insert "\n")
                 (insert (format "%s%s"
