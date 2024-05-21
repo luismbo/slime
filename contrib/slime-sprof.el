@@ -233,17 +233,20 @@
 
 (defvar slime-sprof-firefox-profiler-url "https://profiler.firefox.com")
 
-(defun slime-sprof--reply-with-json (process json)
-  (with-temp-buffer
-    (insert "HTTP/1.1 200 OK\r\n")
-    (insert "Access-Control-Allow-Origin: *\r\n")
-    (insert "Content-Type: application/json\r\n")
-    (insert "Connection: close\r\n")
-    (insert "\r\n")
-    (insert json)
-    (process-send-region process (point-min) (point-max))
-    (process-send-eof process)
-    (delete-process "slime-sprof")))
+(defun slime-sprof--reply-with-json (process json request)
+  (let ((get (string-prefix-p "GET" request)))
+    (with-temp-buffer
+      (insert "HTTP/1.1 200 OK\r\n")
+      (insert "Access-Control-Allow-Origin: *\r\n")
+      (insert "Content-Type: application/json\r\n")
+      (insert "Connection: close\r\n")
+      (insert "\r\n")
+      (when get
+        (insert json))
+      (process-send-region process (point-min) (point-max))
+      (process-send-eof process)
+      (when get
+        (delete-process "slime-sprof")))))
 
 (defun slime-sprof--serve-json (json)
   (when (process-status "slime-sprof")
@@ -254,8 +257,8 @@
                    :server 0
                    :host 'local
                    :coding 'utf-8
-                   :filter (lambda (process _chunk)
-                             (slime-sprof--reply-with-json process json))))
+                   :filter (lambda (process chunk)
+                             (slime-sprof--reply-with-json process json chunk))))
          (contact (process-contact process :local)))
     (aref contact (1- (length contact)))))
 
