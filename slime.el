@@ -617,7 +617,7 @@ information."
         `(,(if local "{" "[")
           ;; ignore errors for closed connections
           (:propertize ,(ignore-errors (slime-connection-name conn))
-                       face slime-mode-line
+                       face slime-mode-line-connection
                        keymap ,slime--mode-line-connection-map
                        mouse-face mode-line-highlight
                        help-echo ,slime--mode-line-connection-help)
