@@ -40,7 +40,7 @@
   (:license "GPL")
   (:swank-dependencies swank-macrostep)
   (:on-load
-   (easy-menu-add-item slime-mode-map '(menu-bar SLIME Debugging)
+   (easy-menu-add-item slime-mode-map '(menu-bar slime Debugging)
                        ["Macro stepper..." macrostep-expand (slime-connected-p)]
                        "Create Trace Buffer")
    (add-hook 'slime-mode-hook #'macrostep-slime-mode-hook)
