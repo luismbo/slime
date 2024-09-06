@@ -7269,6 +7269,8 @@ is setup, unless the user already set one explicitly."
       [ "Quit (throw)" sldb-quit ,C ]
       [ "Break With Default Debugger" sldb-break-with-default-debugger ,C ])))
 
+(easy-menu-define menubar-slime slime-mode-map "SLIME" slime-easy-menu)
+
 (defun slime-add-easy-menu ()
   (easy-menu-add slime-easy-menu 'slime-mode-map))
 
