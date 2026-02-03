@@ -1199,7 +1199,13 @@ Return a list of the form (NAME LOCATION)."
   (declare (type function debugger-loop-fn))
   (let ((*sldb-stack-top*
           (if (and (not *debug-swank-backend*)
-                   sb-debug:*stack-top-hint*)
+                   sb-debug:*stack-top-hint*
+                   ;; HACK: if we get a bogus stack frame that is not a foreign
+                   ;; frame, fallback to the top frame.
+                   (not (equal "bogus stack frame"
+                               (sb-di:debug-fun-name
+                                (sb-di:frame-debug-fun
+                                 sb-debug:*stack-top-hint*)))))
               #+#.(swank/backend:with-symbol 'resolve-stack-top-hint 'sb-debug)
               (sb-debug::resolve-stack-top-hint)
               #-#.(swank/backend:with-symbol 'resolve-stack-top-hint 'sb-debug)
