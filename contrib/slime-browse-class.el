@@ -144,7 +144,7 @@
                           'face 'font-lock-comment-face)))))
 
 (defun slime-browse-class--insert-class-hierarchy (node depth &optional marker)
-  (destructuring-bind (name n-superclasses n-subclasses subclasses)
+  (cl-destructuring-bind (name n-superclasses n-subclasses subclasses)
       node
     (let* ((state (cond ((zerop n-subclasses) :leaf)
                         ((/= n-subclasses (length subclasses)) :collapsed)
@@ -152,7 +152,7 @@
            (markers (mapcar (lambda (_) (make-marker)) subclasses))
            (subclass->marker (cl-loop for subclass in subclasses
                                       for marker in markers
-                                      collect (cons (first subclass) marker))))
+                                      collect (cons (cl-first subclass) marker))))
       (slime-browse-class--insert-class name depth state n-superclasses subclass->marker)
       (cl-loop for subclass in subclasses
                for marker in markers
