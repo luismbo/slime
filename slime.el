@@ -5237,7 +5237,11 @@ argument is given, with CL:MACROEXPAND."
   (let ((slime-dispatching-connection connection))
     (slime-eval-async '(swank:quit-lisp))
     (let* ((process (slime-inferior-process connection)))
-      (set-process-filter connection  nil)
+      ;; Let the process filter, so that the Lisp has a chance to run exit hooks
+      ;; that may write to SWANK streams. Alternatively, swank:quit-lisp could
+      ;; ensure streams are properly rebound?
+      ;;
+      ;; (set-process-filter connection nil)
       (set-process-sentinel connection sentinel)
       (when (and kill process)
         (sleep-for 0.2)
