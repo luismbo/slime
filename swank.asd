@@ -82,4 +82,5 @@
                (:file "swank-stepper-reader")
                (:file "swank-stepper-run")
                (:file "swank-stepper-walk")
-               (:file "swank-stepper-tty")))
+               (:file "swank-stepper-tty")
+               (:file "swank-stepper")))
