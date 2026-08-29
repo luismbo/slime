@@ -266,7 +266,8 @@ If LOAD is true, load the fasl file."
     swank-trace-dialog
     swank-macrostep
     swank-quicklisp
-    swank-indentation)
+    swank-indentation
+    swank-stepper-reader)
   "List of names for contrib modules.")
 
 (defun append-dir (absolute name)

@@ -77,4 +77,5 @@
                (:file "swank-mrepl")
                (:file "swank-trace-dialog")
                (:file "swank-macrostep")
-               (:file "swank-quicklisp")))
+               (:file "swank-quicklisp")
+               (:file "swank-stepper-reader")))
