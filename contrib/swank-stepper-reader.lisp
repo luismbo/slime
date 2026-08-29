@@ -33,6 +33,8 @@
            #:cst-first
            #:cst-rest
            #:cst-list
+           #:bridged-p
+           #:*bridge-host-readtable*
            #:reader-error-p))
 
 (in-package swank/stepper-reader)
@@ -73,7 +75,10 @@ order of the upstream systems, so it never has to be maintained here."
 (defun source-files ()
   "Pathname designators for SWANK-LOADER::SRC-FILES, relative to contrib/."
   (append (mapcar (lambda (name) (list *directory-name* "shims" name)) *shims*)
-          (mapcar (lambda (name) (list *directory-name* name)) (load-order))))
+          (mapcar (lambda (name) (list *directory-name* name)) (load-order))
+          ;; Names the vendored packages, so it loads after them and
+          ;; never at Swank startup.
+          '(swank-stepper-bridge)))
 
 (defun compile-and-load (files quiet)
   ;; Upstream compiles with forward references between its own files, so
@@ -110,7 +115,9 @@ order of the upstream systems, so it never has to be maintained here."
     (let ((reader '#:swank/eclector.concrete-syntax-tree)
           (cst '#:swank/concrete-syntax-tree))
       (setf *readers*
-            (append (entry :read reader '#:read)
+            (append (entry :with-host-readtable '#:swank/stepper-bridge
+                           '#:call-with-host-readtable)
+                    (entry :read reader '#:read)
                     (entry :read-from-string reader '#:read-from-string)
                     (entry :source cst '#:source)
                     (entry :raw cst '#:raw)
@@ -147,17 +154,46 @@ fasl goes, so this costs a second or two once and nothing afterwards."
 ;;; functions are resolved once, at load time, because the walker calls
 ;;; them once per node.
 
+(defvar *bridge-host-readtable* t
+  "Whether to read through a bridge to the current *READTABLE*.
+With this on, code using reader macros Eclector does not know still
+reads -- what the host reader returns is one opaque object.  Turning it
+off means such code cannot be instrumented at all.")
+
+(defun call-reading (thunk)
+  "Call THUNK with the reader set up.
+Returns the list of THUNK's values and the table of objects the host's
+reader macros produced."
+  (ensure-reader)
+  (if *bridge-host-readtable*
+      (funcall (operation :with-host-readtable) *readtable* thunk)
+      (values (multiple-value-list (funcall thunk)) nil)))
+
 (defun read-cst (stream &optional (eof-error-p t) eof-value)
   "Read one form from STREAM, returning a concrete syntax tree.
-Reads in the current *PACKAGE*; the caller is expected to have
-established the right one, e.g. with SWANK::WITH-BUFFER-SYNTAX."
-  (funcall (operation :read) stream eof-error-p eof-value))
+Reads in the current *PACKAGE* and, unless *BRIDGE-HOST-READTABLE* is
+off, through a bridge to the current *READTABLE*.  The last value is the
+table for BRIDGED-P."
+  (multiple-value-bind (values bridged)
+      (call-reading (lambda ()
+                      (funcall (operation :read) stream eof-error-p eof-value)))
+    (values (first values) bridged)))
 
 (defun read-cst-from-string (string &key (start 0) end (eof-error-p t) eof-value)
-  "Read one form from STRING, returning a concrete syntax tree and the
-index after the form, as READ-FROM-STRING does."
-  (funcall (operation :read-from-string) string eof-error-p eof-value
-           :start start :end end))
+  "Read one form from STRING, returning a concrete syntax tree, the index
+after the form, and the table for BRIDGED-P."
+  (multiple-value-bind (values bridged)
+      (call-reading (lambda ()
+                      (funcall (operation :read-from-string) string eof-error-p
+                               eof-value :start start :end end)))
+    (values (first values) (second values) bridged)))
+
+(defun bridged-p (object bridged)
+  "True if OBJECT came from a host reader macro rather than from Eclector.
+BRIDGED is the table the reading functions return as their last value.
+Nothing is known about the inside of such an object, so it has to be
+treated as one indivisible piece of source."
+  (and bridged (nth-value 0 (gethash object bridged))))
 
 (defun cst-source (cst)
   "The (START . END) character range CST was read from, or NIL."

@@ -133,6 +133,61 @@ This is exactly what the walker will consume."
            (and (eq object (cdr object))
                 (eq (car object) 'a)))))
 
+(defun bracket-readtable ()
+  "A readtable with a [a b c] macro, standing in for the reader macros
+real code uses -- named-readtables, cl-interpol, and the like."
+  (let ((readtable (copy-readtable)))
+    (set-macro-character #\[ (lambda (stream char)
+                               (declare (ignore char))
+                               (cons 'list (read-delimited-list #\] stream t)))
+                         nil readtable)
+    (set-macro-character #\] (get-macro-character #\)) nil readtable)
+    readtable))
+
+(defun test-host-reader-macros ()
+  (let ((*readtable* (bracket-readtable)))
+    (check "a custom reader macro reads through the bridge"
+           '(a (list b c))
+           (swank/stepper-reader:cst-raw
+            (swank/stepper-reader:read-cst-from-string "(a [b c])")))
+    (check "the rest of the form keeps its exact ranges"
+           '("(a [b c])" "a" "[b c]")
+           ;; The insides of what the host read have no ranges at all --
+           ;; which is why the walker treats such an object as one piece.
+           (remove nil (text-ranges "(a [b c])")))
+    (multiple-value-bind (cst index bridged)
+        (swank/stepper-reader:read-cst-from-string "(a [b c])")
+      (declare (ignore index))
+      (let ((inner (funcall (cst-fn '#:first)
+                            (funcall (cst-fn '#:rest) cst))))
+        (check "what the host read is marked as opaque" t
+               (and (swank/stepper-reader:bridged-p
+                     (swank/stepper-reader:cst-raw inner) bridged)
+                    t))
+        (check "and the outer form is not"
+               nil
+               (swank/stepper-reader:bridged-p
+                (swank/stepper-reader:cst-raw cst) bridged))))
+    (check "a dispatch sub-character the host adds is bridged too"
+           '(:host-read 42)
+           (let ((readtable (copy-readtable)))
+             (set-dispatch-macro-character
+              #\# #\! (lambda (stream char parameter)
+                        (declare (ignore char parameter))
+                        (list :host-read (read stream t nil t)))
+              readtable)
+             (let ((*readtable* readtable))
+               (swank/stepper-reader:cst-raw
+                (swank/stepper-reader:read-cst-from-string "#!42")))))
+    (let ((swank/stepper-reader:*bridge-host-readtable* nil))
+      ;; Without the bridge Eclector has no idea [ is special: it reads
+      ;; the brackets as parts of symbols, quietly producing something
+      ;; else entirely.
+      (check "with the bridge off, the same text reads as something else"
+             '(a |[B| |C]|)
+             (swank/stepper-reader:cst-raw
+              (swank/stepper-reader:read-cst-from-string "(a [b c])"))))))
+
 (defun test-agreement-with-host-reader ()
   ;; Read a real file both ways and compare.  Any vendored source will
   ;; do; this one exercises macro characters heavily.
@@ -173,6 +228,7 @@ This is exactly what the walker will consume."
     (test-loading)
     (test-ranges)
     (test-round-trip)
+    (test-host-reader-macros)
     (test-agreement-with-host-reader)
     (format t "~&~%~D check~:P, ~D failure~:P~%" *checks* *failures*)
     (zerop *failures*)))
