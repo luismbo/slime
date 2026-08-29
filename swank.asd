@@ -77,6 +77,7 @@
                (:file "swank-sbcl-exts" :if-feature :sbcl)
                (:file "swank-mrepl")
                (:file "swank-trace-dialog")
+               (:file "swank-tracking-printer")
                (:file "swank-macrostep")
                (:file "swank-quicklisp")
                (:file "swank-stepper-reader")

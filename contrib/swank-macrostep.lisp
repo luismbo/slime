@@ -5,6 +5,9 @@
 ;;
 ;; License: Public Domain
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (swank:swank-require :swank-tracking-printer))
+
 (defpackage swank-macrostep
   (:use cl swank)
   (:import-from swank
@@ -144,84 +147,26 @@
 
 
 ;;;; Tracking Pretty Printer
-
-(defun marker-char-p (char)
-  (<= #xe000 (char-code char) #xe8ff))
-
-(defun make-marker-char (id)
-  ;; using the private-use characters U+E000..U+F8FF as markers, so
-  ;; that's our upper limit for how many we can use.
-  (assert (<= 0 id #x8ff))
-  (code-char (+ #xe000 id)))
-
-(defun marker-char-id (char)
-  (assert (marker-char-p char))
-  (- (char-code char) #xe000))
-
-(defparameter +whitespace+ (mapcar #'code-char '(9 13 10 32)))
-
-(defun whitespacep (char)
-  (member char +whitespace+))
+;;;
+;;; The mechanism lives in swank-tracking-printer.lisp, which the
+;;; stepper uses too; what is left here is the shape macrostep wants.
 
 (defun pprint-to-string (object &optional pprint-dispatch)
   (let ((*print-pprint-dispatch* (or pprint-dispatch *print-pprint-dispatch*)))
     (with-bindings *macroexpand-printer-bindings*
       (to-string object))))
 
-#-clisp
 (defun collect-form-positions (expansion printed-expansion forms)
-  (loop for (start end)
-     in (collect-marker-positions
-         (pprint-to-string expansion (make-tracking-pprint-dispatch forms))
-         (length forms))
-     collect (when (and start end)
-               (list (find-non-whitespace-position printed-expansion start)
-                     (find-non-whitespace-position printed-expansion end)))))
-
-;; The pprint-dispatch table constructed by
-;; MAKE-TRACKING-PPRINT-DISPATCH causes an infinite loop and stack
-;; overflow under CLISP version 2.49.  Make the COLLECT-FORM-POSITIONS
-;; entry point a no-op in thi case, so that basic macro-expansion will
-;; still work (without detection of inner macro forms)
-#+clisp
-(defun collect-form-positions (expansion printed-expansion forms)
-  nil)
-
-(defun make-tracking-pprint-dispatch (forms)
-  (let ((original-table *print-pprint-dispatch*)
-        (table (copy-pprint-dispatch)))
-    (flet ((maybe-write-marker (position stream)
-             (when position
-               (write-char (make-marker-char position) stream))))
-      (set-pprint-dispatch 'cons
-                           (lambda (stream cons)
-                             (let ((pos (position cons forms)))
-                               (maybe-write-marker pos stream)
-                               ;; delegate printing to the original table.
-                               (funcall (pprint-dispatch cons original-table)
-                                        stream
-                                        cons)
-                               (maybe-write-marker pos stream)))
-                           most-positive-fixnum
-                           table))
-    table))
-
-(defun collect-marker-positions (string position-count)
-  (let ((positions (make-array position-count :initial-element nil)))
-    (loop with p = 0
-          for char across string
-          unless (whitespacep char)
-            do (if (marker-char-p char)
-                   (push p (aref positions (marker-char-id char)))
-                   (incf p)))
-    (map 'list #'reverse positions)))
-
-(defun find-non-whitespace-position (string position)
-  (loop with non-whitespace-position = -1
-        for i from 0 and char across string
-        unless (whitespacep char)
-          do (incf non-whitespace-position)
-        until (eql non-whitespace-position position)
-        finally (return i)))
+  "Where each of FORMS begins and ends in PRINTED-EXPANSION."
+  (declare (ignore printed-expansion))
+  (with-bindings *macroexpand-printer-bindings*
+    (multiple-value-bind (string ranges)
+        (swank/tracking-printer:print-tracking expansion forms
+                                               :printer #'to-string)
+      (declare (ignore string))
+      (map 'list (lambda (range)
+                   (when range
+                     (list (car range) (cdr range))))
+           ranges))))
 
 (provide :swank-macrostep)

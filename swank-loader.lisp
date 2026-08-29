@@ -266,6 +266,7 @@ If LOAD is true, load the fasl file."
     #+sbcl swank-sbcl-exts
     swank-mrepl
     swank-trace-dialog
+    swank-tracking-printer
     swank-macrostep
     swank-quicklisp
     swank-indentation
