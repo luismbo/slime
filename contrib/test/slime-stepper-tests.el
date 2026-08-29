@@ -1,0 +1,186 @@
+;;; slime-stepper-tests.el --- tests for slime-stepper  -*- lexical-binding: t; -*-
+
+;; The Lisp side is tested on its own by
+;; contrib/test/swank-stepper-tests.lisp, which needs no Emacs.  What is
+;; left to check here is the part that only exists when the two are
+;; connected: that instrumenting from a buffer works, that a call made
+;; from Emacs stops with the right text highlighted, and that the
+;; commands move the stepper along.
+
+(require 'slime-stepper)
+(require 'slime-tests)
+(require 'cl-lib)
+
+(defvar slime-stepper-tests--definition
+  "(defun stepper-test-fib (n)
+  (if (< n 2)
+      n
+      (+ (stepper-test-fib (- n 1)) (stepper-test-fib (- n 2)))))")
+
+(defun slime-stepper-tests--wait-for-hit (&optional timeout)
+  (slime-wait-condition "the stepper to stop"
+                        (lambda () slime-stepper--hit)
+                        (or timeout 10)))
+
+(defun slime-stepper-tests--current-text ()
+  "The text the stepper is highlighting."
+  (and (overlayp slime-stepper--overlay)
+       (with-current-buffer (overlay-buffer slime-stepper--overlay)
+         (buffer-substring-no-properties (overlay-start slime-stepper--overlay)
+                                         (overlay-end slime-stepper--overlay)))))
+
+(defmacro slime-stepper-tests--with-instrumented (&rest body)
+  "Run BODY in a buffer holding an instrumented definition."
+  (declare (indent 0))
+  `(let ((buffer (generate-new-buffer " *slime-stepper-test*")))
+     (unwind-protect
+         (with-current-buffer buffer
+           (lisp-mode)
+           (setq slime-buffer-package "COMMON-LISP-USER")
+           (insert slime-stepper-tests--definition)
+           (goto-char (point-min))
+           (slime-stepper-instrument-defun)
+           (slime-sync-to-top-level 10)
+           ,@body)
+       (ignore-errors
+         (slime-eval '(swank-stepper:uninstrument-all)))
+       (setq slime-stepper--definitions '())
+       (slime-stepper--hide)
+       (kill-buffer buffer))))
+
+(def-slime-test (slime-stepper-instrument)
+    ()
+    "Instrumenting a definition from a buffer registers its step points."
+  '(())
+  (slime-check-top-level)
+  (slime-stepper-tests--with-instrumented
+    (let ((definition (cdr (car slime-stepper--definitions))))
+      (slime-check "the definition is registered"
+        definition)
+      (slime-check "its name came back from Lisp"
+        (equal "STEPPER-TEST-FIB" (slime-stepper-definition-name definition)))
+      (slime-check "it has the step points the walker found"
+        (= 7 (length (slime-stepper-definition-nodes definition))))
+      (slime-check "and the buffer shows it is instrumented"
+        (cl-find-if (lambda (overlay) (overlay-get overlay 'slime-stepper))
+                    (overlays-in (point-min) (point-max)))))))
+
+(def-slime-test (slime-stepper-stops-in-the-buffer)
+    ()
+    "Calling an instrumented function stops with the form highlighted."
+  '(())
+  (slime-check-top-level)
+  (slime-stepper-tests--with-instrumented
+    (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-fib") 3))
+    (slime-stepper-tests--wait-for-hit)
+    (slime-check "the stepper stopped in the source buffer"
+      (eq (current-buffer) (overlay-buffer slime-stepper--overlay)))
+    (slime-check "on the definition's body"
+      (string-prefix-p "(if (< n 2)" (slime-stepper-tests--current-text)))
+    (slime-check "with point on it"
+      (= (point) (overlay-start slime-stepper--overlay)))
+    (slime-check "and the local variables reported"
+      (equal '(("N" "3")) (cl-getf slime-stepper--hit :locals)))
+    (slime-check "the stepper minor mode is on"
+      slime-stepper-mode)
+    ;; Step into the test, then let the computation finish.
+    (slime-stepper-step)
+    (slime-stepper-tests--wait-for-hit)
+    (slime-check "stepping moves to the next form"
+      (equal "(< n 2)" (slime-stepper-tests--current-text)))
+    (slime-stepper-finish)
+    (slime-sync-to-top-level 10)
+    (slime-check "and the highlight is gone afterwards"
+      (null slime-stepper--hit))))
+
+(def-slime-test (slime-stepper-step-over)
+    ()
+    "Stepping over a call does not stop inside it."
+  '(())
+  (slime-check-top-level)
+  (slime-stepper-tests--with-instrumented
+    (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-fib") 3))
+    (slime-stepper-tests--wait-for-hit)
+    (slime-stepper-step)                ; into the IF
+    (slime-stepper-tests--wait-for-hit)
+    (slime-stepper-next)                ; over (< n 2)
+    (slime-stepper-tests--wait-for-hit)
+    (slime-check "step over lands on the next form, not inside the last"
+      (string-prefix-p "(+ (stepper-test-fib"
+                       (slime-stepper-tests--current-text)))
+    (slime-stepper-finish)
+    (slime-sync-to-top-level 10)))
+
+(def-slime-test (slime-stepper-eval-in-scope)
+    ()
+    "Evaluating at a step point sees the local variables."
+  '(())
+  (slime-check-top-level)
+  (slime-stepper-tests--with-instrumented
+    (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-fib") 3))
+    (slime-stepper-tests--wait-for-hit)
+    (let ((result nil)
+          (thread (cl-getf slime-stepper--hit :thread)))
+      (slime-eval-async '(swank-stepper:stepper-eval "(* n 100)")
+        (lambda (value) (setq result value))
+        nil
+        thread)
+      (slime-wait-condition "the evaluation to come back"
+                            (lambda () result) 10)
+      (slime-check "N is in scope at the step point"
+        (equal "300" result)))
+    (slime-stepper-finish)
+    (slime-sync-to-top-level 10)))
+
+(def-slime-test (slime-stepper-breakpoints)
+    ()
+    "Continue runs to a breakpoint and stops there."
+  '(())
+  (slime-check-top-level)
+  (slime-stepper-tests--with-instrumented
+    ;; Put a breakpoint on (- n 1), which only a recursive call reaches.
+    (goto-char (point-min))
+    (search-forward "(- n 1)")
+    (goto-char (match-beginning 0))
+    (slime-stepper-toggle-breakpoint)
+    (slime-sync-to-top-level 10)
+    (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-fib") 3))
+    (slime-stepper-tests--wait-for-hit)
+    (slime-stepper-continue)
+    (slime-stepper-tests--wait-for-hit)
+    (slime-check "continue stopped at the breakpoint"
+      (equal "(- n 1)" (slime-stepper-tests--current-text)))
+    (slime-stepper-finish)
+    (slime-sync-to-top-level 10)))
+
+(def-slime-test (slime-stepper-sldb-on-request)
+    ()
+    "SLDB opens at the step point and quitting it comes back to the stepper."
+  '(())
+  (slime-check-top-level)
+  (slime-stepper-tests--with-instrumented
+    (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-fib") 3))
+    (slime-stepper-tests--wait-for-hit)
+    (slime-stepper-debugger)
+    (slime-wait-condition "SLDB to open"
+                          (lambda () (sldb-get-default-buffer))
+                          10)
+    (with-current-buffer (sldb-get-default-buffer)
+      (slime-check "SLDB says what is being stepped"
+        (save-excursion
+          (goto-char (point-min))
+          (search-forward "Stepping" nil t)))
+      ;; The first restart is the one SWANK-STEPPER:STEPPER-DEBUGGER
+      ;; establishes to get back here.
+      (sldb-invoke-restart 0))
+    (slime-wait-condition "SLDB to close"
+                          (lambda () (null (sldb-get-default-buffer)))
+                          10)
+    (slime-check "the stepper is still stopped where it was"
+      slime-stepper--hit)
+    (slime-stepper-finish)
+    (slime-sync-to-top-level 10)))
+
+(provide 'slime-stepper-tests)
+
+;;; slime-stepper-tests.el ends here

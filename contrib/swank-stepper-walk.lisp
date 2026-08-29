@@ -17,6 +17,12 @@
 ;; every node would then point at the whole macro call -- but wants a user
 ;; interface that can show overlapping ranges first.
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (unless (find-package '#:swank/stepper)
+    (swank:swank-require :swank-stepper-run))
+  (unless (find-package '#:swank/stepper-reader)
+    (swank:swank-require :swank-stepper-reader)))
+
 (in-package swank/stepper)
 
 
@@ -556,7 +562,13 @@ install it.  Returns the DEFINITION."
          (*source* string)
          (*walked-nodes* '())
          (*context-var* nil)
-         (form (walk cst (make-env)))
+         (form (let ((walked (walk cst (make-env))))
+                 ;; A definition gets its frame from the lambda it
+                 ;; expands to; anything else needs one here, so that
+                 ;; stepping it has a session to keep its mode in.
+                 (if (definition-name-from-form (raw cst))
+                     walked
+                     `(%frame ,walked))))
          (name (or name (definition-name-from-form (raw cst))))
          (nodes (sort (coerce *walked-nodes* 'vector) #'node-precedes-p))
          (definition (make-definition name string package nodes form)))

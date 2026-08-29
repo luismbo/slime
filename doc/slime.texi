@@ -1449,8 +1449,10 @@ Goto the first frame.
 
 @cindex Stepping
 
-Stepping is not available in all implementations and works very
-differently in those in which it is available.
+Stepping in SLDB is not available in all implementations and works very
+differently in those in which it is available.  For a stepper that
+works the same everywhere and runs in the source buffer,
+@pxref{slime-stepper}.
 
 @table @kbd
 @kbditem{s, sldb-step}
@@ -2134,6 +2136,7 @@ particular packages do.
 * SLIME Enhanced M-.::
 * slime-fancy::
 * Quicklisp::
+* slime-stepper::
 @end menu
 
 @node Loading Contribs
@@ -3220,6 +3223,67 @@ The package installs the following REPL shortcuts (@pxref{Shortcuts}):
 @item quicklisp-quickload (aka ql)
 Load a Quicklisp system.
 @end table
+
+@node slime-stepper
+@section slime-stepper
+
+@cindex Stepper
+
+The package @code{slime-stepper} steps through code in the source
+buffer itself, the way Edebug does for Emacs Lisp.  It works by reading
+a definition, walking it, and recompiling it with a breakpoint at every
+subform, so it needs no support from the Lisp implementation and works
+the same everywhere.  What it cannot do is step through code it has not
+instrumented, or through the inside of a macro it does not know: a call
+to @code{loop}, or to a macro of your own, is a single step.
+
+Type @kbd{C-c C-s} on a definition to instrument it.  The next call to
+it stops at its first form, which is highlighted in the buffer with
+point on it.  With a prefix argument the definition is instrumented but
+does not stop on entry, so that it steps only where you set a
+breakpoint with @kbd{b}.
+
+While the stepper is stopped, the source buffer is read-only and these
+keys are in effect:
+
+@table @kbd
+@kbditem{SPC, slime-stepper-step}
+Step into the current form.
+
+@kbditem{n, slime-stepper-next}
+Step over the current form, without stopping inside it.
+
+@kbditem{o, slime-stepper-out}
+Run until the current function returns.
+
+@kbditem{c, slime-stepper-continue}
+Run to the next breakpoint.
+
+@kbditem{f, slime-stepper-finish}
+Finish the computation without stepping again.
+
+@kbditem{q, slime-stepper-quit}
+Abandon the computation.
+
+@kbditem{e, slime-stepper-eval}
+Evaluate a form with the local variables of this step point in scope.
+
+@kbditem{l, slime-stepper-locals}
+Show the local variables.
+
+@kbditem{b, slime-stepper-toggle-breakpoint}
+Set or clear a breakpoint on the innermost form at point.
+
+@kbditem{d, slime-stepper-debugger}
+Open the SLDB debugger here, for a backtrace, the inspector, and the
+rest of SLIME's debugging tools.  Leaving SLDB comes back to the
+stepper.  The frames above the stepped one are the stepper's own.
+@end table
+
+@code{M-x slime-stepper-uninstrument-all} puts every instrumented
+definition back the way it was.  Instrumented code runs several times
+slower than the original even when nothing is stepping, so it is worth
+doing when you are done.
 
 @c -----------------------
 @node Credits

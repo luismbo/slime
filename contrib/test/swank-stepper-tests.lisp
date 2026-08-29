@@ -358,6 +358,37 @@
            (swank/stepper:instrumented-definitions))))
 
 
+;;;; Arming: a call to an instrumented function steps on its own
+
+(defun test-arming ()
+  (let ((package (find-package '#:swank/stepper-tests)))
+    (swank/stepper:instrument-source
+     "(defun armed-twice (n) (* n 2))" :package package)
+    (let* ((definition (swank/stepper:find-definition 'armed-twice))
+           (node (aref (swank/stepper:definition-nodes definition) 0))
+           (frontend (make-instance 'scripted-frontend :commands '(:into))))
+      (swank/stepper:set-breakpoint node)
+      (unwind-protect
+           (progn
+             (swank/stepper:arm frontend)
+             (check "a plain call stops at a breakpoint, with no session around it"
+                    '("(* n 2)")
+                    (progn (funcall (find-symbol "ARMED-TWICE"
+                                                 '#:swank/stepper-tests)
+                                    3)
+                           (reverse (visited frontend))))
+             (check "and the mode chosen there does not outlive the call"
+                    :run
+                    swank/stepper::*mode*))
+        (swank/stepper:disarm)
+        (swank/stepper:set-breakpoint node nil)))
+    (check "with no frontend armed, instrumented code just runs"
+           6
+           (funcall (find-symbol "ARMED-TWICE" '#:swank/stepper-tests) 3))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
+
 ;;;; Locals and evaluation in context
 
 (defun first-context (form &rest commands)
@@ -453,6 +484,7 @@
     (test-equivalence)
     (test-step-points)
     (test-stepping)
+    (test-arming)
     (test-locals)
     (test-tty)
     (format t "~&~%~D check~:P, ~D failure~:P~%" *checks* *failures*)
