@@ -44,6 +44,11 @@
                 #:node-kind
                 #:node-start
                 #:node-end
+                #:node-source-start
+                #:node-source-end
+                #:node-display-text
+                #:node-display-range
+                #:layer-visible
                 #:node-text
                 #:node-breakpoint
                 #:node-definition
@@ -52,10 +57,24 @@
                 #:definition-name
                 #:definition-nodes
                 #:definition-source
+                #:definition-layers
+                #:node-layer
+                #:layer-id
+                #:layer-text
+                #:layer-call
+                #:layer-parent
+                #:layer-chain
+                #:layer-form
+                #:layer-nodes
+                #:node-object
+                #:form-path
                 #:context-names
                 #:context-value
-                #:context-eval)
+                #:context-eval
+                #:visible-variables)
   (:export #:instrument
+           #:expand-node
+           #:set-visible
            #:uninstrument
            #:uninstrument-all
            #:instrumented
@@ -81,6 +100,11 @@
 
 (defvar *next-definition-id* 0)
 
+(defvar *expanded* (make-hash-table :test #'eq)
+  "For each definition, the (START . END) ranges of the macro calls the
+user asked to see expanded.  Kept so that expanding a second call does
+not collapse the first: instrumenting again has to be told about both.")
+
 (defun definition-id (definition)
   (or (gethash definition *definition-ids*)
       (let ((id (incf *next-definition-id*)))
@@ -90,14 +114,37 @@
 
 (defun node-description (node)
   (list :id (node-id node)
+        ;; Both coordinate systems: which one Emacs uses depends on
+        ;; whether it is showing the expansion this node is in.
         :start (node-start node)
         :end (node-end node)
+        :source-start (node-source-start node)
+        :source-end (node-source-end node)
         :kind (node-kind node)
         :breakpoint (and (node-breakpoint node) t)))
+
+(defun layer-description (layer)
+  (list :id (layer-id layer)
+        ;; What Emacs matches a layer by across re-instrumentation:
+        ;; layer numbers shift when an expansion is added in the middle.
+        :chain (layer-chain layer)
+        :text (or (layer-text layer) "")
+        ;; The step point whose expansion this is: where Emacs splices
+        ;; the text in.
+        :call (let ((call (layer-call layer)))
+                (when call (node-id call)))
+        :parent (let ((parent (layer-parent layer)))
+                  (when parent (layer-id parent)))
+        :nodes (mapcar #'node-description (layer-nodes layer))))
 
 (defun definition-description (definition)
   (list :id (definition-id definition)
         :name (to-string (definition-name definition))
+        ;; So Emacs can find the definition again if its buffer is
+        ;; killed and the file visited afresh.
+        :source (definition-source definition)
+        :layers (mapcar #'layer-description (definition-layers definition))
+        ;; The outermost layer's step points, where they always were.
         :nodes (map 'list #'node-description (definition-nodes definition))))
 
 
@@ -128,13 +175,23 @@
           :node (node-id node)
           :start (node-start node)
           :end (node-end node)
+          :source-start (node-source-start node)
+          :source-end (node-source-end node)
           :kind (node-kind node)
-          :text (or (node-text node) "")
-          :locals (locals-description context))))
+          :layer (let ((layer (node-layer node)))
+                   (if layer (layer-id layer) 0))
+          :text (or (node-display-text node) "")
+          ;; A variable stop happens after the read; its value is what
+          ;; there is to show.
+          :value (when swank/stepper:*value*
+                   (handler-case (to-string (first swank/stepper:*value*))
+                     (error () "<error printing value>")))
+          :locals (locals-description context node))))
 
-(defun locals-description (context)
+(defun locals-description (context &optional node)
   (when context
-    (loop for name in (context-names context)
+    (loop for name in (or (visible-variables context node)
+                          (and (null node) (context-names context)))
           collect (list (to-string name)
                         (handler-case (to-string (context-value context name))
                           (error () "<error printing value>"))))))
@@ -192,18 +249,105 @@
 
 ;;;; The RPCs Emacs calls
 
+(defun carry-breakpoints (old new)
+  "Put OLD's breakpoints back on the corresponding step points of NEW.
+Instrumenting again makes new nodes with new ids, but a step point is
+still the same one if it covers the same characters of the same layer --
+naming the layer by its chain, since layer numbers shift."
+  (when old
+    (let ((wanted '()))
+      (dolist (layer (definition-layers old))
+        (dolist (node (layer-nodes layer))
+          (when (node-breakpoint node)
+            (push (list (layer-chain layer) (node-start node) (node-end node)
+                        (node-text node))
+                  wanted))))
+      (dolist (layer (definition-layers new))
+        (dolist (node (layer-nodes layer))
+          (when (member (list (layer-chain layer) (node-start node)
+                              (node-end node) (node-text node))
+                        wanted :test #'equal)
+            (set-breakpoint node)))))))
+
+(defun instrument-with (string expanded &key break-on-entry previous)
+  "Instrument STRING with the macro calls named by EXPANDED expanded."
+  (let* ((swank/stepper:*printer* #'to-string)
+         (definition (swank/stepper:instrument-source
+                      string :package *package*
+                             :expand expanded
+                             ;; One level always, so that any macro call
+                             ;; the user wrote can be shown -- and
+                             ;; stepped -- without instrumenting again.
+                             ;; Deeper only where a chain asks for it.
+                             :expansion-depth
+                             (max swank/stepper:*expansion-depth*
+                                  (reduce #'max expanded :key #'length
+                                                         :initial-value 0)))))
+    (setf (gethash definition *expanded*) expanded)
+    (carry-breakpoints previous definition)
+    (when (and break-on-entry (plusp (length (definition-nodes definition))))
+      (set-breakpoint (aref (definition-nodes definition) 0)))
+    (swank/stepper:arm *frontend*)
+    (definition-description definition)))
+
 (defslimefun instrument (string buffer position &optional break-on-entry)
   "Instrument the definition in STRING, which Emacs took from BUFFER at
 POSITION.  Returns what Emacs needs to mark up its step points."
   (declare (ignore buffer position))
   (with-buffer-syntax ()
+    (handler-case (instrument-with string '() :break-on-entry break-on-entry)
+      (error (condition)
+        (list :error (princ-to-string condition))))))
+
+(defun node-chain (node)
+  "The chain of paths naming NODE's form, from the definition down.
+This is what survives instrumenting again: the expansion is consed
+afresh, so nothing about the objects does."
+  (let ((layer (node-layer node)))
+    (when (and layer (layer-form layer))
+      (multiple-value-bind (path foundp)
+          (form-path (layer-form layer) (node-object node))
+        (when foundp
+          (append (layer-chain layer) (list path)))))))
+
+(defslimefun set-visible (visible)
+  "Record which expansions are on screen; see SET-VISIBLE-LAYERS."
+  (set-visible-layers visible)
+  t)
+
+(defun expansion-layer-of (definition node-id)
+  "The layer holding the expansion of the step point NODE-ID, if there is one."
+  (find node-id (definition-layers definition)
+        :key (lambda (layer)
+               (let ((call (layer-call layer)))
+                 (and call (node-id call))))))
+
+(defslimefun expand-node (definition-id node-id)
+  "Show the expansion of the macro call NODE-ID.
+
+Usually nothing has to be compiled: the expansion was instrumented when
+the definition was, and showing it is a matter of saying so -- which is
+why this works in the middle of stepping.  Only an expansion deeper than
+the definition was instrumented for needs instrumenting again, and that
+cannot reach a call already running."
+  (with-buffer-syntax ()
     (handler-case
-        (let ((definition (swank/stepper:instrument-source
-                           string :package *package*)))
-          (when (and break-on-entry (plusp (length (definition-nodes definition))))
-            (set-breakpoint (aref (definition-nodes definition) 0)))
-          (swank/stepper:arm *frontend*)
-          (definition-description definition))
+        (let ((definition (gethash definition-id *definitions-by-id*))
+              (node (find-node node-id)))
+          (cond
+            ((null definition) (list :error "That definition is gone."))
+            ((null node) (list :error "That form is gone."))
+            ((expansion-layer-of definition node-id)
+             (setf (layer-visible (expansion-layer-of definition node-id)) t)
+             (definition-description definition))
+            (t
+             (let ((chain (node-chain node)))
+               (if (null chain)
+                   (list :error "Cannot find that form to expand it.")
+                   (let ((expanded (adjoin chain (gethash definition *expanded*)
+                                           :test #'equal)))
+                     (instrument-with (definition-source definition) expanded
+                                      :previous definition)))))))
       (error (condition)
         (list :error (princ-to-string condition))))))
 
@@ -230,10 +374,34 @@ POSITION.  Returns what Emacs needs to mark up its step points."
       (set-breakpoint node (not (node-breakpoint node)))
       (and (node-breakpoint node) t))))
 
-(defslimefun stepper-command (command)
+(defun set-visible-layers (visible)
+  "Record which expansions are on screen, as VISIBLE says.
+VISIBLE is a list of (DEFINITION-ID LAYER-ID).  Showing an expansion and
+stepping through it are the same act, so this is what decides whether
+the stepper stops inside one."
+  (progn
+    (dolist (definition (swank/stepper:instrumented-definitions))
+      (let ((id (gethash definition *definition-ids*)))
+        (dolist (layer (definition-layers definition))
+          (setf (layer-visible layer)
+                (or (zerop (layer-id layer))
+                    (and id
+                         (member (list id (layer-id layer)) visible
+                                 :test #'equal)
+                         t))))))))
+
+(defslimefun stepper-command (command &optional (visible nil visiblep))
   "Answer the stopped thread's READ-COMMAND with COMMAND.
 Posting the answer as an event rather than throwing lets this RPC return
-normally, so Emacs still gets its reply."
+normally, so Emacs still gets its reply.
+
+VISIBLE carries which expansions are on screen at the moment the command
+was given, so that expanding or collapsing one while stopped decides
+where the very next step stops."
+  ;; An empty list means nothing is on screen, which is different from
+  ;; not being told; only the second leaves things as they were.
+  (when visiblep
+    (set-visible-layers visible))
   (setf *command* command)
   (send-event (current-thread) `(:stepper-answer ,*level*))
   t)
@@ -248,7 +416,7 @@ normally, so Emacs still gets its reply."
 (defslimefun stepper-locals ()
   "The lexical variables visible at the step point."
   (with-buffer-syntax ()
-    (locals-description *context*)))
+    (locals-description *context* *node*)))
 
 (defslimefun stepper-debugger ()
   "Enter SLDB from the step point, for a backtrace and the usual tools.

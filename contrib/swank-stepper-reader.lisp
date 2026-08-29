@@ -33,6 +33,7 @@
            #:cst-first
            #:cst-rest
            #:cst-list
+           #:cst-reconstruct
            #:bridged-p
            #:*bridge-host-readtable*
            #:reader-error-p))
@@ -124,7 +125,8 @@ order of the upstream systems, so it never has to be maintained here."
                     (entry :consp cst '#:consp)
                     (entry :null cst '#:null)
                     (entry :first cst '#:first)
-                    (entry :rest cst '#:rest))))))
+                    (entry :rest cst '#:rest)
+                    (entry :reconstruct cst '#:reconstruct))))))
 
 (defun ensure-reader (&key (quiet t))
   "Compile and load the vendored reader unless that has already happened.
@@ -227,6 +229,19 @@ The second value is the dotted tail, or NIL when CST is a proper list."
         else
           return (values elements tail)
         finally (return (values elements nil))))
+
+(defun cst-reconstruct (expression cst)
+  "A concrete syntax tree for EXPRESSION that reuses CST's nodes.
+
+A macro passes on the subforms it was handed, so where the expansion and
+the definition share a cons, the node from the definition is used and
+the form keeps its source location.  What the macro built itself gets
+none: the default source is the whole of CST, which would have every one
+of those claim the definition's own range."
+  (funcall (operation :reconstruct)
+           ;; The methods specialise on T for the client and never
+           ;; consult it.
+           nil expression cst :default-source nil))
 
 (defun reader-error-p (condition)
   "True if CONDITION comes from the vendored reader rather than the host's."

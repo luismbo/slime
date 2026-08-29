@@ -8,7 +8,17 @@
    It works by recompiling the definition with breakpoints woven in, so
    it needs nothing from the implementation and behaves the same on all
    of them.  Code using custom reader macros can be instrumented: what
-   the buffer's readtable reads is a single step point.
+   the buffer's readtable reads is a single step point.  Stepping goes
+   through the forms you wrote inside a macro call -- (plusp x) inside a
+   LOOP -- without stopping on the machinery around them.  Reading a
+   variable is a step point as well, stopping after the read to show its
+   value, as Edebug does.  A macro call can
+   be expanded in place with m and put away with M, in the middle of
+   stepping: expansions are instrumented along with the definition, so
+   showing one -- the way slime-macrostep shows it -- is what makes the
+   stepper step through it, and collapsing it stops that again.
+   Stepping ends on the form that produced the definition's value, with
+   the value shown.
 ** Eclector and Concrete-Syntax-Tree are vendored under contrib/eclector/
    The stepper reads code with them to get exact source locations for
    every subform.  Package names are prefixed, so a copy you load

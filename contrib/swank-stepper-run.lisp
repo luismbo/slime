@@ -39,6 +39,29 @@
    #:node-text
    #:node-definition
    #:node-breakpoint
+   #:node-source-start
+   #:node-source-end
+   #:node-source-text
+   #:node-located-p
+   #:node-display-range
+   #:node-display-text
+   #:node-layer
+   #:node-object
+   #:layer
+   #:layer-id
+   #:layer-text
+   #:layer-parent
+   #:layer-call
+   #:layer-chain
+   #:layer-visible
+   #:layer-form
+   #:layer-nodes
+   #:form-path
+   #:form-at-path
+   #:layer-depth
+   #:definition-layers
+   #:*printer*
+   #:*expansion-depth*
    #:find-node
    #:set-breakpoint
    ;; Running
@@ -63,9 +86,13 @@
    #:context-value
    #:context-alist
    #:context-eval
+   #:visible-variables
    ;; Called by instrumented code
    #:%step
-   #:%frame))
+   #:%step-value
+   #:%step-result
+   #:%frame
+   #:*value*))
 
 (in-package swank/stepper)
 
@@ -84,14 +111,26 @@
   ;; function, :MACRO for an unexpanded macro call, :BODY for the body
   ;; of a definition.
   (kind :form)
-  ;; Character range in the source string the definition was read from,
-  ;; or NIL if the reader could not say.
+  ;; Where the node is in its layer's text, or NIL if the printer could
+  ;; not place it.
   start
   end
+  ;; Where the user wrote it, for a form a macro passed on rather than
+  ;; built.  A node of the definition itself has both, the same.  Which
+  ;; pair is in force depends on whether the layer is on screen.
+  source-start
+  source-end
+  source-text
   ;; The source text itself, for frontends that do not have the file.
   text
   (breakpoint nil)
-  (definition nil))
+  (definition nil)
+  ;; Which layer the range belongs to: the definition as the user wrote
+  ;; it, or a macro expansion spliced into it.
+  (layer nil)
+  ;; The form this node was made from.  Only interesting for expansions,
+  ;; where the printer has to be told which objects to locate.
+  (object nil))
 
 (defun print-node (node stream)
   (print-unreadable-object (node stream :type t)
@@ -113,6 +152,75 @@
 (defun set-breakpoint (node &optional (value t))
   "Make :CONTINUE stop at NODE, or stop it doing so when VALUE is NIL."
   (setf (node-breakpoint node) value))
+
+
+;;;; Layers
+;;;
+;;; A definition is not always one piece of text.  Expanding a macro
+;;; call gives a second piece -- the printed expansion -- with step
+;;; points of its own, anchored to the range the call occupied in its
+;;; parent.  Emacs shows a layer by splicing its text into the buffer
+;;; where the call was, which is exactly what macrostep does.
+
+(defstruct (layer (:constructor make-layer (id parent call chain)))
+  (id 0 :type fixnum)
+  ;; Whether this expansion's text is on screen.  Expansions are
+  ;; instrumented whether or not anyone asks to see them, and this is
+  ;; what decides if the stepper stops in one: showing an expansion and
+  ;; stepping through it are the same act.
+  (visible nil)
+  ;; What names this layer no matter how often the definition is
+  ;; instrumented again: the path of the macro call it expands, within
+  ;; its parent, preceded by the paths that led to the parent.  Layer
+  ;; numbers shift when an expansion is added in the middle; a chain
+  ;; does not.
+  (chain '() :type list)
+  ;; The text this layer's ranges are offsets into.  For the outermost
+  ;; layer that is the definition's source; for an expansion it is the
+  ;; printed expansion, filled in once the walk knows what to print.
+  (text nil)
+  ;; The layer this one was expanded inside of, and the step point whose
+  ;; form was expanded.  Both NIL for the outermost layer.
+  parent
+  call
+  ;; The form this layer's text is a printing of, which paths are
+  ;; resolved against.
+  (form nil)
+  ;; This layer's step points, in source order.
+  (nodes '()))
+
+(defun form-path (root object)
+  "The path of element indices from ROOT to OBJECT.
+The second value says whether it was found at all, because the empty
+path is a real answer: a macro that expands into another macro call --
+the usual case -- puts that call at the root of its layer.
+
+Paths are how a form inside a macro expansion keeps its name: the
+expansion is consed afresh every time the definition is instrumented, so
+nothing about the objects survives, but the shape does."
+  (labels ((search-in (form path)
+             (when (consp form)
+               (when (eq form object)
+                 (return-from form-path (values (reverse path) t)))
+               (loop for tail = form then (cdr tail)
+                     for index from 0
+                     while (consp tail)
+                     do (search-in (car tail) (cons index path))))))
+    (search-in root '())
+    (values nil nil)))
+
+(defun form-at-path (root path)
+  "The form PATH leads to from ROOT, or NIL if it leads nowhere."
+  (let ((form root))
+    (dolist (index path form)
+      (unless (and (consp form) (nthcdr index form))
+        (return nil))
+      (setf form (nth index form)))))
+
+(defun layer-depth (layer)
+  (if (or (null layer) (null (layer-parent layer)))
+      0
+      (1+ (layer-depth (layer-parent layer)))))
 
 
 ;;;; Lexical contexts
@@ -140,6 +248,19 @@
   "The visible lexical variables and their values, innermost first."
   (loop for name in (context-names context)
         collect (cons name (context-value context name))))
+
+(defun visible-variables (context node)
+  "The variables worth showing at NODE.
+A macro's own variables are uninterned: the user cannot name them and
+did not write them, so they are noise -- unless the expansion itself is
+what is being looked at, where they are there on the screen."
+  (when context
+    (let ((expansionp (and node
+                           (node-layer node)
+                           (layer-visible (node-layer node))
+                           (plusp (layer-id (node-layer node))))))
+      (remove-if-not (lambda (name) (or expansionp (symbol-package name)))
+                     (context-names context)))))
 
 (defun context-eval (context form)
   "Evaluate FORM with the lexical variables of the step point in scope.
@@ -223,7 +344,35 @@ form being stepped over are evaluated in the same frame it is.")
   "True if step points in this thread would report to anyone."
   (and *frontend* t))
 
+(defun node-located-p (node)
+  "Whether NODE has somewhere to point, as things stand.
+A node of a macro expansion has a place in the expansion's text, and --
+if the macro passed the form on rather than building it -- a place in
+the definition the user wrote.  Which one counts depends on which text
+is on screen."
+  (let ((layer (node-layer node)))
+    (if (and layer (layer-visible layer))
+        (and (node-start node) t)
+        (and (node-source-start node) t))))
+
+(defun node-display-range (node)
+  "Where NODE is, in the text that is on screen for it.
+The expansion's own coordinates while the expansion is showing, the
+definition's while it is not."
+  (if (and (node-layer node) (layer-visible (node-layer node)))
+      (values (node-start node) (node-end node))
+      (values (node-source-start node) (node-source-end node))))
+
+(defun node-display-text (node)
+  "The text of NODE as it is on screen."
+  (if (and (node-layer node) (layer-visible (node-layer node)))
+      (node-text node)
+      (node-source-text node)))
+
 (defun stop-here-p (node)
+  (and (node-located-p node) (stop-for-mode-p node)))
+
+(defun stop-for-mode-p (node)
   (ecase *mode*
     (:into t)
     ;; Step over: anything nested inside the form we stepped over is
@@ -303,6 +452,49 @@ form being stepped over are evaluated in the same frame it is.")
                         (multiple-value-list ,form))))
          (%exit ,id ,values)
          (values-list ,values)))))
+
+(defvar *value* nil
+  "The value a variable reference just produced, while stopped on it.
+NIL at every other stop, which is what tells a frontend there is nothing
+to show.")
+
+(defun %after (id context value)
+  "Stop after reading a variable, with its value to show."
+  (when *frontend*
+    (let ((node (find-node id)))
+      (when (and node (stop-here-p node))
+        (let ((*value* (list value)))
+          (stop-at node context)))))
+  value)
+
+(defun %after-values (id context values)
+  "Stop after FORM produced VALUES, with them to show."
+  (when *frontend*
+    (let ((node (find-node id)))
+      (when (and node (stop-here-p node))
+        (let ((*value* values))
+          (stop-at node context)))))
+  (values-list values))
+
+(defmacro %step-result (id context &body body)
+  "Wrap BODY as a step point that stops after it, showing what it gave.
+Used for the body of a definition, which otherwise finishes with nothing
+to show: there is no later stop for its value to be reported at."
+  (let ((values (gensym "VALUES")))
+    `(let ((,values (multiple-value-list (progn ,@body))))
+       (when *frontend*
+         (%after-values ,id ,context ,values))
+       (values-list ,values))))
+
+(defmacro %step-value (id context form)
+  "Wrap FORM, a variable reference, as a step point that stops after it.
+Nothing happens before reading a variable; its value is the whole of
+what there is to see."
+  (let ((value (gensym "VALUE")))
+    `(let ((,value ,form))
+       (when *frontend*
+         (%after ,id ,context ,value))
+       ,value)))
 
 (defmacro %frame (&body body)
   "Mark BODY as the body of an instrumented function.
