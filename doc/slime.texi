@@ -3237,6 +3237,12 @@ the same everywhere.  What it cannot do is step through code it has not
 instrumented, or through the inside of a macro it does not know: a call
 to @code{loop}, or to a macro of your own, is a single step.
 
+Code that uses reader macros of its own -- through
+@code{named-readtables}, say -- can be instrumented too.  Whatever the
+buffer's readtable reads is one step point covering exactly the
+characters it consumed, since there is no way to tell which parts of it
+were subforms.
+
 Type @kbd{C-c C-s} on a definition to instrument it.  The next call to
 it stops at its first form, which is highlighted in the buffer with
 point on it.  With a prefix argument the definition is instrumented but

@@ -70,6 +70,11 @@ cost of a frontend being unable to show locals or evaluate in context.")
 (defvar *context-var* nil
   "Symbol naming the innermost emitted lexical context, or NIL.")
 
+(defvar *bridged* nil
+  "Objects the host's reader macros produced while reading this
+definition.  We know where they start and end and nothing else, so they
+are step points that the walk does not enter.")
+
 ;; WALK and the body walkers are mutually recursive.
 (declaim (ftype function walk walk-each walk-lambda))
 
@@ -282,6 +287,10 @@ under -- or :NO-WRAP for a form that is not a step point."
         ;; a valid call anyway, so leave it exactly as written.
         ((or (null elements) tail)
          (values (raw cst) :no-wrap))
+        ;; A custom reader macro produced this.  Its range is exact, but
+        ;; which of its parts are forms is anyone's guess.
+        ((swank/stepper-reader:bridged-p (raw cst) *bridged*)
+         (values (raw cst) :macro))
         ;; ((lambda (x) ...) argument)
         ((compoundp head)
          (values (cons (walk head env) (walk-each (rest elements) env)) :form))
@@ -557,27 +566,31 @@ looking at a definition."
   "Instrument the definition in STRING and, unless EVALUATE is false,
 install it.  Returns the DEFINITION."
   (swank/stepper-reader:ensure-reader)
-  (let* ((*package* package)
-         (cst (swank/stepper-reader:read-cst-from-string string))
-         (*source* string)
-         (*walked-nodes* '())
-         (*context-var* nil)
-         (form (let ((walked (walk cst (make-env))))
-                 ;; A definition gets its frame from the lambda it
-                 ;; expands to; anything else needs one here, so that
-                 ;; stepping it has a session to keep its mode in.
-                 (if (definition-name-from-form (raw cst))
-                     walked
-                     `(%frame ,walked))))
-         (name (or name (definition-name-from-form (raw cst))))
-         (nodes (sort (coerce *walked-nodes* 'vector) #'node-precedes-p))
-         (definition (make-definition name string package nodes form)))
-    (map nil (lambda (node) (setf (node-definition node) definition)) nodes)
-    (when evaluate
-      (eval form))
-    (when name
-      (setf (gethash name *definitions*) definition))
-    definition))
+  (let ((*package* package))
+    (multiple-value-bind (cst index bridged)
+        (swank/stepper-reader:read-cst-from-string string)
+      (declare (ignore index))
+      (let* ((*bridged* bridged)
+             (*source* string)
+             (*walked-nodes* '())
+             (*context-var* nil)
+             (form (let ((walked (walk cst (make-env))))
+                     ;; A definition gets its frame from the lambda it
+                     ;; expands to; anything else needs one here, so
+                     ;; that stepping it has a session to keep its mode
+                     ;; in.
+                     (if (definition-name-from-form (raw cst))
+                         walked
+                         `(%frame ,walked))))
+             (name (or name (definition-name-from-form (raw cst))))
+             (nodes (sort (coerce *walked-nodes* 'vector) #'node-precedes-p))
+             (definition (make-definition name string package nodes form)))
+        (map nil (lambda (node) (setf (node-definition node) definition)) nodes)
+        (when evaluate
+          (eval form))
+        (when name
+          (setf (gethash name *definitions*) definition))
+        definition))))
 
 (defun instrument (name &key (package *package*))
   "Instrument the definition of NAME, if its source can be found.
