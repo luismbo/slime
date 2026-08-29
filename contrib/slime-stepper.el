@@ -31,15 +31,22 @@
 
 (require 'slime)
 (require 'cl-lib)
+(eval-and-compile
+  (require 'macrostep nil t)
+  ;; Use the bundled copy if macrostep is not separately installed.
+  (require 'macrostep "../lib/macrostep"))
 
 (define-slime-contrib slime-stepper
   "Step through code in the source buffer, Edebug style."
   (:authors "Luís Oliveira       <luismbo@gmail.com>")
   (:license "GPL")
-  (:swank-dependencies swank-stepper-reader swank-stepper-run
-                       swank-stepper-walk swank-stepper)
+  (:slime-dependencies slime-macrostep)
+  (:swank-dependencies swank-tracking-printer swank-stepper-reader
+                       swank-stepper-run swank-stepper-walk swank-stepper)
   (:on-load
    (add-hook 'slime-event-hooks 'slime-stepper-event-hook)
+   ;; After macrostep's own hook, which sets the same variables.
+   (add-hook 'slime-mode-hook 'slime-stepper--macrostep-hook t)
    (define-key slime-mode-map (kbd "C-c C-s") 'slime-stepper-instrument-defun)
    (easy-menu-add-item slime-mode-map '(menu-bar SLIME Debugging)
                        ["Instrument definition for stepping"
@@ -83,21 +90,59 @@
 (cl-defstruct (slime-stepper-definition
                (:constructor slime-stepper-make-definition)
                (:conc-name slime-stepper-definition-))
-  id name marker nodes overlay)
+  id name marker nodes overlay layers)
+
+(cl-defstruct (slime-stepper-layer
+               (:constructor slime-stepper-make-layer)
+               (:conc-name slime-stepper-layer-))
+  "One piece of text a definition's step points have offsets into: the
+definition as written, or a macro expansion spliced into it."
+  id text call parent nodes
+  ;; While the layer is on screen, an overlay over the text it occupies
+  ;; and the column it was indented to.  macrostep's collapse deletes
+  ;; that text, which leaves the overlay empty -- that is how we know.
+  overlay column)
 
 (defvar slime-stepper--definitions '()
   "All instrumented definitions, keyed by the id Lisp gave them.")
 
+(defvar slime-stepper--nodes (make-hash-table :test #'eql)
+  "Step point id to the (DEFINITION . LAYER) it belongs to.")
+
 (defun slime-stepper--definition (id)
   (cdr (assoc id slime-stepper--definitions)))
 
-(defun slime-stepper--position (definition offset)
-  "The buffer position OFFSET characters into DEFINITION's source."
-  (let ((marker (slime-stepper-definition-marker definition)))
-    (+ (marker-position marker) offset)))
+(defun slime-stepper--layer (definition id)
+  (cl-find id (slime-stepper-definition-layers definition)
+           :key #'slime-stepper-layer-id))
 
 (defun slime-stepper--buffer (definition)
   (marker-buffer (slime-stepper-definition-marker definition)))
+
+(defun slime-stepper--layer-displayed-p (layer)
+  "True while LAYER's text is in the buffer.
+The outermost layer always is: it is the definition itself."
+  (or (zerop (slime-stepper-layer-id layer))
+      (let ((overlay (slime-stepper-layer-overlay layer)))
+        (and (overlayp overlay)
+             (buffer-live-p (overlay-buffer overlay))
+             (< (overlay-start overlay) (overlay-end overlay))))))
+
+(defun slime-stepper--position (definition layer offset)
+  "The buffer position OFFSET characters into LAYER's text.
+Returns nil if the layer is not on screen."
+  (cond
+   ((zerop (slime-stepper-layer-id layer))
+    (+ (marker-position (slime-stepper-definition-marker definition)) offset))
+   ((not (slime-stepper--layer-displayed-p layer)) nil)
+   (t
+    ;; The text was indented to the column it was spliced in at, so
+    ;; every line after the first gained that many characters.
+    (let ((text (slime-stepper-layer-text layer))
+          (column (or (slime-stepper-layer-column layer) 0)))
+      (+ (overlay-start (slime-stepper-layer-overlay layer))
+         offset
+         (* column (cl-count ?\n text :end (min offset (length text)))))))))
 
 
 ;;;; Instrumenting
@@ -129,15 +174,40 @@ definition then steps only where you set a breakpoint with \\[slime-stepper-togg
                         (if (= 1 (length (cl-getf result :nodes))) "" "s")
                         (if no-break "" "; the next call will stop"))))))))))
 
-(defun slime-stepper--register (description marker)
+(defun slime-stepper--register (description marker &optional keep-layers)
+  "Record what Lisp said about a definition it just instrumented.
+KEEP-LAYERS carries over the display state of layers that are already on
+screen, for when a definition is instrumented again to expand one more
+macro call."
   (let* ((id (cl-getf description :id))
          (existing (slime-stepper--definition id))
+         (layers (mapcar (lambda (plist)
+                           (slime-stepper-make-layer
+                            :id (cl-getf plist :id)
+                            :text (cl-getf plist :text)
+                            :call (cl-getf plist :call)
+                            :parent (cl-getf plist :parent)
+                            :nodes (cl-getf plist :nodes)))
+                         (cl-getf description :layers)))
          (definition (slime-stepper-make-definition
                       :id id
                       :name (cl-getf description :name)
                       :marker marker
-                      :nodes (cl-getf description :nodes))))
+                      :nodes (cl-getf description :nodes)
+                      :layers layers)))
     (when existing (slime-stepper--unmark existing))
+    (dolist (layer layers)
+      (let ((old (and keep-layers
+                      (cl-find (slime-stepper-layer-id layer) keep-layers
+                               :key #'slime-stepper-layer-id))))
+        (when old
+          (setf (slime-stepper-layer-overlay layer)
+                (slime-stepper-layer-overlay old)
+                (slime-stepper-layer-column layer)
+                (slime-stepper-layer-column old))))
+      (dolist (node (slime-stepper-layer-nodes layer))
+        (puthash (cl-getf node :id) (cons definition layer)
+                 slime-stepper--nodes)))
     (setq slime-stepper--definitions
           (cons (cons id definition)
                 (assq-delete-all id slime-stepper--definitions)))
@@ -147,10 +217,11 @@ definition then steps only where you set a breakpoint with \\[slime-stepper-togg
 (defun slime-stepper--mark (definition)
   "Underline an instrumented definition, so its state is visible."
   (let* ((nodes (slime-stepper-definition-nodes definition))
-         (start (slime-stepper--position definition 0))
+         (layer (slime-stepper--layer definition 0))
+         (start (slime-stepper--position definition layer 0))
          (end (if nodes
                   (slime-stepper--position
-                   definition
+                   definition layer
                    (apply #'max (mapcar (lambda (n) (cl-getf n :end)) nodes)))
                 start))
          (overlay (make-overlay start end (slime-stepper--buffer definition))))
@@ -187,20 +258,28 @@ definition then steps only where you set a breakpoint with \\[slime-stepper-togg
 (defun slime-stepper--show (hit)
   "Highlight where Lisp stopped and hand the buffer to the stepper."
   (let* ((definition (slime-stepper--definition (cl-getf hit :definition)))
-         (buffer (and definition (slime-stepper--buffer definition))))
+         (buffer (and definition (slime-stepper--buffer definition)))
+         (layer (and definition
+                     (slime-stepper--layer definition (or (cl-getf hit :layer) 0)))))
     (setq slime-stepper--hit hit)
     (cond
-     ((not (buffer-live-p buffer))
+     ((or (not (buffer-live-p buffer)) (null layer))
       ;; The source is gone; say where we are and let the user drive on.
       (message "Stepping %s: %s" (cl-getf hit :name) (cl-getf hit :text)))
      (t
-      (let ((start (slime-stepper--position definition (cl-getf hit :start)))
-            (end (slime-stepper--position definition (cl-getf hit :end))))
-        (pop-to-buffer buffer '(display-buffer-reuse-window))
-        (goto-char start)
-        (slime-stepper--move-overlay buffer start end)
-        (slime-stepper-mode 1)
-        (slime-stepper--echo hit))))))
+      (with-current-buffer buffer
+        ;; Stopping inside a macro expansion that is not on screen: show
+        ;; it, or there would be nothing to point at.
+        (slime-stepper--ensure-displayed definition layer))
+      (let ((start (slime-stepper--position definition layer (cl-getf hit :start)))
+            (end (slime-stepper--position definition layer (cl-getf hit :end))))
+        (if (not (and start end))
+            (message "Stepping %s: %s" (cl-getf hit :name) (cl-getf hit :text))
+          (pop-to-buffer buffer '(display-buffer-reuse-window))
+          (goto-char start)
+          (slime-stepper--move-overlay buffer start end)
+          (slime-stepper-mode 1)
+          (slime-stepper--echo hit)))))))
 
 (defun slime-stepper--move-overlay (buffer start end)
   (unless (overlayp slime-stepper--overlay)
@@ -226,6 +305,117 @@ definition then steps only where you set a breakpoint with \\[slime-stepper-togg
     (with-current-buffer buffer
       (when (bound-and-true-p slime-stepper-mode)
         (slime-stepper-mode -1)))))
+
+
+;;;; Macro expansions
+;;;
+;;; Expanding a macro call inside an instrumented definition means
+;;; instrumenting that definition again with the expansion compiled in --
+;;; showing it alone would not let the stepper enter it.  The text Lisp
+;;; sends back is the text the step points inside it were measured
+;;; against, so what is on screen is what is running.
+;;;
+;;; Putting that text on screen is macrostep's job, through its own
+;;; hooks: `e' expands, `c' collapses, and the expansion is highlighted
+;;; the way macrostep highlights everything else.
+
+(defvar-local slime-stepper--expanding nil
+  "The layer being spliced in, while macrostep is doing the splicing.")
+
+(defun slime-stepper--macrostep-hook ()
+  "Take over macrostep's expansion inside instrumented definitions.
+Installed after `macrostep-slime-mode-hook', which sets the same two
+variables; outside an instrumented definition ours defer to it."
+  (setq-local macrostep-expand-1-function #'slime-stepper--macrostep-expand-1)
+  (setq-local macrostep-print-function #'slime-stepper--macrostep-print))
+
+(defun slime-stepper--macrostep-expand-1 (sexp context)
+  "What macrostep should show for the macro call at point.
+Inside an instrumented definition that is the expansion the stepper has,
+or one it asks Lisp to instrument; anywhere else, whatever macrostep
+would have shown."
+  (setq slime-stepper--expanding nil)
+  (let ((node (slime-stepper--node-at-point)))
+    (if (not (and node (eq (cl-getf node :kind) :macro)))
+        (macrostep-slime-expand-1 sexp context)
+      (let* ((entry (gethash (cl-getf node :id) slime-stepper--nodes))
+             (definition (car entry))
+             (layer (and definition
+                         (slime-stepper--expansion-of definition
+                                                      (cl-getf node :id)))))
+        (unless (or layer (null definition))
+          (when slime-stepper--hit
+            (user-error "%s: %s"
+                        "Cannot expand while the stepper is stopped"
+                        "the call on the stack runs the code it was compiled with"))
+          (setq layer (slime-stepper--request-expansion definition node)))
+        (if (null layer)
+            (macrostep-slime-expand-1 sexp context)
+          (setq slime-stepper--expanding layer)
+          (slime-stepper-layer-text layer))))))
+
+(defun slime-stepper--expansion-of (definition node-id)
+  "The layer holding the expansion of the step point NODE-ID, if any."
+  (cl-find-if (lambda (layer)
+                (eql (slime-stepper-layer-call layer) node-id))
+              (slime-stepper-definition-layers definition)))
+
+(defun slime-stepper--request-expansion (definition node)
+  "Have Lisp instrument DEFINITION again, with NODE's call expanded."
+  (let ((result (slime-eval `(swank-stepper:expand-node
+                              ,(slime-stepper-definition-id definition)
+                              ,(cl-getf node :id))))
+        (marker (slime-stepper-definition-marker definition))
+        (layers (slime-stepper-definition-layers definition)))
+    (slime-dcase result
+      ((:error message) (error "%s" message))
+      (t
+       (let* ((new (slime-stepper--register result marker layers))
+              (layer (car (last (slime-stepper-definition-layers new)))))
+         (unless layer (error "Lisp expanded nothing"))
+         layer)))))
+
+(defun slime-stepper--macrostep-print (result env)
+  "Insert a stepper layer where macrostep asked, and note where it went.
+Anything the stepper did not produce is macrostep's to insert."
+  (let ((layer slime-stepper--expanding))
+    (if (null layer)
+        (macrostep-slime-insert result env)
+      (let ((start (point))
+            (column (current-column)))
+        (insert result)
+        (indent-rigidly start (point) column)
+        (let ((overlay (make-overlay start (point) nil nil t)))
+          (setf (slime-stepper-layer-overlay layer) overlay
+                (slime-stepper-layer-column layer) column))
+        (setq slime-stepper--expanding nil)))))
+
+(defun slime-stepper--ensure-displayed (definition layer)
+  "Put LAYER's text on screen if it is not there already."
+  (unless (slime-stepper--layer-displayed-p layer)
+    (let ((parent (slime-stepper--layer definition
+                                        (or (slime-stepper-layer-parent layer) 0)))
+          (call (slime-stepper-layer-call layer)))
+      (when (and parent call)
+        (slime-stepper--ensure-displayed definition parent)
+        (let* ((node (cl-find call (slime-stepper-layer-nodes parent)
+                              :key (lambda (n) (cl-getf n :id))))
+               (start (and node (slime-stepper--position
+                                 definition parent (cl-getf node :start)))))
+          (when start
+            (save-excursion
+              (goto-char start)
+              (let ((slime-stepper--expanding layer))
+                (macrostep-expand)))))))))
+
+(defun slime-stepper-expand-macro ()
+  "Show the expansion of the macro call at point, and step through it.
+
+The definition is instrumented again with the expansion compiled in, so
+this cannot take effect on a call that is already running.  Collapse it
+again with \[macrostep-collapse]."
+  (interactive)
+  (macrostep-expand))
 
 
 ;;;; Events
@@ -321,18 +511,24 @@ debugger.  Quitting SLDB comes back here."
         (message (if onp "Breakpoint set." "Breakpoint cleared."))))))
 
 (defun slime-stepper--node-at-point ()
-  "The innermost step point covering point, if any."
+  "The innermost step point covering point, if any.
+Looks in every layer that is on screen, so a form inside a displayed
+macro expansion counts."
   (let ((best nil))
-    (dolist (entry slime-stepper--definitions best)
+    (dolist (entry slime-stepper--definitions)
       (let ((definition (cdr entry)))
         (when (eq (slime-stepper--buffer definition) (current-buffer))
-          (dolist (node (slime-stepper-definition-nodes definition))
-            (let ((start (slime-stepper--position definition (cl-getf node :start)))
-                  (end (slime-stepper--position definition (cl-getf node :end))))
-              (when (and (<= start (point)) (< (point) end)
-                         (or (null best)
-                             (< (- end start) (cdr best))))
-                (setq best (cons node (- end start)))))))))
+          (dolist (layer (slime-stepper-definition-layers definition))
+            (when (slime-stepper--layer-displayed-p layer)
+              (dolist (node (slime-stepper-layer-nodes layer))
+                (let ((start (slime-stepper--position
+                              definition layer (cl-getf node :start)))
+                      (end (slime-stepper--position
+                            definition layer (cl-getf node :end))))
+                  (when (and start end
+                             (<= start (point)) (< (point) end)
+                             (or (null best) (< (- end start) (cdr best))))
+                    (setq best (cons node (- end start)))))))))))
     (car best)))
 
 (defun slime-stepper-help ()
@@ -340,7 +536,7 @@ debugger.  Quitting SLDB comes back here."
   (interactive)
   (message
    (concat "SPC step into  n step over  o out  c continue  f finish  q quit  "
-           "e eval  l locals  b breakpoint  d SLDB")))
+           "e eval  l locals  b breakpoint  m expand macro  d SLDB")))
 
 
 ;;;; The minor mode
@@ -364,6 +560,7 @@ debugger.  Quitting SLDB comes back here."
     (define-key map (kbd "l") 'slime-stepper-locals)
     (define-key map (kbd "b") 'slime-stepper-toggle-breakpoint)
     (define-key map (kbd "d") 'slime-stepper-debugger)
+    (define-key map (kbd "m") 'slime-stepper-expand-macro)
     (define-key map (kbd "?") 'slime-stepper-help)
     (define-key map (kbd "h") 'slime-stepper-help)
     map)

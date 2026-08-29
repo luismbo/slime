@@ -17,6 +17,19 @@
       n
       (+ (stepper-test-fib (- n 1)) (stepper-test-fib (- n 2)))))")
 
+(defun slime-stepper-tests--release ()
+  "Let go of a stopped thread, so a failed check cannot wedge the Lisp."
+  (when slime-stepper--hit
+    (ignore-errors (slime-stepper-finish))
+    (ignore-errors (slime-sync-to-top-level 10))))
+
+(defun slime-stepper-tests--squeeze (string)
+  "STRING with runs of whitespace reduced to one space.
+Text spliced into a buffer is indented to where it was spliced, so
+comparing it with what Lisp printed has to ignore that."
+  (and string
+       (string-trim (replace-regexp-in-string "[ \t\n]+" " " string))))
+
 (defun slime-stepper-tests--wait-for-hit (&optional timeout)
   (slime-wait-condition "the stepper to stop"
                         (lambda () slime-stepper--hit)
@@ -42,6 +55,7 @@
            (slime-stepper-instrument-defun)
            (slime-sync-to-top-level 10)
            ,@body)
+       (slime-stepper-tests--release)
        (ignore-errors
          (slime-eval '(swank-stepper:uninstrument-all)))
        (setq slime-stepper--definitions '())
@@ -180,6 +194,106 @@
       slime-stepper--hit)
     (slime-stepper-finish)
     (slime-sync-to-top-level 10)))
+
+(defvar slime-stepper-tests--macro-definition
+  "(defun stepper-test-user (n)
+  (stepper-test-twice (* n 10)))")
+
+(def-slime-test (slime-stepper-expand-macro)
+    ()
+    "Expanding a macro call shows it and lets the stepper walk into it."
+  '(())
+  (slime-check-top-level)
+  (slime-eval `(cl:eval
+                (cl:read-from-string
+                 ,(concat "(defmacro stepper-test-twice (form)"
+                          "  (let ((value (gensym)))"
+                          "    (list 'let (list (list value form))"
+                          "          (list 'list value value))))"))))
+  (slime-sync-to-top-level 10)
+  (let ((buffer (generate-new-buffer " *slime-stepper-macro-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (lisp-mode)
+          (setq slime-buffer-package "COMMON-LISP-USER")
+          (insert slime-stepper-tests--macro-definition)
+          (goto-char (point-min))
+          (slime-stepper-instrument-defun)
+          (slime-sync-to-top-level 10)
+          (macrostep-slime-mode-hook)
+          (slime-stepper--macrostep-hook)
+          (let ((definition (cdr (car slime-stepper--definitions))))
+            (slime-check "the macro call is a single step point to begin with"
+              (equal '("(stepper-test-twice (* n 10))")
+                     (mapcar (lambda (node)
+                               (buffer-substring-no-properties
+                                (slime-stepper--position
+                                 definition
+                                 (slime-stepper--layer definition 0)
+                                 (cl-getf node :start))
+                                (slime-stepper--position
+                                 definition
+                                 (slime-stepper--layer definition 0)
+                                 (cl-getf node :end))))
+                             (slime-stepper-definition-nodes definition)))))
+          ;; Expand it, the way macrostep would.
+          (goto-char (point-min))
+          (search-forward "(stepper-test-twice")
+          (goto-char (match-beginning 0))
+          (slime-stepper-expand-macro)
+          (slime-sync-to-top-level 10)
+          (slime-check "the expansion is spliced into the buffer"
+            (save-excursion
+              (goto-char (point-min))
+              (search-forward "LET" nil t)))
+          (let* ((definition (cdr (car slime-stepper--definitions)))
+                 (layers (slime-stepper-definition-layers definition)))
+            (slime-check "the definition now has an expansion layer"
+              (= 2 (length layers)))
+            (slime-check "and the layer is on screen"
+              (slime-stepper--layer-displayed-p (cl-second layers)))
+            (slime-check "a step point in the expansion maps onto its text"
+              ;; A node whose text is all on one line: a multi-line one
+              ;; would differ by the indentation macrostep applies when
+              ;; it splices the expansion in.
+              (let* ((layer (cl-second layers))
+                     (node (cl-find-if
+                            (lambda (node)
+                              (let ((text (substring
+                                           (slime-stepper-layer-text layer)
+                                           (cl-getf node :start)
+                                           (cl-getf node :end))))
+                                (not (string-match-p "\n" text))))
+                            (slime-stepper-layer-nodes layer)))
+                     (start (slime-stepper--position
+                             definition layer (cl-getf node :start)))
+                     (end (slime-stepper--position
+                           definition layer (cl-getf node :end))))
+                (equal (buffer-substring-no-properties start end)
+                       (substring (slime-stepper-layer-text layer)
+                                  (cl-getf node :start)
+                                  (cl-getf node :end))))))
+          ;; And stepping goes through the expanded code.
+          (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-user") 2))
+          (slime-stepper-tests--wait-for-hit)
+          (slime-stepper-step)
+          (slime-stepper-tests--wait-for-hit)
+          (slime-check "stepping stops inside the expansion"
+            (let ((layer (cl-getf slime-stepper--hit :layer)))
+              (and layer (> layer 0))))
+          (slime-check "with the highlight on text that is really there"
+            (let ((shown (slime-stepper-tests--current-text))
+                  (reported (cl-getf slime-stepper--hit :text)))
+              (and shown
+                   (equal (slime-stepper-tests--squeeze shown)
+                          (slime-stepper-tests--squeeze reported)))))
+          (slime-stepper-finish)
+          (slime-sync-to-top-level 10))
+      (slime-stepper-tests--release)
+      (ignore-errors (slime-eval '(swank-stepper:uninstrument-all)))
+      (setq slime-stepper--definitions '())
+      (slime-stepper--hide)
+      (kill-buffer buffer))))
 
 (provide 'slime-stepper-tests)
 

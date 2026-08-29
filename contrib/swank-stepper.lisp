@@ -52,10 +52,18 @@
                 #:definition-name
                 #:definition-nodes
                 #:definition-source
+                #:definition-layers
+                #:node-layer
+                #:layer-id
+                #:layer-text
+                #:layer-call
+                #:layer-parent
+                #:layer-nodes
                 #:context-names
                 #:context-value
                 #:context-eval)
   (:export #:instrument
+           #:expand-node
            #:uninstrument
            #:uninstrument-all
            #:instrumented
@@ -81,6 +89,11 @@
 
 (defvar *next-definition-id* 0)
 
+(defvar *expanded* (make-hash-table :test #'eq)
+  "For each definition, the (START . END) ranges of the macro calls the
+user asked to see expanded.  Kept so that expanding a second call does
+not collapse the first: instrumenting again has to be told about both.")
+
 (defun definition-id (definition)
   (or (gethash definition *definition-ids*)
       (let ((id (incf *next-definition-id*)))
@@ -95,9 +108,22 @@
         :kind (node-kind node)
         :breakpoint (and (node-breakpoint node) t)))
 
+(defun layer-description (layer)
+  (list :id (layer-id layer)
+        :text (or (layer-text layer) "")
+        ;; The step point whose expansion this is: where Emacs splices
+        ;; the text in.
+        :call (let ((call (layer-call layer)))
+                (when call (node-id call)))
+        :parent (let ((parent (layer-parent layer)))
+                  (when parent (layer-id parent)))
+        :nodes (mapcar #'node-description (layer-nodes layer))))
+
 (defun definition-description (definition)
   (list :id (definition-id definition)
         :name (to-string (definition-name definition))
+        :layers (mapcar #'layer-description (definition-layers definition))
+        ;; The outermost layer's step points, where they always were.
         :nodes (map 'list #'node-description (definition-nodes definition))))
 
 
@@ -129,6 +155,8 @@
           :start (node-start node)
           :end (node-end node)
           :kind (node-kind node)
+          :layer (let ((layer (node-layer node)))
+                   (if layer (layer-id layer) 0))
           :text (or (node-text node) "")
           :locals (locals-description context))))
 
@@ -192,18 +220,70 @@
 
 ;;;; The RPCs Emacs calls
 
+(defun carry-breakpoints (old new)
+  "Put OLD's breakpoints back on the corresponding step points of NEW.
+Instrumenting again makes new nodes with new ids, but a step point is
+still the same one if it covers the same characters of the same layer."
+  (when old
+    (let ((wanted '()))
+      (dolist (layer (definition-layers old))
+        (dolist (node (layer-nodes layer))
+          (when (node-breakpoint node)
+            (push (list (layer-id layer) (node-start node) (node-end node))
+                  wanted))))
+      (dolist (layer (definition-layers new))
+        (dolist (node (layer-nodes layer))
+          (when (member (list (layer-id layer) (node-start node) (node-end node))
+                        wanted :test #'equal)
+            (set-breakpoint node)))))))
+
+(defun instrument-with (string expanded &key break-on-entry previous)
+  "Instrument STRING with the macro calls named by EXPANDED expanded."
+  (let* ((swank/stepper:*printer* #'to-string)
+         (definition (swank/stepper:instrument-source
+                      string :package *package*
+                             :expand expanded
+                             ;; Only calls in the definition's own text
+                             ;; can be named by a range, so one level is
+                             ;; all this reaches for now.
+                             :expansion-depth (if expanded 1 0))))
+    (setf (gethash definition *expanded*) expanded)
+    (carry-breakpoints previous definition)
+    (when (and break-on-entry (plusp (length (definition-nodes definition))))
+      (set-breakpoint (aref (definition-nodes definition) 0)))
+    (swank/stepper:arm *frontend*)
+    (definition-description definition)))
+
 (defslimefun instrument (string buffer position &optional break-on-entry)
   "Instrument the definition in STRING, which Emacs took from BUFFER at
 POSITION.  Returns what Emacs needs to mark up its step points."
   (declare (ignore buffer position))
   (with-buffer-syntax ()
+    (handler-case (instrument-with string '() :break-on-entry break-on-entry)
+      (error (condition)
+        (list :error (princ-to-string condition))))))
+
+(defslimefun expand-node (definition-id node-id)
+  "Instrument the definition again with the macro call NODE-ID expanded.
+
+The expansion has to be compiled into the definition rather than merely
+shown, or stepping could not enter it, so this replaces the definition.
+A call already running goes on running the code it was compiled with."
+  (with-buffer-syntax ()
     (handler-case
-        (let ((definition (swank/stepper:instrument-source
-                           string :package *package*)))
-          (when (and break-on-entry (plusp (length (definition-nodes definition))))
-            (set-breakpoint (aref (definition-nodes definition) 0)))
-          (swank/stepper:arm *frontend*)
-          (definition-description definition))
+        (let ((definition (gethash definition-id *definitions-by-id*))
+              (node (find-node node-id)))
+          (cond
+            ((null definition) (list :error "That definition is gone."))
+            ((null node) (list :error "That form is gone."))
+            ((not (and (node-start node) (node-end node)))
+             (list :error "That form has no source location."))
+            (t
+             (let* ((range (cons (node-start node) (node-end node)))
+                    (expanded (adjoin range (gethash definition *expanded*)
+                                      :test #'equal)))
+               (instrument-with (definition-source definition) expanded
+                                :previous definition)))))
       (error (condition)
         (list :error (princ-to-string condition))))))
 

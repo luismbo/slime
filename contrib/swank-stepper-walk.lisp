@@ -21,7 +21,10 @@
   (unless (find-package '#:swank/stepper)
     (swank:swank-require :swank-stepper-run))
   (unless (find-package '#:swank/stepper-reader)
-    (swank:swank-require :swank-stepper-reader)))
+    (swank:swank-require :swank-stepper-reader))
+  ;; Macro expansions get their source ranges from the tracking printer.
+  (unless (find-package '#:swank/tracking-printer)
+    (swank:swank-require :swank-tracking-printer)))
 
 (in-package swank/stepper)
 
