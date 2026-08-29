@@ -42,6 +42,15 @@ License
 SLIME is free software. All files, unless explicitly stated otherwise, are
 public domain.
 
+`contrib/eclector/` is an exception: it is a copy of [Eclector][9] and
+[Concrete-Syntax-Tree][10], used by the stepper to read code with exact
+source locations, with every package name prefixed so it cannot collide
+with a copy you load yourself. Both are BSD licensed; see
+`contrib/eclector/LICENSE.eclector` and
+`contrib/eclector/LICENSE.concrete-syntax-tree`. Those files are
+generated -- do not edit them by hand; run `tools/update-eclector.sh`
+instead.
+
 
 Contact
 -------
@@ -64,3 +73,5 @@ See the [CONTRIBUTING.md][5] file for instructions on how to contribute.
 [6]: https://github.com/slime/slime/issues?labels=workaround&state=closed
 [7]: http://common-lisp.net/project/slime/doc/html/Installation.html#Installing-from-Git
 [8]: https://elpa.nongnu.org/nongnu/slime.html
+[9]: https://github.com/s-expressionists/Eclector
+[10]: https://github.com/s-expressionists/Concrete-Syntax-Tree
