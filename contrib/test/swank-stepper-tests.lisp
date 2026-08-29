@@ -48,12 +48,17 @@
 (defclass scripted-frontend (swank/stepper:frontend)
   ((commands :initarg :commands :accessor commands :initform '())
    (visited :accessor visited :initform '())
+   (visited-nodes :accessor visited-nodes :initform '())
    (values-seen :accessor values-seen :initform '())
    (contexts :accessor contexts :initform '())))
 
 (defmethod swank/stepper:report-hit ((frontend scripted-frontend) node context)
-  (push (swank/stepper:node-text node) (visited frontend))
-  (push context (contexts frontend)))
+  (push (swank/stepper:node-display-text node) (visited frontend))
+  (push node (visited-nodes frontend))
+  (push context (contexts frontend))
+  ;; What a variable read or a body gave back, when that is why we stopped.
+  (when swank/stepper:*value*
+    (push swank/stepper:*value* (values-seen frontend))))
 
 (defmethod swank/stepper:read-command ((frontend scripted-frontend) node context)
   (declare (ignore node context))
@@ -266,16 +271,20 @@
            t
            (every (lambda (node) (stringp (swank/stepper:node-text node)))
                   (swank/stepper:definition-nodes definition)))
-    (check "step points are the evaluated subforms"
+    (check "step points are the evaluated subforms and the variables read"
            '("(if (< n 2)
       n
       (+ (points-fib (- n 1)) (points-fib (- n 2))))"
              "(< n 2)"
+             "n"                        ; the one in (< n 2)
+             "n"                        ; the whole of the then branch
              "(+ (points-fib (- n 1)) (points-fib (- n 2)))"
              "(points-fib (- n 1))"
              "(- n 1)"
+             "n"
              "(points-fib (- n 2))"
-             "(- n 2)")
+             "(- n 2)"
+             "n")
            (map 'list #'swank/stepper:node-text
                 (swank/stepper:definition-nodes definition)))
     (check "a node's range points back at the source"
@@ -313,24 +322,35 @@
     (swank/stepper:instrument-source
      "(defun step-inner (y) (* y 2))" :package package)
     (check "step into visits every form in evaluation order"
+           ;; :AFTER is a constant, so there is nothing to stop for.  The
+           ;; repeats at the end of each function are the stops that show
+           ;; what its body gave back.
            '("(list (step-inner (+ x 1)) (identity :after))"
              "(step-inner (+ x 1))"
              "(+ x 1)"
+             "x"
              "(* y 2)"
-             "(identity :after)")
-           (trace-of '(step-outer 1) :into :into :into :into :into))
+             "y"
+             "(* y 2)"                  ; what STEP-INNER returned
+             "(identity :after)"
+             "(list (step-inner (+ x 1)) (identity :after))")
+           (trace-of '(step-outer 1)
+                     :into :into :into :into :into :into :into :into :into))
     (check "step over skips the subforms and the callee"
            '("(list (step-inner (+ x 1)) (identity :after))"
              "(step-inner (+ x 1))"
-             "(identity :after)")
-           (trace-of '(step-outer 1) :into :next :into))
+             "(identity :after)"
+             "(list (step-inner (+ x 1)) (identity :after))")
+           (trace-of '(step-outer 1) :into :next :into :into))
     (check "step out returns to the caller"
            '("(list (step-inner (+ x 1)) (identity :after))"
              "(step-inner (+ x 1))"
              "(+ x 1)"
+             "x"
              "(* y 2)"
-             "(identity :after)")
-           (trace-of '(step-outer 1) :into :into :into :out :into))
+             "(identity :after)"
+             "(list (step-inner (+ x 1)) (identity :after))")
+           (trace-of '(step-outer 1) :into :into :into :into :out :into :into))
     (check "continue with no breakpoints runs to the end"
            '("(list (step-inner (+ x 1)) (identity :after))")
            (trace-of '(step-outer 1) :continue))
@@ -358,6 +378,34 @@
            (swank/stepper:instrumented-definitions))))
 
 
+;;;; The value a definition gives back
+
+(defun test-result-stop ()
+  (let ((package (find-package '#:swank/stepper-tests)))
+    (swank/stepper:instrument-source
+     "(defun result-demo (n) (list n) (* n 3))" :package package)
+    (let* ((frontend (make-instance 'scripted-frontend
+                                    :commands '(:into :into :into :into :into)))
+           (visited (progn (swank/stepper:step-form '(result-demo 4)
+                                                    :frontend frontend)
+                           (reverse (visited frontend)))))
+      (check "stepping ends on the form that produced the value"
+             "(* n 3)"
+             (car (last visited)))
+      (check "and that stop carries the value"
+             '((12))
+             (last (reverse (values-seen frontend)))))
+    ;; The stop must not flatten multiple values on the way out.
+    (swank/stepper:instrument-source
+     "(defun result-values (n) (values n (* n 2)))" :package package)
+    (check "a definition returning several values still returns them all"
+           '(3 6)
+           (multiple-value-list
+            (funcall (find-symbol "RESULT-VALUES" '#:swank/stepper-tests) 3)))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
+
 ;;;; Arming: a call to an instrumented function steps on its own
 
 (defun test-arming ()
@@ -372,7 +420,7 @@
            (progn
              (swank/stepper:arm frontend)
              (check "a plain call stops at a breakpoint, with no session around it"
-                    '("(* n 2)")
+                    '("(* n 2)" "n")
                     (progn (funcall (find-symbol "ARMED-TWICE"
                                                  '#:swank/stepper-tests)
                                     3)
@@ -430,6 +478,232 @@
                            (member 'total (swank/stepper:context-names context)))
                          (all-contexts '(locals-sum 3 4) :into :into :into :into))
                 t))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
+
+;;;; Stepping the code the user wrote inside a macro call
+
+(defun test-source-forms-in-macros ()
+  (let ((package (find-package '#:swank/stepper-tests))
+        (source "(defun looper (items)
+  (let ((total 0))
+    (loop for x in items
+          when (plusp x)
+            do (incf total x))
+    total))"))
+    (let ((definition (handler-bind ((warning #'muffle-warning))
+                        (swank/stepper:instrument-source source :package package))))
+      (check "the forms the user wrote inside a LOOP are step points"
+             '("(let ((total 0))" "(loop for x in items" "(plusp x)" "x"
+               "(incf total x)" "total")
+             (map 'list (lambda (node)
+                          (let ((text (swank/stepper:node-source-text node)))
+                            (subseq text 0 (or (position #\Newline text)
+                                               (length text)))))
+                  (swank/stepper:definition-nodes definition)))
+      (check "the ones inside the LOOP belong to its expansion's layer"
+             '(0 0 1 1 1 0)
+             (map 'list (lambda (node)
+                          (swank/stepper:layer-id (swank/stepper:node-layer node)))
+                  (swank/stepper:definition-nodes definition)))
+      (check "the definition is on screen and no expansion of it is"
+             '(t nil)
+             (let ((shown (mapcar #'swank/stepper:layer-visible
+                                  (swank/stepper:definition-layers definition))))
+               (list (first shown) (some #'identity (rest shown)))))
+      (check "each one covers the characters it says it does"
+             t
+             (every (lambda (node)
+                      (string= (swank/stepper:node-source-text node)
+                               (subseq source
+                                       (swank/stepper:node-source-start node)
+                                       (swank/stepper:node-source-end node))))
+                    (swank/stepper:definition-nodes definition)))
+      (check "stepping stops on them, once per iteration"
+             '("(plusp x)" "(incf total x)" "(plusp x)" "(plusp x)" "(incf total x)")
+             (remove-if-not (lambda (text)
+                              (member text '("(plusp x)" "(incf total x)")
+                                      :test #'string=))
+                            (trace-of '(looper '(1 -2 3))
+                                      :into :into :into :into :into :into
+                                      :into :into :into :into)))
+      (check "the loop variable is in scope where the user's form is"
+             '(x total items)
+             (let* ((frontend (make-instance 'scripted-frontend
+                                             :commands '(:into :into :into)))
+                    (contexts (progn (swank/stepper:step-form
+                                      '(looper '(5)) :frontend frontend)
+                                     (remove nil (reverse (contexts frontend))))))
+               (swank/stepper:visible-variables
+                (car (last contexts))
+                (car (last (remove nil (reverse (visited-nodes frontend))))))))
+      (check "the definition still behaves as it did"
+             4
+             (funcall (find-symbol "LOOPER" '#:swank/stepper-tests) '(1 -2 3))))
+    ;; A macro whose expansion holds none of the user's forms is left
+    ;; exactly as it was, so the compiled code only changes where the
+    ;; change buys a step point.
+    (let ((definition (handler-bind ((warning #'muffle-warning))
+                        (swank/stepper:instrument-source
+                         "(defun summing (n) (loop for i to n sum i))"
+                         :package package))))
+      (check "a macro call with no forms of the user's inside stays whole"
+             '(:macro)
+             (map 'list #'swank/stepper:node-kind
+                  (swank/stepper:definition-nodes definition))))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
+
+;;;; Macro expansions as layers of their own
+
+(defmacro corpus-twice (form)
+  "A macro whose expansion is worth stepping through."
+  (let ((value (gensym "VALUE")))
+    `(let ((,value ,form))
+       (list ,value ,value))))
+
+(defmacro corpus-outer (form)
+  "A macro that expands into another macro, which is the usual case."
+  `(corpus-twice (note ,form)))
+
+(defun test-nested-expansion ()
+  ;; Expanding one level reveals another macro call; expanding that one
+  ;; has to work too, and it cannot be named by where it sits in the
+  ;; text -- the text is printed afresh each time.
+  (let* ((package (find-package '#:swank/stepper-tests))
+         (source "(defun nested-fn (n) (corpus-outer (* n 2)))")
+         (plain (handler-bind ((warning #'muffle-warning))
+                  (swank/stepper:instrument-source source :package package)))
+         (call (aref (swank/stepper:definition-nodes plain) 0))
+         (outer-chain (list (swank/stepper:form-path
+                             (swank/stepper:layer-form
+                              (first (swank/stepper:definition-layers plain)))
+                             (swank/stepper:node-object call)))))
+    (check "the outer call is named by its path"
+           '((3))
+           outer-chain)
+    (let* ((once (handler-bind ((warning #'muffle-warning))
+                   (swank/stepper:instrument-source
+                    source :package package
+                           :expand (list outer-chain)
+                           :expansion-depth 1)))
+           (layer (second (swank/stepper:definition-layers once)))
+           (inner (find :macro (swank/stepper:layer-nodes layer)
+                        :key #'swank/stepper:node-kind)))
+      (check "expanding it reveals another macro call"
+             t
+             (and inner t))
+      (check "which is a step point of its own"
+             'corpus-twice
+             (first (read-from-string (swank/stepper:node-text inner))))
+      ;; Now expand that one as well.
+      ;; The nested call is the whole expansion here, so its path is the
+      ;; empty one -- which has to be told apart from "not found".
+      (multiple-value-bind (inner-path foundp)
+          (swank/stepper:form-path (swank/stepper:layer-form layer)
+                                   (swank/stepper:node-object inner))
+        (check "a call that is the whole expansion has the empty path"
+               '(nil t)
+               (list inner-path foundp)))
+      (let* ((inner-chain
+               (append outer-chain
+                       (list (swank/stepper:form-path
+                              (swank/stepper:layer-form layer)
+                              (swank/stepper:node-object inner)))))
+             (twice (handler-bind ((warning #'muffle-warning))
+                      (swank/stepper:instrument-source
+                       source :package package
+                              :expand (list outer-chain inner-chain)
+                              :expansion-depth 2))))
+        (check "expanding the nested call adds a third layer"
+               3
+               (length (swank/stepper:definition-layers twice)))
+        (check "the layers are chained, each naming the call it expands"
+               '(() ((3)) ((3) ()))
+               (mapcar #'swank/stepper:layer-chain
+                       (swank/stepper:definition-layers twice)))
+        (check "the innermost layer is the inner macro's expansion"
+               'let
+               (first (read-from-string
+                       (swank/stepper:layer-text
+                        (third (swank/stepper:definition-layers twice))))))
+        (check "and the definition still behaves as it did"
+               '((6 6) (6))
+               (let ((*effects* '()))
+                 (list (funcall (find-symbol "NESTED-FN" '#:swank/stepper-tests) 3)
+                       (reverse *effects*))))
+        (check "stepping reaches the innermost expansion"
+               t
+               (let ((visited (trace-of '(nested-fn 3) :into :into :into :into)))
+                 (and (find-if (lambda (text)
+                                 (and text (search "NOTE" text)))
+                               visited)
+                      t)))))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
+(defun test-expansion-layers ()
+  (let ((package (find-package '#:swank/stepper-tests))
+        (source "(defun expanded-fn (n) (corpus-twice (note n)))"))
+    ;; Left alone, a macro call is one step point and nothing more.
+    (let ((definition (handler-bind ((warning #'muffle-warning))
+                        (swank/stepper:instrument-source source :package package))))
+      (check "a macro call keeps its own step point, plus the user's forms"
+             '("(corpus-twice (note n))" "(note n)" "n")
+             (map 'list #'swank/stepper:node-source-text
+                  (swank/stepper:definition-nodes definition)))
+      (check "the expansion is instrumented all the same, just not shown"
+             '(t nil)
+             (mapcar #'swank/stepper:layer-visible
+                     (swank/stepper:definition-layers definition))))
+    ;; Asked to expand, the call keeps its step point and gains a layer.
+    (let* ((definition (handler-bind ((warning #'muffle-warning))
+                         (swank/stepper:instrument-source
+                          source :package package :expand t :expansion-depth 1)))
+           (layers (swank/stepper:definition-layers definition))
+           (expansion (second layers)))
+      (check "asking to see it puts the layer on screen"
+             '(t t)
+             (mapcar #'swank/stepper:layer-visible layers))
+      (check "the new layer is anchored to the macro call"
+             "(corpus-twice (note n))"
+             (swank/stepper:node-text (swank/stepper:layer-call expansion)))
+      (check "the layer's text is the printed expansion"
+             '(list value value)
+             (let ((form (read-from-string (swank/stepper:layer-text expansion))))
+               ;; (LET ((#:VALUE (NOTE N))) (LIST #:VALUE #:VALUE))
+               (list (first (third form))
+                     (if (second (third form)) 'value)
+                     (if (third (third form)) 'value))))
+      (check "every step point the printer placed knows its text"
+             t
+             (every (lambda (node)
+                      (or (null (swank/stepper:node-start node)) ; an atom
+                          (string= (swank/stepper:node-text node)
+                                   (subseq (swank/stepper:layer-text expansion)
+                                           (swank/stepper:node-start node)
+                                           (swank/stepper:node-end node)))))
+                    (swank/stepper:layer-nodes expansion)))
+      (check "the expansion's own subforms became step points, in order"
+             '(let note list)
+             (loop for node in (swank/stepper:layer-nodes expansion)
+                   for text = (swank/stepper:node-text node)
+                   when text
+                     collect (first (read-from-string text))))
+      ;; And the instrumented definition still does what it did.
+      (check "the expanded definition behaves like the original"
+             '((3 3) (3))
+             (let ((*effects* '()))
+               (list (funcall (find-symbol "EXPANDED-FN" '#:swank/stepper-tests) 3)
+                     (reverse *effects*))))
+      ;; Stepping goes through the expansion, not over it.
+      (check "stepping enters the expansion"
+             '("(corpus-twice (note n))" "(NOTE N)")
+             (let ((visited (trace-of '(expanded-fn 3) :into :into)))
+               (list (first visited)
+                     (find "(NOTE N)" visited :test #'string=)))))
     (handler-bind ((warning #'muffle-warning))
       (swank/stepper:uninstrument-all))))
 
@@ -540,7 +814,11 @@ real code uses -- named-readtables, cl-interpol, and the like."
     (test-equivalence)
     (test-step-points)
     (test-stepping)
+    (test-source-forms-in-macros)
+    (test-expansion-layers)
+    (test-nested-expansion)
     (test-reader-macros)
+    (test-result-stop)
     (test-arming)
     (test-locals)
     (test-tty)
