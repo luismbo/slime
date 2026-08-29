@@ -76,6 +76,14 @@ $(CONTRIB_TESTS:%=check-%): compile
 
 check-all: $(CONTRIB_TESTS:%=check-%)
 
+# Lisp-side tests for the stepper's vendored reader.  No Emacs involved.
+check-stepper-reader:
+	$(LISP) --non-interactive						\
+	        --load ../swank-loader.lisp				\
+	        --eval "(swank-loader:init :load-contribs t)"		\
+	        --load test/swank-stepper-reader-tests.lisp		\
+	        --eval "(swank/stepper-reader-tests:run-tests-and-exit)"
+
 check-fancy: compile
 	$(EMACS) -Q --batch  $(LOAD_PATH) -L test			\
 	        --eval "(setq debug-on-error t)"			\

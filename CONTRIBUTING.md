@@ -100,6 +100,26 @@ Emacs you can press `C-x n p` to narrow to this page, and then later
 `C-x n w` to make the whole buffer visible again.)
 
 
+## Vendored code
+
+`contrib/eclector/` is generated from upstream Eclector and
+Concrete-Syntax-Tree by `tools/update-eclector.sh`, which prefixes every
+package name with `swank/` so Swank keeps its no-dependencies property
+without colliding with a copy the user has loaded. Never edit those files
+by hand: adapt `contrib/eclector/shims/` (our stand-ins for Alexandria,
+Acclimation and closer-mop), or add a rule to the script and re-run it.
+
+To bump the vendored version:
+
+    tools/update-eclector.sh master master
+    make -C contrib check-stepper-reader
+
+then commit the regenerated tree together with the new commit ids the
+script writes into `contrib/eclector/UPSTREAM` and the defaults at the
+top of the script. The script refuses to finish if a package reference
+went unprefixed, or if the new upstream uses a symbol our shims do not
+provide.
+
 ## Coding style
 
 We like the fact that each function in SLIME will fit on a single
