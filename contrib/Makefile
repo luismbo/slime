@@ -76,8 +76,15 @@ $(CONTRIB_TESTS:%=check-%): compile
 
 check-all: $(CONTRIB_TESTS:%=check-%)
 
-# Both Lisp-side suites; neither needs Emacs.
-check-stepper-all: check-stepper-reader check-stepper-lisp
+# Every Lisp-side suite; none of them needs Emacs.
+check-stepper-all: check-tracking-printer check-stepper-reader check-stepper-lisp
+
+check-tracking-printer:
+	$(LISP) --non-interactive						\
+	        --load ../swank-loader.lisp				\
+	        --eval "(swank-loader:init :load-contribs t)"		\
+	        --load test/swank-tracking-printer-tests.lisp		\
+	        --eval "(swank/tracking-printer-tests:run-tests-and-exit)"
 
 # Lisp-side tests for the stepper's vendored reader.  No Emacs involved.
 check-stepper-reader:
