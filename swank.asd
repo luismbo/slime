@@ -78,4 +78,7 @@
                (:file "swank-trace-dialog")
                (:file "swank-macrostep")
                (:file "swank-quicklisp")
-               (:file "swank-stepper-reader")))
+               (:file "swank-stepper-reader")
+               (:file "swank-stepper-run")
+               (:file "swank-stepper-walk")
+               (:file "swank-stepper-tty")))
