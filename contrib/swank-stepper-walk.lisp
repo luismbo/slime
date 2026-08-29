@@ -28,15 +28,23 @@
 
 ;;;; Definitions
 
-(defstruct (definition (:constructor make-definition (name source package nodes form)))
+(defstruct (definition
+            (:constructor make-definition (name source package layers form)))
   name
   ;; The original source text, kept so UNINSTRUMENT can put it back.
   source
   package
-  ;; The step points of this definition, in source order.
-  nodes
+  ;; The outermost layer first, then any macro expansions instrumented
+  ;; inside it.
+  layers
   ;; The instrumented form, for debugging the stepper itself.
   form)
+
+(defun definition-nodes (definition)
+  "The step points in the definition's own text, in source order.
+Step points inside macro expansions belong to those expansions' layers."
+  (let ((layer (first (definition-layers definition))))
+    (if layer (coerce (layer-nodes layer) 'vector) #())))
 
 (defvar *definitions* (make-hash-table :test #'equal)
   "Instrumented definitions, keyed by name.")
@@ -75,31 +83,75 @@ cost of a frontend being unable to show locals or evaluate in context.")
 definition.  We know where they start and end and nothing else, so they
 are step points that the walk does not enter.")
 
+(defvar *source-kind* :cst
+  "What the walk is walking: :CST while reading the definition Emacs
+sent, :FORM inside a macro expansion, which is a plain list with no
+source of its own until it is printed.")
+
+(defvar *layer* nil
+  "The layer the nodes being made belong to.")
+
+(defvar *layers* '()
+  "Layers of the definition being instrumented, outermost first.")
+
+(defvar *expansion-depth* 0
+  "How many levels of macro call to expand and instrument.
+Zero, the default, leaves every macro call the walker does not know as a
+single step point.  Expanding is what lets the stepper go through the
+expansion, at the cost of compiling it.")
+
+(defvar *expand* nil
+  "Which macro calls to expand: T for all of them, or a list of (START .
+END) ranges in the outermost layer, as Emacs names the ones the user
+asked for.")
+
+(defvar *printer* #'prin1-to-string
+  "How to print an expansion.  The Swank layer sets this to TO-STRING so
+that expansions print the way everything else Emacs sees does.")
+
 ;; WALK and the body walkers are mutually recursive.
 (declaim (ftype function walk walk-each walk-lambda))
 
-(defun raw (cst)
-  (swank/stepper-reader:cst-raw cst))
+(defun raw (source)
+  "The Lisp object SOURCE stands for."
+  (if (eq *source-kind* :cst)
+      (swank/stepper-reader:cst-raw source)
+      source))
 
-(defun compoundp (cst)
-  (swank/stepper-reader:cst-consp cst))
+(defun compoundp (source)
+  (if (eq *source-kind* :cst)
+      (swank/stepper-reader:cst-consp source)
+      (consp source)))
 
-(defun children (cst)
-  "The subforms of CST as a list of CSTs, and its dotted tail if any."
-  (swank/stepper-reader:cst-list cst))
+(defun children (source)
+  "The subforms of SOURCE, and its dotted tail if any."
+  (if (eq *source-kind* :cst)
+      (swank/stepper-reader:cst-list source)
+      (loop for tail = source then (cdr tail)
+            while (consp tail)
+            collect (car tail) into elements
+            finally (return (values elements tail)))))
 
-(defun cst-range (cst)
-  (let ((source (swank/stepper-reader:cst-source cst)))
-    (if (consp source)
-        (values (car source) (cdr source))
-        (values nil nil))))
+(defun source-range (source)
+  "Where SOURCE sits in its layer's text, if that is known yet.
+Inside an expansion it is not: the text does not exist until the walk
+has finished and the expansion can be printed."
+  (if (eq *source-kind* :cst)
+      (let ((range (swank/stepper-reader:cst-source source)))
+        (if (consp range)
+            (values (car range) (cdr range))
+            (values nil nil)))
+      (values nil nil)))
 
-(defun wrap (cst form kind)
-  "Make FORM, read from CST, a step point."
-  (multiple-value-bind (start end) (cst-range cst)
+(defun wrap (source form kind)
+  "Make FORM, read from SOURCE, a step point."
+  (multiple-value-bind (start end) (source-range source)
     (let ((node (register-node kind start end
                                (when (and *source* start end)
                                  (subseq *source* start end)))))
+      (setf (node-layer node) *layer*
+            (node-object node) (raw source))
+      (push node (layer-nodes *layer*))
       (push node *walked-nodes*)
       `(%step ,(node-id node) ,*context-var* ,form))))
 
@@ -246,6 +298,83 @@ PREFIX-CSTS are its declarations and docstring, kept as they are."
 
 ;;;; The walk
 
+(defun expandable-p (source)
+  "Should this macro call be expanded and walked rather than left whole?"
+  (and (plusp *expansion-depth*)
+       (< (layer-depth *layer*) *expansion-depth*)
+       (cond ((eq *expand* t) t)
+             ((null *expand*) nil)
+             (t (multiple-value-bind (start end) (source-range source)
+                  (and start end
+                       (member (cons start end) *expand* :test #'equal)
+                       t))))))
+
+(defun expansion-printer-bindings (thunk)
+  ;; The same shape of output macrostep shows, so that what the stepper
+  ;; recorded ranges for is what Emacs displays.
+  (let ((*print-circle* nil)
+        (*print-escape* t)
+        (*print-lines* nil)
+        (*print-level* nil)
+        (*print-length* nil))
+    (funcall thunk)))
+
+(defun walk-expansion (expansion env call-node)
+  "Walk EXPANSION, what CALL-NODE's form expanded to, as a layer of its own.
+Returns the instrumented expansion.  The layer's text comes from
+printing the expansion afterwards, which is also where its step points
+get their ranges: the expansion has no source to take them from."
+  (let* ((layer (make-layer (length *layers*) *layer* call-node))
+         (nodes '())
+         (instrumented
+           (let ((*layer* layer)
+                 (*source-kind* :form)
+                 (*source* nil))
+             (prog1 (walk expansion env)
+               (setf nodes (reverse (layer-nodes layer)))))))
+    (setf *layers* (append *layers* (list layer)))
+    (multiple-value-bind (text ranges)
+        (expansion-printer-bindings
+         (lambda ()
+           (swank/tracking-printer:print-tracking
+            expansion (mapcar #'node-object nodes) :printer *printer*)))
+      (setf (layer-text layer) text
+            (layer-nodes layer) nodes)
+      (loop for node in nodes
+            for range across ranges
+            do (when range
+                 (setf (node-start node) (car range)
+                       (node-end node) (cdr range)
+                       (node-text node) (subseq text (car range) (cdr range))))))
+    instrumented))
+
+(defun walk-macro-call (source elements env)
+  "A macro call the walker has no rule for.
+Left whole unless it is one the user asked to see expanded, in which
+case the expansion is walked and takes its place -- so that stepping
+goes through the code that will actually run."
+  (declare (ignore elements))
+  (if (not (expandable-p source))
+      (values (raw source) :macro)
+      (let ((expansion (handler-case (macroexpand-1 (raw source))
+                         (error () nil))))
+        (if (null expansion)
+            (values (raw source) :macro)
+            (multiple-value-bind (start end) (source-range source)
+              (let ((call-node (register-node :macro start end
+                                              (when (and *source* start end)
+                                                (subseq *source* start end)))))
+                (setf (node-layer call-node) *layer*
+                      (node-object call-node) (raw source))
+                (push call-node (layer-nodes *layer*))
+                (push call-node *walked-nodes*)
+                ;; The call is the step point; the expansion is what it
+                ;; runs.  WRAP is not used here because the node has to
+                ;; exist before the expansion can point back at it.
+                (values `(%step ,(node-id call-node) ,*context-var*
+                                ,(walk-expansion expansion env call-node))
+                        :no-wrap)))))))
+
 (defvar *special-walkers* (make-hash-table :test #'eq))
 (defvar *macro-walkers* (make-hash-table :test #'eq))
 
@@ -304,6 +433,8 @@ under -- or :NO-WRAP for a form that is not a step point."
              ((local-function-p operator env)
               (values (walk-call elements env) :call))
              ((local-macro-p operator env)
+              ;; A MACROLET expander is not available to MACROEXPAND-1
+              ;; here, so these stay whole whatever the policy says.
               (values (raw cst) :macro))
              ((gethash operator *special-walkers*)
               (funcall (gethash operator *special-walkers*) cst elements env))
@@ -315,7 +446,7 @@ under -- or :NO-WRAP for a form that is not a step point."
              ((special-operator-p operator)
               (values (raw cst) :form))
              ((macro-function operator)
-              (values (raw cst) :macro))
+              (walk-macro-call cst elements env))
              (t
               (values (walk-call elements env) :call)))))))))
 
@@ -562,9 +693,16 @@ looking at a definition."
           ((/= start-a start-b) (< start-a start-b))
           (t (> (or (node-end a) 0) (or (node-end b) 0))))))
 
-(defun instrument-source (string &key (package *package*) name (evaluate t))
+(defun instrument-source (string &key (package *package*) name (evaluate t)
+                                      (expansion-depth *expansion-depth*)
+                                      (expand *expand*))
   "Instrument the definition in STRING and, unless EVALUATE is false,
-install it.  Returns the DEFINITION."
+install it.  Returns the DEFINITION.
+
+EXPAND says which macro calls to replace by their instrumented
+expansions: NIL for none, T for all of them, or a list of (START . END)
+ranges naming the calls the user asked to see expanded.  EXPANSION-DEPTH
+bounds how far that nesting goes."
   (swank/stepper-reader:ensure-reader)
   (let ((*package* package))
     (multiple-value-bind (cst index bridged)
@@ -572,8 +710,14 @@ install it.  Returns the DEFINITION."
       (declare (ignore index))
       (let* ((*bridged* bridged)
              (*source* string)
+             (*source-kind* :cst)
+             (*expansion-depth* expansion-depth)
+             (*expand* expand)
              (*walked-nodes* '())
              (*context-var* nil)
+             (outermost (make-layer 0 nil nil))
+             (*layer* outermost)
+             (*layers* (list outermost))
              (form (let ((walked (walk cst (make-env))))
                      ;; A definition gets its frame from the lambda it
                      ;; expands to; anything else needs one here, so
@@ -583,9 +727,14 @@ install it.  Returns the DEFINITION."
                          walked
                          `(%frame ,walked))))
              (name (or name (definition-name-from-form (raw cst))))
-             (nodes (sort (coerce *walked-nodes* 'vector) #'node-precedes-p))
-             (definition (make-definition name string package nodes form)))
-        (map nil (lambda (node) (setf (node-definition node) definition)) nodes)
+             (layers *layers*)
+             (definition (make-definition name string package layers form)))
+        (setf (layer-text outermost) string)
+        (dolist (layer layers)
+          (setf (layer-nodes layer)
+                (sort (coerce (layer-nodes layer) 'list) #'node-precedes-p)))
+        (dolist (node *walked-nodes*)
+          (setf (node-definition node) definition))
         (when evaluate
           (eval form))
         (when name
@@ -607,8 +756,9 @@ Finding it needs *SOURCE-LOCATOR*, which the Swank layer provides."
     (when definition
       (let ((*package* (definition-package definition)))
         (eval (read-from-string (definition-source definition))))
-      (map nil (lambda (node) (setf (node-breakpoint node) nil))
-           (definition-nodes definition))
+      (dolist (layer (definition-layers definition))
+        (dolist (node (layer-nodes layer))
+          (setf (node-breakpoint node) nil)))
       (remhash name *definitions*)
       t)))
 

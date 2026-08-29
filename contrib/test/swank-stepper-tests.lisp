@@ -434,6 +434,75 @@
       (swank/stepper:uninstrument-all))))
 
 
+;;;; Macro expansions as layers of their own
+
+(defmacro corpus-twice (form)
+  "A macro whose expansion is worth stepping through."
+  (let ((value (gensym "VALUE")))
+    `(let ((,value ,form))
+       (list ,value ,value))))
+
+(defun test-expansion-layers ()
+  (let ((package (find-package '#:swank/stepper-tests))
+        (source "(defun expanded-fn (n) (corpus-twice (note n)))"))
+    ;; Left alone, a macro call is one step point and nothing more.
+    (let ((definition (handler-bind ((warning #'muffle-warning))
+                        (swank/stepper:instrument-source source :package package))))
+      (check "without expansion a macro call is a single step point"
+             '("(corpus-twice (note n))")
+             (map 'list #'swank/stepper:node-text
+                  (swank/stepper:definition-nodes definition)))
+      (check "and there is only the one layer"
+             1
+             (length (swank/stepper:definition-layers definition))))
+    ;; Asked to expand, the call keeps its step point and gains a layer.
+    (let* ((definition (handler-bind ((warning #'muffle-warning))
+                         (swank/stepper:instrument-source
+                          source :package package :expand t :expansion-depth 1)))
+           (layers (swank/stepper:definition-layers definition))
+           (expansion (second layers)))
+      (check "expanding adds a layer" 2 (length layers))
+      (check "the new layer is anchored to the macro call"
+             "(corpus-twice (note n))"
+             (swank/stepper:node-text (swank/stepper:layer-call expansion)))
+      (check "the layer's text is the printed expansion"
+             '(list value value)
+             (let ((form (read-from-string (swank/stepper:layer-text expansion))))
+               ;; (LET ((#:VALUE (NOTE N))) (LIST #:VALUE #:VALUE))
+               (list (first (third form))
+                     (if (second (third form)) 'value)
+                     (if (third (third form)) 'value))))
+      (check "every step point in the layer knows its text"
+             t
+             (every (lambda (node)
+                      (let ((text (swank/stepper:node-text node)))
+                        (and text
+                             (string= text
+                                      (subseq (swank/stepper:layer-text expansion)
+                                              (swank/stepper:node-start node)
+                                              (swank/stepper:node-end node))))))
+                    (swank/stepper:layer-nodes expansion)))
+      (check "the expansion's own subforms became step points, in order"
+             '(let note list)
+             (mapcar (lambda (node)
+                       (first (read-from-string (swank/stepper:node-text node))))
+                     (swank/stepper:layer-nodes expansion)))
+      ;; And the instrumented definition still does what it did.
+      (check "the expanded definition behaves like the original"
+             '((3 3) (3))
+             (let ((*effects* '()))
+               (list (funcall (find-symbol "EXPANDED-FN" '#:swank/stepper-tests) 3)
+                     (reverse *effects*))))
+      ;; Stepping goes through the expansion, not over it.
+      (check "stepping enters the expansion"
+             '("(corpus-twice (note n))" "(NOTE N)")
+             (let ((visited (trace-of '(expanded-fn 3) :into :into)))
+               (list (first visited)
+                     (find "(NOTE N)" visited :test #'string=)))))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
+
 ;;;; Definitions that use custom reader macros
 
 (defun bracket-readtable ()
@@ -540,6 +609,7 @@ real code uses -- named-readtables, cl-interpol, and the like."
     (test-equivalence)
     (test-step-points)
     (test-stepping)
+    (test-expansion-layers)
     (test-reader-macros)
     (test-arming)
     (test-locals)

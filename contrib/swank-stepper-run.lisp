@@ -39,6 +39,17 @@
    #:node-text
    #:node-definition
    #:node-breakpoint
+   #:node-layer
+   #:layer
+   #:layer-id
+   #:layer-text
+   #:layer-parent
+   #:layer-call
+   #:layer-nodes
+   #:layer-depth
+   #:definition-layers
+   #:*printer*
+   #:*expansion-depth*
    #:find-node
    #:set-breakpoint
    ;; Running
@@ -91,7 +102,13 @@
   ;; The source text itself, for frontends that do not have the file.
   text
   (breakpoint nil)
-  (definition nil))
+  (definition nil)
+  ;; Which layer the range belongs to: the definition as the user wrote
+  ;; it, or a macro expansion spliced into it.
+  (layer nil)
+  ;; The form this node was made from.  Only interesting for expansions,
+  ;; where the printer has to be told which objects to locate.
+  (object nil))
 
 (defun print-node (node stream)
   (print-unreadable-object (node stream :type t)
@@ -113,6 +130,33 @@
 (defun set-breakpoint (node &optional (value t))
   "Make :CONTINUE stop at NODE, or stop it doing so when VALUE is NIL."
   (setf (node-breakpoint node) value))
+
+
+;;;; Layers
+;;;
+;;; A definition is not always one piece of text.  Expanding a macro
+;;; call gives a second piece -- the printed expansion -- with step
+;;; points of its own, anchored to the range the call occupied in its
+;;; parent.  Emacs shows a layer by splicing its text into the buffer
+;;; where the call was, which is exactly what macrostep does.
+
+(defstruct (layer (:constructor make-layer (id parent call)))
+  (id 0 :type fixnum)
+  ;; The text this layer's ranges are offsets into.  For the outermost
+  ;; layer that is the definition's source; for an expansion it is the
+  ;; printed expansion, filled in once the walk knows what to print.
+  (text nil)
+  ;; The layer this one was expanded inside of, and the step point whose
+  ;; form was expanded.  Both NIL for the outermost layer.
+  parent
+  call
+  ;; This layer's step points, in source order.
+  (nodes '()))
+
+(defun layer-depth (layer)
+  (if (or (null layer) (null (layer-parent layer)))
+      0
+      (1+ (layer-depth (layer-parent layer)))))
 
 
 ;;;; Lexical contexts
