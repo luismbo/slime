@@ -1,0 +1,474 @@
+;;; swank-stepper-tests.lisp -- tests for the portable stepper
+;;
+;; Author: Luís Oliveira <luismbo@gmail.com>
+;; License: Public Domain
+;;
+;;; Description:
+;;
+;; The important test here is semantic equivalence: for a corpus of
+;; definitions, the instrumented version has to agree with the original
+;; on the values it returns, how many of them there are, the order of its
+;; side effects, and its non-local exits.  That is the property that
+;; stops the walker from quietly breaking user code.
+;;
+;; The rest checks that step points land where they should, that step
+;; over and step out mean what they say, and that a frontend can read and
+;; evaluate in the lexical scope of a step point.
+;;
+;; Usage, from the top of the SLIME tree:
+;;
+;;   make -C contrib check-stepper
+
+(defpackage swank/stepper-tests
+  (:use cl)
+  (:export #:run-tests #:run-tests-and-exit))
+
+(in-package swank/stepper-tests)
+
+(defvar *failures* 0)
+(defvar *checks* 0)
+
+(defun report (okp name detail)
+  (incf *checks*)
+  (unless okp (incf *failures*))
+  (format t "~&~:[FAIL~;ok  ~]  ~A~@[~%        ~A~]~%" okp name (unless okp detail)))
+
+(defmacro check (name expected form &key (test '#'equalp))
+  (let ((got (gensym "GOT")) (want (gensym "WANT")))
+    `(let ((,want ,expected)
+           (,got (handler-case ,form
+                   (error (condition)
+                     (list :error (princ-to-string condition))))))
+       (report (funcall ,test ,got ,want) ,name
+               (format nil "expected ~S~%        got      ~S" ,want ,got)))))
+
+
+;;;; A frontend that plays a script and records what it saw
+
+(defclass scripted-frontend (swank/stepper:frontend)
+  ((commands :initarg :commands :accessor commands :initform '())
+   (visited :accessor visited :initform '())
+   (values-seen :accessor values-seen :initform '())
+   (contexts :accessor contexts :initform '())))
+
+(defmethod swank/stepper:report-hit ((frontend scripted-frontend) node context)
+  (push (swank/stepper:node-text node) (visited frontend))
+  (push context (contexts frontend)))
+
+(defmethod swank/stepper:read-command ((frontend scripted-frontend) node context)
+  (declare (ignore node context))
+  (if (commands frontend)
+      (pop (commands frontend))
+      :off))
+
+(defmethod swank/stepper:report-return ((frontend scripted-frontend) node values)
+  (declare (ignore node))
+  (push values (values-seen frontend)))
+
+(defun trace-of (form &rest commands)
+  "Step through FORM answering COMMANDS, and return the forms visited."
+  (let ((frontend (make-instance 'scripted-frontend :commands commands)))
+    (swank/stepper:step-form form :frontend frontend)
+    (reverse (visited frontend))))
+
+
+;;;; Semantic equivalence
+
+(defvar *effects* '()
+  "Side effects recorded by the corpus definitions.")
+
+(defun note (thing)
+  (push thing *effects*)
+  thing)
+
+(defmacro corpus-macro (x)
+  "A global macro for the corpus to shadow locally."
+  `(list :expanded ,x))
+
+(defparameter *corpus*
+  '(("recursion"
+     "(defun corpus-fib (n) (if (< n 2) n (+ (corpus-fib (- n 1)) (corpus-fib (- n 2)))))"
+     (corpus-fib 7))
+    ("multiple values"
+     "(defun corpus-values () (values 1 2 3))"
+     (corpus-values))
+    ("no values"
+     "(defun corpus-no-values () (values))"
+     (corpus-no-values))
+    ("optional and aux arguments"
+     "(defun corpus-optional (a &optional (b 2) (c b supplied) &aux (d (list a b)))
+        (list a b c supplied d))"
+     (corpus-optional 1 20))
+    ("keyword arguments"
+     "(defun corpus-key (a &key (b 2) ((:see c) 3)) (list a b c))"
+     (corpus-key 1 :see 30))
+    ("rest arguments"
+     "(defun corpus-rest (&rest arguments) (apply #'+ arguments))"
+     (corpus-rest 1 2 3))
+    ("docstring and declarations"
+     "(defun corpus-declared (n)
+        \"Doubles N.\"
+        (declare (type integer n) (optimize (safety 3)))
+        (* n 2))"
+     (corpus-declared 21))
+    ("ignored variables"
+     "(defun corpus-ignored (a b) (declare (ignore b)) a)"
+     (corpus-ignored 1 2))
+    ("let and let*"
+     "(defun corpus-let (x)
+        (let ((a (note 1)) (b (note 2)))
+          (let* ((c (+ a x)) (d (+ c 1)))
+            (list a b c d))))"
+     (corpus-let 10))
+    ("side effect order"
+     "(defun corpus-order ()
+        (list (note 1) (note 2) (progn (note 3) (note 4))))"
+     (corpus-order))
+    ("block and return-from"
+     "(defun corpus-block (n)
+        (block done
+          (note :before)
+          (when (> n 0) (return-from done :positive))
+          (note :after)
+          :other))"
+     (corpus-block 1))
+    ("tagbody and go"
+     "(defun corpus-tagbody (n)
+        (let ((total 0))
+          (tagbody
+           top
+             (when (> n 0)
+               (incf total n)
+               (decf n)
+               (go top)))
+          total))"
+     (corpus-tagbody 4))
+    ("catch and throw"
+     "(defun corpus-catch ()
+        (catch 'tag (note :in) (throw 'tag :thrown) (note :never)))"
+     (corpus-catch))
+    ("unwind-protect runs cleanups"
+     "(defun corpus-unwind ()
+        (catch 'tag
+          (unwind-protect (throw 'tag (note :body))
+            (note :cleanup))))"
+     (corpus-unwind))
+    ("flet and labels"
+     "(defun corpus-flet (n)
+        (flet ((double (x) (* x 2)))
+          (labels ((countdown (i acc)
+                     (if (zerop i) acc (countdown (1- i) (double acc)))))
+            (countdown n 1))))"
+     (corpus-flet 3))
+    ("a local function shadowing a macro"
+     "(defun corpus-shadow (x)
+        (flet ((corpus-macro (a) (list :not-a-macro (note a))))
+          (corpus-macro x)))"
+     (corpus-shadow 5))
+    ("macrolet"
+     "(defun corpus-macrolet (x)
+        (macrolet ((twice (form) `(list ,form ,form)))
+          (twice (note x))))"
+     (corpus-macrolet :m))
+    ("symbol-macrolet"
+     "(defun corpus-symbol-macrolet ()
+        (let ((cell (list 1 2)))
+          (symbol-macrolet ((head (car cell)))
+            (setf head 10)
+            cell)))"
+     (corpus-symbol-macrolet))
+    ("multiple-value-bind"
+     "(defun corpus-mvb ()
+        (multiple-value-bind (a b) (floor 17 5) (list a b)))"
+     (corpus-mvb))
+    ("destructuring-bind"
+     "(defun corpus-dbind (list)
+        (destructuring-bind (a (b . c) &key d) list (list a b c d)))"
+     (corpus-dbind '(1 (2 3) :d 4)))
+    ("case and cond"
+     "(defun corpus-case (x)
+        (cond ((eql x 1) (case x (1 :one) (t :other)))
+              (t :none)))"
+     (corpus-case 1))
+    ("dolist and dotimes"
+     "(defun corpus-iteration ()
+        (let ((total 0))
+          (dolist (x '(1 2 3)) (dotimes (i x) (incf total)))
+          total))"
+     (corpus-iteration))
+    ("loop stays opaque but runs"
+     "(defun corpus-loop (n) (loop for i from 1 to n sum i))"
+     (corpus-loop 4))
+    ("setq and places"
+     "(defun corpus-setq ()
+        (let ((a 1) (list (list 1 2)))
+          (setq a 2)
+          (setf (second list) a)
+          (list a list)))"
+     (corpus-setq))
+    ("quoted data is left alone"
+     "(defun corpus-quote () '(if (a) (b) (c)))"
+     (corpus-quote))
+    ("backquote"
+     "(defun corpus-backquote (x) `(a ,x ,@(list x x)))"
+     (corpus-backquote 9))
+    ("the and locally"
+     "(defun corpus-the (n)
+        (locally (declare (optimize speed)) (the integer (+ n 1))))"
+     (corpus-the 1))
+    ("higher order functions"
+     "(defun corpus-mapcar (list) (mapcar (lambda (x) (* x x)) list))"
+     (corpus-mapcar '(1 2 3)))
+    ("nested lambda closes over its scope"
+     "(defun corpus-closure (n) (funcall (lambda (x) (+ x n)) 1))"
+     (corpus-closure 41)))
+  "Definition, and a call to it, for the equivalence test.")
+
+(defun run-corpus-entry (name source call)
+  (let ((package (find-package '#:swank/stepper-tests)))
+    (flet ((run ()
+             (let ((*effects* '()))
+               (let ((values (multiple-value-list (eval call))))
+                 (list values (reverse *effects*))))))
+      ;; The original, then the instrumented version, run the same way.
+      (let* ((*package* package)
+             ;; Redefining each corpus function twice is the point here.
+             (original (handler-bind ((warning #'muffle-warning))
+                         (eval (read-from-string source))
+                         (run)))
+             (instrumented (handler-bind ((warning #'muffle-warning))
+                             (swank/stepper:instrument-source
+                              source :package package)
+                             (run))))
+        (report (equalp original instrumented)
+                (format nil "~A: instrumented code behaves the same" name)
+                (format nil "original     ~S~%        instrumented ~S"
+                        original instrumented))))))
+
+(defun test-equivalence ()
+  (dolist (entry *corpus*)
+    (destructuring-bind (name source call) entry
+      (run-corpus-entry name source call)))
+  (handler-bind ((warning #'muffle-warning))
+    (swank/stepper:uninstrument-all)))
+
+
+;;;; Step points
+
+(defun test-step-points ()
+  (let ((definition (swank/stepper:instrument-source
+                     "(defun points-fib (n)
+  (if (< n 2)
+      n
+      (+ (points-fib (- n 1)) (points-fib (- n 2)))))"
+                     :package (find-package '#:swank/stepper-tests))))
+    (check "every step point knows its source text"
+           t
+           (every (lambda (node) (stringp (swank/stepper:node-text node)))
+                  (swank/stepper:definition-nodes definition)))
+    (check "step points are the evaluated subforms"
+           '("(if (< n 2)
+      n
+      (+ (points-fib (- n 1)) (points-fib (- n 2))))"
+             "(< n 2)"
+             "(+ (points-fib (- n 1)) (points-fib (- n 2)))"
+             "(points-fib (- n 1))"
+             "(- n 1)"
+             "(points-fib (- n 2))"
+             "(- n 2)")
+           (map 'list #'swank/stepper:node-text
+                (swank/stepper:definition-nodes definition)))
+    (check "a node's range points back at the source"
+           "(< n 2)"
+           (let ((node (aref (swank/stepper:definition-nodes definition) 1)))
+             (subseq (swank/stepper:definition-source definition)
+                     (swank/stepper:node-start node)
+                     (swank/stepper:node-end node)))))
+  (let ((definition (swank/stepper:instrument-source
+                     "(defun points-tags (n)
+  (tagbody top (when (> n 0) (decf n) (go top))))"
+                     :package (find-package '#:swank/stepper-tests))))
+    (check "tags are not step points"
+           nil
+           (find "top" (swank/stepper:definition-nodes definition)
+                 :key #'swank/stepper:node-text :test #'equal)))
+  (let ((definition (swank/stepper:instrument-source
+                     "(defun points-macro (n) (loop for i to n sum i))"
+                     :package (find-package '#:swank/stepper-tests))))
+    (check "an unknown macro call is one step point"
+           '(:macro)
+           (map 'list #'swank/stepper:node-kind
+                (swank/stepper:definition-nodes definition))))
+  (handler-bind ((warning #'muffle-warning))
+    (swank/stepper:uninstrument-all)))
+
+
+;;;; Stepping
+
+(defun test-stepping ()
+  (let ((package (find-package '#:swank/stepper-tests)))
+    (swank/stepper:instrument-source
+     "(defun step-outer (x) (list (step-inner (+ x 1)) (identity :after)))"
+     :package package)
+    (swank/stepper:instrument-source
+     "(defun step-inner (y) (* y 2))" :package package)
+    (check "step into visits every form in evaluation order"
+           '("(list (step-inner (+ x 1)) (identity :after))"
+             "(step-inner (+ x 1))"
+             "(+ x 1)"
+             "(* y 2)"
+             "(identity :after)")
+           (trace-of '(step-outer 1) :into :into :into :into :into))
+    (check "step over skips the subforms and the callee"
+           '("(list (step-inner (+ x 1)) (identity :after))"
+             "(step-inner (+ x 1))"
+             "(identity :after)")
+           (trace-of '(step-outer 1) :into :next :into))
+    (check "step out returns to the caller"
+           '("(list (step-inner (+ x 1)) (identity :after))"
+             "(step-inner (+ x 1))"
+             "(+ x 1)"
+             "(* y 2)"
+             "(identity :after)")
+           (trace-of '(step-outer 1) :into :into :into :out :into))
+    (check "continue with no breakpoints runs to the end"
+           '("(list (step-inner (+ x 1)) (identity :after))")
+           (trace-of '(step-outer 1) :continue))
+    (check "continue stops at a breakpoint"
+           '("(list (step-inner (+ x 1)) (identity :after))" "(* y 2)")
+           (let* ((definition (swank/stepper:find-definition 'step-inner))
+                  (node (aref (swank/stepper:definition-nodes definition) 0)))
+             (swank/stepper:set-breakpoint node)
+             (unwind-protect (trace-of '(step-outer 1) :continue :continue)
+               (swank/stepper:set-breakpoint node nil))))
+    (check "quit abandons the computation"
+           :quit
+           (let ((frontend (make-instance 'scripted-frontend :commands '(:quit))))
+             (swank/stepper:step-form '(step-outer 1) :frontend frontend)))
+    (check "an instrumented function still works outside a session"
+           '(4 :after)
+           (funcall (find-symbol "STEP-OUTER" '#:swank/stepper-tests) 1))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))
+    (check "uninstrumenting restores the original definition"
+           '(4 :after)
+           (funcall (find-symbol "STEP-OUTER" '#:swank/stepper-tests) 1))
+    (check "and leaves nothing instrumented"
+           '()
+           (swank/stepper:instrumented-definitions))))
+
+
+;;;; Locals and evaluation in context
+
+(defun first-context (form &rest commands)
+  "The outermost lexical context seen while stepping FORM."
+  (let ((frontend (make-instance 'scripted-frontend :commands commands)))
+    (swank/stepper:step-form form :frontend frontend)
+    (find-if-not #'null (reverse (contexts frontend)))))
+
+(defun all-contexts (form &rest commands)
+  (let ((frontend (make-instance 'scripted-frontend :commands commands)))
+    (swank/stepper:step-form form :frontend frontend)
+    (remove nil (reverse (contexts frontend)))))
+
+(defun test-locals ()
+  (let ((package (find-package '#:swank/stepper-tests)))
+    (swank/stepper:instrument-source
+     "(defun locals-sum (a b)
+        (let ((total (+ a b)))
+          (* total 2)))"
+     :package package)
+    (let ((context (first-context '(locals-sum 3 4) :into :into :into)))
+      (check "a context offers the variables in scope"
+             '(a b)
+             (swank/stepper:context-names context))
+      (check "a context reads them"
+             '((a . 3) (b . 4))
+             (swank/stepper:context-alist context))
+      (check "a context evaluates a form in the lexical scope"
+             14
+             (swank/stepper:context-eval context '(* (+ a b) 2)))
+      (check "a context sets a variable"
+             99
+             (progn (setf (swank/stepper:context-value context 'a) 99)
+                    (swank/stepper:context-value context 'a))))
+    ;; The inner LET's variable shows up once we are inside its body.
+    (check "an inner scope adds its own variables"
+           t
+           (and (find-if (lambda (context)
+                           (member 'total (swank/stepper:context-names context)))
+                         (all-contexts '(locals-sum 3 4) :into :into :into :into))
+                t))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
+
+;;;; The text-mode frontend
+
+(defun tty-transcript (script form)
+  "Step through FORM feeding SCRIPT to the text-mode frontend."
+  (let* ((input (make-string-input-stream script))
+         (output (make-string-output-stream))
+         (io (make-two-way-stream input output))
+         (swank/stepper::*tty-frontend*
+           (make-instance 'swank/stepper::tty-frontend :stream io)))
+    (let ((result (swank/stepper:step-in-tty form)))
+      (values (get-output-stream-string output) result))))
+
+(defun test-tty ()
+  (let ((package (find-package '#:swank/stepper-tests)))
+    (swank/stepper:instrument-source
+     "(defun tty-fib (n)
+  (if (< n 2)
+      n
+      (+ (tty-fib (- n 1)) (tty-fib (- n 2)))))"
+     :package package)
+    (multiple-value-bind (transcript result)
+        (tty-transcript (format nil "s~%e (* n 100)~%c~%") '(tty-fib 4))
+      (check "the text-mode stepper runs the computation" 3 result)
+      (check "it marks the current form in the source"
+             t
+             (and (search "»(if (< n 2)" transcript) t))
+      (check "it shows the locals"
+             t
+             (and (search "N = 4" transcript) t))
+      (check "it evaluates in the lexical scope of the step point"
+             t
+             (and (search "=> 400" transcript) t))
+      (check "it says where it stopped"
+             t
+             (and (search "TTY-FIB:2:2" transcript) t)))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
+
+;;;; Running everything
+
+(defun run-tests ()
+  "Run every check.  Returns true if they all passed."
+  (let ((*failures* 0)
+        (*checks* 0)
+        (*package* (find-package '#:swank/stepper-tests))
+        (*read-eval* t))
+    (test-equivalence)
+    (test-step-points)
+    (test-stepping)
+    (test-locals)
+    (test-tty)
+    (format t "~&~%~D check~:P, ~D failure~:P~%" *checks* *failures*)
+    (zerop *failures*)))
+
+(defun run-tests-and-exit ()
+  "Run the tests, then exit with a status the shell can test."
+  (let ((code (if (run-tests) 0 1)))
+    (finish-output)
+    #+sbcl      (sb-ext:exit :code code)
+    #+clozure   (ccl:quit code)
+    #+ecl       (ext:quit code)
+    #+clasp     (core:quit code)
+    #+clisp     (ext:exit code)
+    #+armedbear (extensions:quit :status code)
+    #+allegro   (excl:exit code :quiet t)
+    #+lispworks (lispworks:quit :status code)
+    #-(or sbcl clozure ecl clasp clisp armedbear allegro lispworks)
+    (error "Don't know how to exit ~A." (lisp-implementation-type))))
