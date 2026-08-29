@@ -434,6 +434,62 @@
       (swank/stepper:uninstrument-all))))
 
 
+;;;; Definitions that use custom reader macros
+
+(defun bracket-readtable ()
+  "A readtable with a [a b c] macro, standing in for the reader macros
+real code uses -- named-readtables, cl-interpol, and the like."
+  (let ((readtable (copy-readtable)))
+    (set-macro-character #\[ (lambda (stream char)
+                               (declare (ignore char))
+                               (cons 'list (read-delimited-list #\] stream t)))
+                         nil readtable)
+    (set-macro-character #\] (get-macro-character #\)) nil readtable)
+    readtable))
+
+(defun test-reader-macros ()
+  (let ((*readtable* (bracket-readtable))
+        (package (find-package '#:swank/stepper-tests))
+        (source "(defun bracket-fn (x)
+  (length [x (+ x 1) (note x)]))"))
+    (let ((definition (handler-bind ((warning #'muffle-warning))
+                        (swank/stepper:instrument-source source :package package))))
+      (check "a definition using a custom reader macro can be instrumented"
+             3
+             (funcall (find-symbol "BRACKET-FN" '#:swank/stepper-tests) 1))
+      (check "what the host reader produced is a single step point"
+             '("(length [x (+ x 1) (note x)])" "[x (+ x 1) (note x)]")
+             (map 'list #'swank/stepper:node-text
+                  (swank/stepper:definition-nodes definition)))
+      (check "and it is marked as opaque, like an unexpanded macro"
+             '(:call :macro)
+             (map 'list #'swank/stepper:node-kind
+                  (swank/stepper:definition-nodes definition)))
+      (check "its range is exactly the text the host reader consumed"
+             "[x (+ x 1) (note x)]"
+             (let ((node (aref (swank/stepper:definition-nodes definition) 1)))
+               (subseq source (swank/stepper:node-start node)
+                       (swank/stepper:node-end node)))))
+    ;; And the instrumented version still behaves like the original.
+    (let ((original (handler-bind ((warning #'muffle-warning))
+                      (eval (read-from-string source))
+                      (let ((*effects* '()))
+                        (list (funcall (find-symbol "BRACKET-FN"
+                                                    '#:swank/stepper-tests)
+                                       2)
+                              (reverse *effects*)))))
+          (instrumented (handler-bind ((warning #'muffle-warning))
+                          (swank/stepper:instrument-source source :package package)
+                          (let ((*effects* '()))
+                            (list (funcall (find-symbol "BRACKET-FN"
+                                                        '#:swank/stepper-tests)
+                                           2)
+                                  (reverse *effects*))))))
+      (check "and behaves exactly like the original" original instrumented))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
+
 ;;;; The text-mode frontend
 
 (defun tty-transcript (script form)
@@ -484,6 +540,7 @@
     (test-equivalence)
     (test-step-points)
     (test-stepping)
+    (test-reader-macros)
     (test-arming)
     (test-locals)
     (test-tty)
