@@ -84,6 +84,13 @@ check-stepper-reader:
 	        --load test/swank-stepper-reader-tests.lisp		\
 	        --eval "(swank/stepper-reader-tests:run-tests-and-exit)"
 
+check-stepper:
+	$(LISP) --non-interactive						\
+	        --load ../swank-loader.lisp				\
+	        --eval "(swank-loader:init :load-contribs t)"		\
+	        --load test/swank-stepper-tests.lisp			\
+	        --eval "(swank/stepper-tests:run-tests-and-exit)"
+
 check-fancy: compile
 	$(EMACS) -Q --batch  $(LOAD_PATH) -L test			\
 	        --eval "(setq debug-on-error t)"			\

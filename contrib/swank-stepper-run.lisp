@@ -1,0 +1,325 @@
+;;; swank-stepper-run.lisp -- the stepper's runtime
+;;
+;; Author: Luís Oliveira <luismbo@gmail.com>
+;; License: Public Domain
+;;
+;;; Description:
+;;
+;; Instrumented code is ordinary code with every evaluated subform
+;; wrapped in %STEP.  This file is what %STEP calls: the node registry,
+;; the rules deciding whether to stop, and the protocol a user interface
+;; implements to be told about it.
+;;
+;; Nothing here knows about Swank or Emacs.  The text-mode frontend in
+;; swank-stepper-tty.lisp and the scripted frontend the tests use are
+;; both ordinary implementations of the same five generic functions.
+
+(defpackage swank/stepper
+  (:use cl)
+  (:export
+   ;; Instrumenting (swank-stepper-walk.lisp)
+   #:*source-locator*
+   #:*capture-locals*
+   #:instrument
+   #:instrument-source
+   #:uninstrument
+   #:uninstrument-all
+   #:instrumented-definitions
+   #:find-definition
+   #:definition
+   #:definition-name
+   #:definition-source
+   #:definition-nodes
+   ;; Nodes
+   #:node
+   #:node-id
+   #:node-kind
+   #:node-start
+   #:node-end
+   #:node-text
+   #:node-definition
+   #:node-breakpoint
+   #:find-node
+   #:set-breakpoint
+   ;; Running
+   #:with-stepping
+   #:step-form
+   #:steppingp
+   #:*frontend*
+   ;; The frontend protocol
+   #:frontend
+   #:tty-frontend
+   #:step-in-tty
+   #:report-hit
+   #:read-command
+   #:report-return
+   #:report-message
+   ;; Lexical contexts handed to a frontend
+   #:context
+   #:context-names
+   #:context-value
+   #:context-alist
+   #:context-eval
+   ;; Called by instrumented code
+   #:%step
+   #:%frame))
+
+(in-package swank/stepper)
+
+
+;;;; Nodes
+;;;
+;;; A node is one step point: a subform of an instrumented definition,
+;;; together with where it came from in the source text.  Instrumented
+;;; code refers to nodes by index into *NODES*, so a step point costs
+;;; one fixnum in the compiled code.
+
+(defstruct (node (:constructor %make-node (id kind start end text))
+                 (:print-object print-node))
+  (id 0 :type fixnum)
+  ;; :FORM for an ordinary subform, :CALL for a call to an instrumented
+  ;; function, :MACRO for an unexpanded macro call, :BODY for the body
+  ;; of a definition.
+  (kind :form)
+  ;; Character range in the source string the definition was read from,
+  ;; or NIL if the reader could not say.
+  start
+  end
+  ;; The source text itself, for frontends that do not have the file.
+  text
+  (breakpoint nil)
+  (definition nil))
+
+(defun print-node (node stream)
+  (print-unreadable-object (node stream :type t)
+    (format stream "~D ~A ~@[~S~]" (node-id node) (node-kind node)
+            (node-text node))))
+
+(defvar *nodes* (make-array 256 :adjustable t :fill-pointer 0)
+  "Every node of every definition instrumented in this image.")
+
+(defun find-node (id)
+  (when (< -1 id (fill-pointer *nodes*))
+    (aref *nodes* id)))
+
+(defun register-node (kind start end text)
+  (let ((node (%make-node (fill-pointer *nodes*) kind start end text)))
+    (vector-push-extend node *nodes*)
+    node))
+
+(defun set-breakpoint (node &optional (value t))
+  "Make :CONTINUE stop at NODE, or stop it doing so when VALUE is NIL."
+  (setf (node-breakpoint node) value))
+
+
+;;;; Lexical contexts
+;;;
+;;; The walker emits one of these per binding scope: closures over the
+;;; variables visible there.  It is how a frontend can show locals, set
+;;; them, and evaluate a form as if it stood at the step point -- which
+;;; no portable backend interface can offer.
+
+(defstruct (context (:constructor make-context (names getter setter evaluator)))
+  (names '() :type list)
+  getter
+  setter
+  evaluator)
+
+(defun context-value (context name)
+  "The value of the lexical variable NAME at the step point."
+  (funcall (context-getter context) name))
+
+(defun (setf context-value) (value context name)
+  (funcall (context-setter context) name value)
+  value)
+
+(defun context-alist (context)
+  "The visible lexical variables and their values, innermost first."
+  (loop for name in (context-names context)
+        collect (cons name (context-value context name))))
+
+(defun context-eval (context form)
+  "Evaluate FORM with the lexical variables of the step point in scope.
+Assignments to those variables do not propagate back."
+  (if context
+      (funcall (context-evaluator context) form)
+      (eval form)))
+
+
+;;;; Frontends
+;;;
+;;; A frontend is anything that answers these.  READ-COMMAND must return
+;;; one of :INTO, :NEXT, :OUT, :CONTINUE, :OFF (finish without stepping)
+;;; or :QUIT (abandon the computation).
+
+(defclass frontend () ()
+  (:documentation "Base class for stepper user interfaces."))
+
+(defgeneric report-hit (frontend node context)
+  (:documentation "Tell the user the stepper stopped before NODE.")
+  (:method ((frontend t) node context)
+    (declare (ignore node context))))
+
+(defgeneric read-command (frontend node context)
+  (:documentation "Ask the user what to do next.")
+  (:method ((frontend t) node context)
+    (declare (ignore node context))
+    :continue))
+
+(defgeneric report-return (frontend node values)
+  (:documentation "Tell the user NODE returned VALUES.
+VALUES is :NON-LOCAL-EXIT if it did not return normally.")
+  (:method ((frontend t) node values)
+    (declare (ignore node values))))
+
+(defgeneric report-message (frontend control &rest arguments)
+  (:documentation "Show the user a message.")
+  (:method ((frontend t) control &rest arguments)
+    (declare (ignore control arguments))))
+
+
+;;;; Session state
+;;;
+;;; All per-thread: a session steps the thread that started it, and a
+;;; hit in any other thread runs straight through.  Queueing hits from
+;;; several threads would need a frontend that can say which one it is
+;;; talking about, which no frontend does yet.
+
+(defvar *stepping* nil
+  "True while this thread is inside a stepping session.")
+
+(defvar *mode* :off
+  "One of :INTO, :OVER, :OUT, :RUN or :OFF.")
+
+(defvar *depth* 0
+  "How many instrumented function bodies this thread is inside.")
+
+(defvar *form-depth* 0
+  "How many instrumented forms this thread is inside.
+Counting frames is not enough to step over a form: the subforms of the
+form being stepped over are evaluated in the same frame it is.")
+
+(defvar *stop-depth* 0
+  "The frame depth at which the last :OUT command was given.")
+
+(defvar *stop-form-depth* 0
+  "The form depth at which the last :NEXT command was given.")
+
+(defvar *frontend* nil
+  "The frontend of the session running in this thread.")
+
+(defun steppingp ()
+  "True if this thread is stepping."
+  (and *stepping* *frontend* t))
+
+(defun stop-here-p (node)
+  (ecase *mode*
+    (:into t)
+    ;; Step over: anything nested inside the form we stepped over is
+    ;; deeper than it, whether or not it is in another frame.
+    (:over (<= *form-depth* *stop-form-depth*))
+    ;; Step out: back in a caller of the frame we were in.
+    (:out (< *depth* *stop-depth*))
+    (:run (and (node-breakpoint node) t))
+    (:off nil)))
+
+(defun apply-command (command)
+  "Set the session mode from a frontend's answer."
+  (ecase command
+    (:into (setf *mode* :into))
+    (:next (setf *mode* :over *stop-form-depth* *form-depth*))
+    (:out (setf *mode* :out *stop-depth* *depth*))
+    (:continue (setf *mode* :run))
+    (:off (setf *mode* :off))
+    (:quit (setf *mode* :off)
+           (throw 'abort-stepping :quit)))
+  command)
+
+(defun stop-at (node context)
+  "Hand NODE to the frontend and act on what it says."
+  (restart-case
+      (progn (report-hit *frontend* node context)
+             (apply-command (read-command *frontend* node context)))
+    (step-into ()
+      :report "Step into the next form."
+      (apply-command :into))
+    (step-next ()
+      :report "Step over the next form."
+      (apply-command :next))
+    (step-out ()
+      :report "Step out of this function."
+      (apply-command :out))
+    (step-continue ()
+      :report "Continue to the next breakpoint."
+      (apply-command :continue))
+    (stop-stepping ()
+      :report "Finish without stepping."
+      (apply-command :off))))
+
+;;; %ENTER and %EXIT are what instrumented code calls.  They are two
+;;; functions rather than one wrapper around the subform so that %STEP
+;;; can expand without mentioning the subform twice: duplicating it
+;;; would square the size of the code at every level of nesting.
+
+(defun %enter (id context)
+  (when *stepping*
+    (let ((node (find-node id)))
+      (when (and node *frontend* (stop-here-p node))
+        (stop-at node context))))
+  nil)
+
+(defun %exit (id values)
+  (when *stepping*
+    (let ((node (find-node id)))
+      (when (and node *frontend* (eq *mode* :into))
+        (report-return *frontend* node values))))
+  values)
+
+(defmacro %step (id context form)
+  "Wrap FORM as the step point ID, with CONTEXT as its lexical scope."
+  (let ((values (gensym "VALUES")))
+    ;; FORM appears once: writing this as (if *stepping* <instrumented>
+    ;; <plain>) would double the code at every level of nesting, which
+    ;; is exponential in the depth of the definition.  The price is that
+    ;; an instrumented definition pays for the value list and the depth
+    ;; binding even when no session is running -- measured at about nine
+    ;; times the runtime of the original on SBCL, or six with
+    ;; *CAPTURE-LOCALS* off.  Instrumentation is opt-in and reversible,
+    ;; so that is the right side of the trade.
+    `(progn
+       (%enter ,id ,context)
+       (let ((,values (let ((*form-depth* (1+ *form-depth*)))
+                        (multiple-value-list ,form))))
+         (%exit ,id ,values)
+         (values-list ,values)))))
+
+(defmacro %frame (&body body)
+  "Mark BODY as the body of an instrumented function.
+This is what makes \"step over\" mean something under recursion."
+  `(let ((*depth* (1+ *depth*)))
+     ,@body))
+
+(defun call-with-stepping (thunk frontend mode)
+  (let ((*frontend* frontend)
+        (*mode* mode)
+        (*depth* 0)
+        (*form-depth* 0)
+        (*stop-depth* 0)
+        (*stop-form-depth* 0)
+        (*stepping* t))
+    (catch 'abort-stepping
+      (funcall thunk))))
+
+(defmacro with-stepping ((&key frontend (mode :into)) &body body)
+  "Evaluate BODY with stepping active, reporting to FRONTEND.
+Returns what BODY returns, or :QUIT if the user abandoned it."
+  `(call-with-stepping (lambda () ,@body) ,frontend ,mode))
+
+(defun step-form (form &key frontend (mode :into))
+  "Evaluate FORM with stepping active.
+Only instrumented definitions have step points, so instrument something
+first."
+  (with-stepping (:frontend frontend :mode mode)
+    (eval form)))
+
+(provide :swank-stepper-run)

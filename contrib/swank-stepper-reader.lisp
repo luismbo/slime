@@ -28,6 +28,11 @@
            #:read-cst-from-string
            #:cst-source
            #:cst-raw
+           #:cst-consp
+           #:cst-null
+           #:cst-first
+           #:cst-rest
+           #:cst-list
            #:reader-error-p))
 
 (in-package swank/stepper-reader)
@@ -88,6 +93,32 @@ order of the upstream systems, so it never has to be maintained here."
                          files (contrib-source-directory)))
     (load spec)))
 
+(defvar *readers* '()
+  "Plist of operation name to function, filled in by RESOLVE-OPERATIONS.")
+
+(defun operation (name)
+  (or (getf *readers* name)
+      (progn (ensure-reader) (getf *readers* name))
+      (error "The vendored reader provides no ~A." name)))
+
+(defun resolve-operations ()
+  (flet ((entry (key package name)
+           (let ((symbol (find-symbol (string name) package)))
+             (unless symbol
+               (error "The vendored ~A does not export ~A." package name))
+             (list key (fdefinition symbol)))))
+    (let ((reader '#:swank/eclector.concrete-syntax-tree)
+          (cst '#:swank/concrete-syntax-tree))
+      (setf *readers*
+            (append (entry :read reader '#:read)
+                    (entry :read-from-string reader '#:read-from-string)
+                    (entry :source cst '#:source)
+                    (entry :raw cst '#:raw)
+                    (entry :consp cst '#:consp)
+                    (entry :null cst '#:null)
+                    (entry :first cst '#:first)
+                    (entry :rest cst '#:rest))))))
+
 (defun ensure-reader (&key (quiet t))
   "Compile and load the vendored reader unless that has already happened.
 Returns T once the reader is usable.  Fasls go where every other Swank
@@ -100,48 +131,66 @@ fasl goes, so this costs a second or two once and nothing afterwards."
                  loading it from source instead."
                 condition)
           (load-from-source files))))
-    (setf *loaded* t))
+    (setf *loaded* t)
+    (resolve-operations))
   t)
 
 (defun reader-available-p ()
   "True once ENSURE-READER has run successfully in this image."
   (and *loaded* (find-package '#:swank/eclector.concrete-syntax-tree) t))
 
-;;;; The three operations the stepper needs from the reader.
+;;;; What the stepper needs from the reader.
 ;;;
-;;; They are wrapped in functions rather than used directly so that
+;;; These are wrapped in functions rather than used directly so that
 ;;; nothing outside this file has to name a vendored package at read
-;;; time -- those packages do not exist until ENSURE-READER runs.
-
-(defun call-in-reader-package (name &rest arguments)
-  (ensure-reader)
-  (apply (or (find-symbol (string name) '#:swank/eclector.concrete-syntax-tree)
-             (error "The vendored reader does not export ~A." name))
-         arguments))
+;;; time -- those packages do not exist until ENSURE-READER runs.  The
+;;; functions are resolved once, at load time, because the walker calls
+;;; them once per node.
 
 (defun read-cst (stream &optional (eof-error-p t) eof-value)
   "Read one form from STREAM, returning a concrete syntax tree.
 Reads in the current *PACKAGE*; the caller is expected to have
 established the right one, e.g. with SWANK::WITH-BUFFER-SYNTAX."
-  (call-in-reader-package '#:read stream eof-error-p eof-value))
+  (funcall (operation :read) stream eof-error-p eof-value))
 
 (defun read-cst-from-string (string &key (start 0) end (eof-error-p t) eof-value)
   "Read one form from STRING, returning a concrete syntax tree and the
 index after the form, as READ-FROM-STRING does."
-  (call-in-reader-package '#:read-from-string string eof-error-p eof-value
-                          :start start :end end))
-
-(defun cst-accessor (name)
-  (or (find-symbol (string name) '#:swank/concrete-syntax-tree)
-      (error "The vendored concrete-syntax-tree does not export ~A." name)))
+  (funcall (operation :read-from-string) string eof-error-p eof-value
+           :start start :end end))
 
 (defun cst-source (cst)
   "The (START . END) character range CST was read from, or NIL."
-  (funcall (cst-accessor '#:source) cst))
+  (funcall (operation :source) cst))
 
 (defun cst-raw (cst)
   "The ordinary Lisp object CST represents."
-  (funcall (cst-accessor '#:raw) cst))
+  (funcall (operation :raw) cst))
+
+(defun cst-consp (cst)
+  "True if CST represents a cons."
+  (funcall (operation :consp) cst))
+
+(defun cst-null (cst)
+  "True if CST represents NIL."
+  (funcall (operation :null) cst))
+
+(defun cst-first (cst)
+  (funcall (operation :first) cst))
+
+(defun cst-rest (cst)
+  (funcall (operation :rest) cst))
+
+(defun cst-list (cst)
+  "The elements of CST as a list of CSTs.
+The second value is the dotted tail, or NIL when CST is a proper list."
+  (loop for tail = cst then (cst-rest tail)
+        until (cst-null tail)
+        if (cst-consp tail)
+          collect (cst-first tail) into elements
+        else
+          return (values elements tail)
+        finally (return (values elements nil))))
 
 (defun reader-error-p (condition)
   "True if CONDITION comes from the vendored reader rather than the host's."
