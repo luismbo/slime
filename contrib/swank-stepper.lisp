@@ -58,7 +58,11 @@
                 #:layer-text
                 #:layer-call
                 #:layer-parent
+                #:layer-chain
+                #:layer-form
                 #:layer-nodes
+                #:node-object
+                #:form-path
                 #:context-names
                 #:context-value
                 #:context-eval)
@@ -110,6 +114,9 @@ not collapse the first: instrumenting again has to be told about both.")
 
 (defun layer-description (layer)
   (list :id (layer-id layer)
+        ;; What Emacs matches a layer by across re-instrumentation:
+        ;; layer numbers shift when an expansion is added in the middle.
+        :chain (layer-chain layer)
         :text (or (layer-text layer) "")
         ;; The step point whose expansion this is: where Emacs splices
         ;; the text in.
@@ -223,17 +230,20 @@ not collapse the first: instrumenting again has to be told about both.")
 (defun carry-breakpoints (old new)
   "Put OLD's breakpoints back on the corresponding step points of NEW.
 Instrumenting again makes new nodes with new ids, but a step point is
-still the same one if it covers the same characters of the same layer."
+still the same one if it covers the same characters of the same layer --
+naming the layer by its chain, since layer numbers shift."
   (when old
     (let ((wanted '()))
       (dolist (layer (definition-layers old))
         (dolist (node (layer-nodes layer))
           (when (node-breakpoint node)
-            (push (list (layer-id layer) (node-start node) (node-end node))
+            (push (list (layer-chain layer) (node-start node) (node-end node)
+                        (node-text node))
                   wanted))))
       (dolist (layer (definition-layers new))
         (dolist (node (layer-nodes layer))
-          (when (member (list (layer-id layer) (node-start node) (node-end node))
+          (when (member (list (layer-chain layer) (node-start node)
+                              (node-end node) (node-text node))
                         wanted :test #'equal)
             (set-breakpoint node)))))))
 
@@ -243,10 +253,11 @@ still the same one if it covers the same characters of the same layer."
          (definition (swank/stepper:instrument-source
                       string :package *package*
                              :expand expanded
-                             ;; Only calls in the definition's own text
-                             ;; can be named by a range, so one level is
-                             ;; all this reaches for now.
-                             :expansion-depth (if expanded 1 0))))
+                             :expansion-depth
+                             (if expanded
+                                 (reduce #'max expanded :key #'length
+                                                        :initial-value 0)
+                                 0))))
     (setf (gethash definition *expanded*) expanded)
     (carry-breakpoints previous definition)
     (when (and break-on-entry (plusp (length (definition-nodes definition))))
@@ -263,6 +274,17 @@ POSITION.  Returns what Emacs needs to mark up its step points."
       (error (condition)
         (list :error (princ-to-string condition))))))
 
+(defun node-chain (node)
+  "The chain of paths naming NODE's form, from the definition down.
+This is what survives instrumenting again: the expansion is consed
+afresh, so nothing about the objects does."
+  (let ((layer (node-layer node)))
+    (when (and layer (layer-form layer))
+      (multiple-value-bind (path foundp)
+          (form-path (layer-form layer) (node-object node))
+        (when foundp
+          (append (layer-chain layer) (list path)))))))
+
 (defslimefun expand-node (definition-id node-id)
   "Instrument the definition again with the macro call NODE-ID expanded.
 
@@ -276,14 +298,14 @@ A call already running goes on running the code it was compiled with."
           (cond
             ((null definition) (list :error "That definition is gone."))
             ((null node) (list :error "That form is gone."))
-            ((not (and (node-start node) (node-end node)))
-             (list :error "That form has no source location."))
             (t
-             (let* ((range (cons (node-start node) (node-end node)))
-                    (expanded (adjoin range (gethash definition *expanded*)
-                                      :test #'equal)))
-               (instrument-with (definition-source definition) expanded
-                                :previous definition)))))
+             (let ((chain (node-chain node)))
+               (if (null chain)
+                   (list :error "Cannot find that form to expand it.")
+                   (let ((expanded (adjoin chain (gethash definition *expanded*)
+                                           :test #'equal)))
+                     (instrument-with (definition-source definition) expanded
+                                      :previous definition)))))))
       (error (condition)
         (list :error (princ-to-string condition))))))
 

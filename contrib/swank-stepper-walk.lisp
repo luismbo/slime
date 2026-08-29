@@ -104,9 +104,19 @@ single step point.  Expanding is what lets the stepper go through the
 expansion, at the cost of compiling it.")
 
 (defvar *expand* nil
-  "Which macro calls to expand: T for all of them, or a list of (START .
-END) ranges in the outermost layer, as Emacs names the ones the user
-asked for.")
+  "Which macro calls to expand: T for all of them, or a list of chains.
+
+A chain names one call by the path to it: the path of a call in the
+definition, then -- if the call to expand is inside that expansion --
+the path of a call within it, and so on.  Paths rather than character
+ranges, because an expansion is consed and printed afresh every time,
+and even its text can shift as gensym names change length.")
+
+(defvar *expand-prefix* '()
+  "The chain of paths that led to the layer being walked.")
+
+(defvar *expand-here* nil
+  "The forms to expand in this layer, mapped to their paths.")
 
 (defvar *printer* #'prin1-to-string
   "How to print an expansion.  The Swank layer sets this to TO-STRING so
@@ -301,16 +311,44 @@ PREFIX-CSTS are its declarations and docstring, kept as they are."
 
 ;;;; The walk
 
+(defun expansion-targets (form prefix)
+  "The forms PREFIX's chains say to expand in this layer, and their paths.
+Resolving paths to objects once, before the walk, is what lets the walk
+itself stay ignorant of where it is: it only has to ask whether the form
+in front of it is one of these."
+  (let ((table (make-hash-table :test #'eq))
+        (depth (length prefix)))
+    (dolist (chain (if (listp *expand*) *expand* '()) table)
+      (when (and (> (length chain) depth)
+                 (equal (subseq chain 0 depth) prefix))
+        (let* ((path (nth depth chain))
+               (target (form-at-path form path)))
+          (when (consp target)
+            (setf (gethash target table) path)))))))
+
+(defun call-path (source)
+  "Where this call sits in the layer being walked.
+The empty path is a real answer -- a macro that expands into another
+macro call puts that call at the root of the next layer -- so this asks
+the table whether the form is there, not whether the path is non-nil."
+  (multiple-value-bind (path foundp)
+      (if *expand-here*
+          (gethash (raw source) *expand-here*)
+          (values nil nil))
+    (if foundp
+        path
+        ;; Expanding everything: nothing named this call, so work out
+        ;; where it is, to give its layer a name that survives.
+        (values (form-path (layer-form *layer*) (raw source))))))
+
 (defun expandable-p (source)
   "Should this macro call be expanded and walked rather than left whole?"
   (and (plusp *expansion-depth*)
        (< (layer-depth *layer*) *expansion-depth*)
        (cond ((eq *expand* t) t)
              ((null *expand*) nil)
-             (t (multiple-value-bind (start end) (source-range source)
-                  (and start end
-                       (member (cons start end) *expand* :test #'equal)
-                       t))))))
+             (t (and *expand-here*
+                     (nth-value 1 (gethash (raw source) *expand-here*)))))))
 
 (defun expansion-printer-bindings (thunk)
   ;; The same shape of output macrostep shows, so that what the stepper
@@ -322,34 +360,43 @@ PREFIX-CSTS are its declarations and docstring, kept as they are."
         (*print-length* nil))
     (funcall thunk)))
 
-(defun walk-expansion (expansion env call-node)
+(defun walk-expansion (expansion env call-node path)
   "Walk EXPANSION, what CALL-NODE's form expanded to, as a layer of its own.
-Returns the instrumented expansion.  The layer's text comes from
-printing the expansion afterwards, which is also where its step points
-get their ranges: the expansion has no source to take them from."
-  (let* ((layer (make-layer (length *layers*) *layer* call-node))
-         (nodes '())
-         (instrumented
-           (let ((*layer* layer)
-                 (*source-kind* :form)
-                 (*source* nil))
-             (prog1 (walk expansion env)
-               (setf nodes (reverse (layer-nodes layer)))))))
-    (setf *layers* (append *layers* (list layer)))
-    (multiple-value-bind (text ranges)
-        (expansion-printer-bindings
-         (lambda ()
-           (swank/tracking-printer:print-tracking
-            expansion (mapcar #'node-object nodes) :printer *printer*)))
-      (setf (layer-text layer) text
-            (layer-nodes layer) nodes)
-      (loop for node in nodes
-            for range across ranges
-            do (when range
-                 (setf (node-start node) (car range)
-                       (node-end node) (cdr range)
-                       (node-text node) (subseq text (car range) (cdr range))))))
-    instrumented))
+PATH names the call within the layer it was found in, so that the new
+layer can be named the same way next time; it may be the empty path,
+when the call is the whole of its layer.  Returns the instrumented
+expansion; the layer's text comes from printing the expansion
+afterwards, which is also where its step points get their ranges, since
+the expansion has no source to take them from."
+  (let* ((chain (append *expand-prefix* (list path)))
+         (layer (make-layer (length *layers*) *layer* call-node chain)))
+    ;; Before walking, not after: an expansion nested in this one adds
+    ;; its layer during that walk, and layers should come out in the
+    ;; order they are reached.
+    (setf *layers* (append *layers* (list layer))
+          (layer-form layer) expansion)
+    (let ((instrumented
+            (let ((*layer* layer)
+                  (*source-kind* :form)
+                  (*source* nil)
+                  (*expand-prefix* chain)
+                  (*expand-here* (expansion-targets expansion chain)))
+              (walk expansion env)))
+          (nodes (reverse (layer-nodes layer))))
+      (multiple-value-bind (text ranges)
+          (expansion-printer-bindings
+           (lambda ()
+             (swank/tracking-printer:print-tracking
+              expansion (mapcar #'node-object nodes) :printer *printer*)))
+        (setf (layer-text layer) text
+              (layer-nodes layer) nodes)
+        (loop for node in nodes
+              for range across ranges
+              do (when range
+                   (setf (node-start node) (car range)
+                         (node-end node) (cdr range)
+                         (node-text node) (subseq text (car range) (cdr range))))))
+      instrumented)))
 
 (defun walk-macro-call (source elements env)
   "A macro call the walker has no rule for.
@@ -375,7 +422,8 @@ goes through the code that will actually run."
                 ;; runs.  WRAP is not used here because the node has to
                 ;; exist before the expansion can point back at it.
                 (values `(%step ,(node-id call-node) ,*context-var*
-                                ,(walk-expansion expansion env call-node))
+                                ,(walk-expansion expansion env call-node
+                                                 (call-path source)))
                         :no-wrap)))))))
 
 (defvar *special-walkers* (make-hash-table :test #'eq))
@@ -718,9 +766,15 @@ bounds how far that nesting goes."
              (*expand* expand)
              (*walked-nodes* '())
              (*context-var* nil)
-             (outermost (make-layer 0 nil nil))
+             (outermost (let ((layer (make-layer 0 nil nil '())))
+                          ;; Set before the walk: expanding everything
+                          ;; needs to find paths against it.
+                          (setf (layer-form layer) (raw cst))
+                          layer))
              (*layer* outermost)
              (*layers* (list outermost))
+             (*expand-prefix* '())
+             (*expand-here* (expansion-targets (raw cst) '()))
              (form (let ((walked (walk cst (make-env))))
                      ;; A definition gets its frame from the lambda it
                      ;; expands to; anything else needs one here, so

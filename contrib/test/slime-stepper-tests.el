@@ -197,7 +197,7 @@ comparing it with what Lisp printed has to ignore that."
 
 (defvar slime-stepper-tests--macro-definition
   "(defun stepper-test-user (n)
-  (stepper-test-twice (* n 10)))")
+  (stepper-test-outer (* n 10)))")
 
 (def-slime-test (slime-stepper-expand-macro)
     ()
@@ -210,6 +210,10 @@ comparing it with what Lisp printed has to ignore that."
                           "  (let ((value (gensym)))"
                           "    (list 'let (list (list value form))"
                           "          (list 'list value value))))"))))
+  (slime-eval `(cl:eval
+                (cl:read-from-string
+                 ,(concat "(defmacro stepper-test-outer (form)"
+                          "  (list 'stepper-test-twice form))"))))
   (slime-sync-to-top-level 10)
   (let ((buffer (generate-new-buffer " *slime-stepper-macro-test*")))
     (unwind-protect
@@ -224,7 +228,7 @@ comparing it with what Lisp printed has to ignore that."
           (slime-stepper--macrostep-hook)
           (let ((definition (cdr (car slime-stepper--definitions))))
             (slime-check "the macro call is a single step point to begin with"
-              (equal '("(stepper-test-twice (* n 10))")
+              (equal '("(stepper-test-outer (* n 10))")
                      (mapcar (lambda (node)
                                (buffer-substring-no-properties
                                 (slime-stepper--position
@@ -238,14 +242,14 @@ comparing it with what Lisp printed has to ignore that."
                              (slime-stepper-definition-nodes definition)))))
           ;; Expand it, the way macrostep would.
           (goto-char (point-min))
-          (search-forward "(stepper-test-twice")
+          (search-forward "(stepper-test-outer")
           (goto-char (match-beginning 0))
           (slime-stepper-expand-macro)
           (slime-sync-to-top-level 10)
           (slime-check "the expansion is spliced into the buffer"
             (save-excursion
               (goto-char (point-min))
-              (search-forward "LET" nil t)))
+              (search-forward "STEPPER-TEST-TWICE" nil t)))
           (let* ((definition (cdr (car slime-stepper--definitions)))
                  (layers (slime-stepper-definition-layers definition)))
             (slime-check "the definition now has an expansion layer"
@@ -288,7 +292,26 @@ comparing it with what Lisp printed has to ignore that."
                    (equal (slime-stepper-tests--squeeze shown)
                           (slime-stepper-tests--squeeze reported)))))
           (slime-stepper-finish)
-          (slime-sync-to-top-level 10))
+          (slime-sync-to-top-level 10)
+          ;; The expansion contains another macro call -- the usual case
+          ;; -- and expanding that one has to work too.
+          (goto-char (point-min))
+          (when (search-forward "STEPPER-TEST-TWICE" nil t)
+            (goto-char (match-beginning 0))
+            (backward-char 1)
+            (slime-stepper-expand-macro)
+            (slime-sync-to-top-level 10)
+            (let ((layers (slime-stepper-definition-layers
+                           (cdr (car slime-stepper--definitions)))))
+              (slime-check "expanding a call inside an expansion adds a layer"
+                (= 3 (length layers)))
+              (slime-check "and the layers are chained"
+                (equal (mapcar #'slime-stepper-layer-chain layers)
+                       (list nil
+                             (slime-stepper-layer-chain (cl-second layers))
+                             (append (slime-stepper-layer-chain (cl-second layers))
+                                     (list (car (last (slime-stepper-layer-chain
+                                                       (cl-third layers))))))))))))
       (slime-stepper-tests--release)
       (ignore-errors (slime-eval '(swank-stepper:uninstrument-all)))
       (setq slime-stepper--definitions '())

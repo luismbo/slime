@@ -40,12 +40,17 @@
    #:node-definition
    #:node-breakpoint
    #:node-layer
+   #:node-object
    #:layer
    #:layer-id
    #:layer-text
    #:layer-parent
    #:layer-call
+   #:layer-chain
+   #:layer-form
    #:layer-nodes
+   #:form-path
+   #:form-at-path
    #:layer-depth
    #:definition-layers
    #:*printer*
@@ -140,8 +145,14 @@
 ;;; parent.  Emacs shows a layer by splicing its text into the buffer
 ;;; where the call was, which is exactly what macrostep does.
 
-(defstruct (layer (:constructor make-layer (id parent call)))
+(defstruct (layer (:constructor make-layer (id parent call chain)))
   (id 0 :type fixnum)
+  ;; What names this layer no matter how often the definition is
+  ;; instrumented again: the path of the macro call it expands, within
+  ;; its parent, preceded by the paths that led to the parent.  Layer
+  ;; numbers shift when an expansion is added in the middle; a chain
+  ;; does not.
+  (chain '() :type list)
   ;; The text this layer's ranges are offsets into.  For the outermost
   ;; layer that is the definition's source; for an expansion it is the
   ;; printed expansion, filled in once the walk knows what to print.
@@ -150,8 +161,39 @@
   ;; form was expanded.  Both NIL for the outermost layer.
   parent
   call
+  ;; The form this layer's text is a printing of, which paths are
+  ;; resolved against.
+  (form nil)
   ;; This layer's step points, in source order.
   (nodes '()))
+
+(defun form-path (root object)
+  "The path of element indices from ROOT to OBJECT.
+The second value says whether it was found at all, because the empty
+path is a real answer: a macro that expands into another macro call --
+the usual case -- puts that call at the root of its layer.
+
+Paths are how a form inside a macro expansion keeps its name: the
+expansion is consed afresh every time the definition is instrumented, so
+nothing about the objects survives, but the shape does."
+  (labels ((search-in (form path)
+             (when (consp form)
+               (when (eq form object)
+                 (return-from form-path (values (reverse path) t)))
+               (loop for tail = form then (cdr tail)
+                     for index from 0
+                     while (consp tail)
+                     do (search-in (car tail) (cons index path))))))
+    (search-in root '())
+    (values nil nil)))
+
+(defun form-at-path (root path)
+  "The form PATH leads to from ROOT, or NIL if it leads nowhere."
+  (let ((form root))
+    (dolist (index path form)
+      (unless (and (consp form) (nthcdr index form))
+        (return nil))
+      (setf form (nth index form)))))
 
 (defun layer-depth (layer)
   (if (or (null layer) (null (layer-parent layer)))

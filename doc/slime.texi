@@ -3288,7 +3288,8 @@ cannot take effect on a call that is already running; the expansion
 appears in the buffer the way @code{macrostep} shows one, and
 @kbd{M-x macrostep-collapse} puts it away again.  Stopping inside an
 expansion that is not on screen shows it first, so the stepper always
-has something to point at.
+has something to point at.  Macros usually expand into other macros, and
+those can be expanded in turn.
 
 @kbditem{d, slime-stepper-debugger}
 Open the SLDB debugger here, for a backtrace, the inspector, and the

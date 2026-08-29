@@ -442,6 +442,86 @@
     `(let ((,value ,form))
        (list ,value ,value))))
 
+(defmacro corpus-outer (form)
+  "A macro that expands into another macro, which is the usual case."
+  `(corpus-twice (note ,form)))
+
+(defun test-nested-expansion ()
+  ;; Expanding one level reveals another macro call; expanding that one
+  ;; has to work too, and it cannot be named by where it sits in the
+  ;; text -- the text is printed afresh each time.
+  (let* ((package (find-package '#:swank/stepper-tests))
+         (source "(defun nested-fn (n) (corpus-outer (* n 2)))")
+         (plain (handler-bind ((warning #'muffle-warning))
+                  (swank/stepper:instrument-source source :package package)))
+         (call (aref (swank/stepper:definition-nodes plain) 0))
+         (outer-chain (list (swank/stepper:form-path
+                             (swank/stepper:layer-form
+                              (first (swank/stepper:definition-layers plain)))
+                             (swank/stepper:node-object call)))))
+    (check "the outer call is named by its path"
+           '((3))
+           outer-chain)
+    (let* ((once (handler-bind ((warning #'muffle-warning))
+                   (swank/stepper:instrument-source
+                    source :package package
+                           :expand (list outer-chain)
+                           :expansion-depth 1)))
+           (layer (second (swank/stepper:definition-layers once)))
+           (inner (find :macro (swank/stepper:layer-nodes layer)
+                        :key #'swank/stepper:node-kind)))
+      (check "expanding it reveals another macro call"
+             t
+             (and inner t))
+      (check "which is a step point of its own"
+             'corpus-twice
+             (first (read-from-string (swank/stepper:node-text inner))))
+      ;; Now expand that one as well.
+      ;; The nested call is the whole expansion here, so its path is the
+      ;; empty one -- which has to be told apart from "not found".
+      (multiple-value-bind (inner-path foundp)
+          (swank/stepper:form-path (swank/stepper:layer-form layer)
+                                   (swank/stepper:node-object inner))
+        (check "a call that is the whole expansion has the empty path"
+               '(nil t)
+               (list inner-path foundp)))
+      (let* ((inner-chain
+               (append outer-chain
+                       (list (swank/stepper:form-path
+                              (swank/stepper:layer-form layer)
+                              (swank/stepper:node-object inner)))))
+             (twice (handler-bind ((warning #'muffle-warning))
+                      (swank/stepper:instrument-source
+                       source :package package
+                              :expand (list outer-chain inner-chain)
+                              :expansion-depth 2))))
+        (check "expanding the nested call adds a third layer"
+               3
+               (length (swank/stepper:definition-layers twice)))
+        (check "the layers are chained, each naming the call it expands"
+               '(() ((3)) ((3) ()))
+               (mapcar #'swank/stepper:layer-chain
+                       (swank/stepper:definition-layers twice)))
+        (check "the innermost layer is the inner macro's expansion"
+               'let
+               (first (read-from-string
+                       (swank/stepper:layer-text
+                        (third (swank/stepper:definition-layers twice))))))
+        (check "and the definition still behaves as it did"
+               '((6 6) (6))
+               (let ((*effects* '()))
+                 (list (funcall (find-symbol "NESTED-FN" '#:swank/stepper-tests) 3)
+                       (reverse *effects*))))
+        (check "stepping reaches the innermost expansion"
+               t
+               (let ((visited (trace-of '(nested-fn 3) :into :into :into :into)))
+                 (and (find-if (lambda (text)
+                                 (and text (search "NOTE" text)))
+                               visited)
+                      t)))))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
 (defun test-expansion-layers ()
   (let ((package (find-package '#:swank/stepper-tests))
         (source "(defun expanded-fn (n) (corpus-twice (note n)))"))
@@ -610,6 +690,7 @@ real code uses -- named-readtables, cl-interpol, and the like."
     (test-step-points)
     (test-stepping)
     (test-expansion-layers)
+    (test-nested-expansion)
     (test-reader-macros)
     (test-arming)
     (test-locals)

@@ -97,7 +97,7 @@
                (:conc-name slime-stepper-layer-))
   "One piece of text a definition's step points have offsets into: the
 definition as written, or a macro expansion spliced into it."
-  id text call parent nodes
+  id chain text call parent nodes
   ;; While the layer is on screen, an overlay over the text it occupies
   ;; and the column it was indented to.  macrostep's collapse deletes
   ;; that text, which leaves the overlay empty -- that is how we know.
@@ -128,21 +128,55 @@ The outermost layer always is: it is the definition itself."
              (buffer-live-p (overlay-buffer overlay))
              (< (overlay-start overlay) (overlay-end overlay))))))
 
+(defun slime-stepper--layer-length (layer)
+  "How many characters LAYER's text occupies in the buffer."
+  (let ((overlay (slime-stepper-layer-overlay layer)))
+    (and (overlayp overlay) (- (overlay-end overlay) (overlay-start overlay)))))
+
+(defun slime-stepper--node-in (layer id)
+  (cl-find id (slime-stepper-layer-nodes layer)
+           :key (lambda (node) (cl-getf node :id))))
+
+(defun slime-stepper--expanded-call-p (definition node)
+  "True if NODE's expansion is on screen, so NODE's own text is not."
+  (cl-some (lambda (layer)
+             (and (eql (slime-stepper-layer-call layer) (cl-getf node :id))
+                  (slime-stepper--layer-displayed-p layer)))
+           (slime-stepper-definition-layers definition)))
+
+(defun slime-stepper--shift (definition layer offset)
+  "How far OFFSET in LAYER's text has moved along.
+Expansions on screen replace a macro call with text of another length,
+so everything after them in the same layer sits further along than its
+offset says."
+  (let ((shift 0))
+    (dolist (child (slime-stepper-definition-layers definition) shift)
+      (when (and (eql (slime-stepper-layer-parent child)
+                      (slime-stepper-layer-id layer))
+                 (slime-stepper--layer-displayed-p child))
+        (let ((call (slime-stepper--node-in layer (slime-stepper-layer-call child)))
+              (length (slime-stepper--layer-length child)))
+          (when (and call length (<= (cl-getf call :end) offset))
+            (cl-incf shift (- length (- (cl-getf call :end)
+                                        (cl-getf call :start))))))))))
+
 (defun slime-stepper--position (definition layer offset)
   "The buffer position OFFSET characters into LAYER's text.
 Returns nil if the layer is not on screen."
-  (cond
-   ((zerop (slime-stepper-layer-id layer))
-    (+ (marker-position (slime-stepper-definition-marker definition)) offset))
-   ((not (slime-stepper--layer-displayed-p layer)) nil)
-   (t
-    ;; The text was indented to the column it was spliced in at, so
-    ;; every line after the first gained that many characters.
-    (let ((text (slime-stepper-layer-text layer))
-          (column (or (slime-stepper-layer-column layer) 0)))
-      (+ (overlay-start (slime-stepper-layer-overlay layer))
-         offset
-         (* column (cl-count ?\n text :end (min offset (length text)))))))))
+  (let ((base (if (zerop (slime-stepper-layer-id layer))
+                  (marker-position (slime-stepper-definition-marker definition))
+                (and (slime-stepper--layer-displayed-p layer)
+                     (overlay-start (slime-stepper-layer-overlay layer)))))
+        ;; Spliced text is indented to the column it was spliced at, so
+        ;; every line of it after the first gained that many characters.
+        (indent (let ((text (slime-stepper-layer-text layer))
+                      (column (or (slime-stepper-layer-column layer) 0)))
+                  (if (or (zerop column) (null text))
+                      0
+                    (* column (cl-count ?\n text
+                                        :end (min offset (length text))))))))
+    (when base
+      (+ base offset indent (slime-stepper--shift definition layer offset)))))
 
 
 ;;;; Instrumenting
@@ -184,6 +218,7 @@ macro call."
          (layers (mapcar (lambda (plist)
                            (slime-stepper-make-layer
                             :id (cl-getf plist :id)
+                            :chain (cl-getf plist :chain)
                             :text (cl-getf plist :text)
                             :call (cl-getf plist :call)
                             :parent (cl-getf plist :parent)
@@ -198,8 +233,11 @@ macro call."
     (when existing (slime-stepper--unmark existing))
     (dolist (layer layers)
       (let ((old (and keep-layers
-                      (cl-find (slime-stepper-layer-id layer) keep-layers
-                               :key #'slime-stepper-layer-id))))
+                      ;; By chain, not by number: adding an expansion in
+                      ;; the middle renumbers the ones after it.
+                      (cl-find (slime-stepper-layer-chain layer) keep-layers
+                               :key #'slime-stepper-layer-chain
+                               :test #'equal))))
         (when old
           (setf (slime-stepper-layer-overlay layer)
                 (slime-stepper-layer-overlay old)
@@ -371,7 +409,8 @@ would have shown."
       ((:error message) (error "%s" message))
       (t
        (let* ((new (slime-stepper--register result marker layers))
-              (layer (car (last (slime-stepper-definition-layers new)))))
+              (layer (cl-find-if-not #'slime-stepper--layer-displayed-p
+                                     (cdr (slime-stepper-definition-layers new)))))
          (unless layer (error "Lisp expanded nothing"))
          layer)))))
 
@@ -521,6 +560,9 @@ macro expansion counts."
           (dolist (layer (slime-stepper-definition-layers definition))
             (when (slime-stepper--layer-displayed-p layer)
               (dolist (node (slime-stepper-layer-nodes layer))
+                ;; A call whose expansion is showing has no text of its
+                ;; own in the buffer any more.
+                (unless (slime-stepper--expanded-call-p definition node)
                 (let ((start (slime-stepper--position
                               definition layer (cl-getf node :start)))
                       (end (slime-stepper--position
@@ -528,7 +570,7 @@ macro expansion counts."
                   (when (and start end
                              (<= start (point)) (< (point) end)
                              (or (null best) (< (- end start) (cdr best))))
-                    (setq best (cons node (- end start)))))))))))
+                    (setq best (cons node (- end start))))))))))))
     (car best)))
 
 (defun slime-stepper-help ()
