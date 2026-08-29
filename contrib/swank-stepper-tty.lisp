@@ -10,6 +10,10 @@
 ;; Emacs interface will be another implementation of these same generic
 ;; functions, not a special case inside them.
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (unless (find-package '#:swank/stepper)
+    (swank:swank-require :swank-stepper-run)))
+
 (in-package swank/stepper)
 
 (defclass tty-frontend (frontend)

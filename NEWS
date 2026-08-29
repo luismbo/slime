@@ -1,4 +1,17 @@
 * SLIME News                                -*- mode: outline; coding: utf-8 -*-
+* Not yet released
+** New contrib slime-stepper: an Edebug-style stepper in the source buffer
+   C-c C-s instruments the definition at point; the next call to it
+   stops in the buffer with the form about to be evaluated highlighted.
+   SPC steps in, n over, o out, c to the next breakpoint, e evaluates a
+   form in the lexical scope of the step point, and d opens SLDB there.
+   It works by recompiling the definition with breakpoints woven in, so
+   it needs nothing from the implementation and behaves the same on all
+   of them.
+** Eclector and Concrete-Syntax-Tree are vendored under contrib/eclector/
+   The stepper reads code with them to get exact source locations for
+   every subform.  Package names are prefixed, so a copy you load
+   yourself is unaffected, and nothing is compiled unless you step.
 * 2.32 (December 2025)
 ** M-. for local variables bind by defun, multiple-value-bind
 ** Completion uses the default emacs interface. Allowing company mode to work.

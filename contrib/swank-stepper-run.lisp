@@ -46,6 +46,9 @@
    #:step-form
    #:steppingp
    #:*frontend*
+   #:*initial-mode*
+   #:arm
+   #:disarm
    ;; The frontend protocol
    #:frontend
    #:tty-frontend
@@ -180,16 +183,27 @@ VALUES is :NON-LOCAL-EXIT if it did not return normally.")
 
 ;;;; Session state
 ;;;
-;;; All per-thread: a session steps the thread that started it, and a
-;;; hit in any other thread runs straight through.  Queueing hits from
-;;; several threads would need a frontend that can say which one it is
-;;; talking about, which no frontend does yet.
+;;; A session is per-thread and lasts as long as the outermost
+;;; instrumented call: entering one binds the mode, so a "step into" does
+;;; not leak into the next call, or into another thread.  That is what
+;;; makes instrumenting a definition enough on its own -- the next call
+;;; to it steps, with no form to wrap it in, as in Edebug.
 
-(defvar *stepping* nil
-  "True while this thread is inside a stepping session.")
+(defvar *frontend* nil
+  "Where step points report to.  NIL means instrumented code runs
+straight through, which is what it does until a user interface sets
+this.")
 
-(defvar *mode* :off
-  "One of :INTO, :OVER, :OUT, :RUN or :OFF.")
+(defvar *session* nil
+  "True while this thread is inside an instrumented call.")
+
+(defvar *mode* :run
+  "One of :INTO, :OVER, :OUT, :RUN or :OFF.
+The default, :RUN, stops only at breakpoints, so arming a definition is
+a matter of setting one.")
+
+(defvar *initial-mode* :run
+  "The mode a session starts in.")
 
 (defvar *depth* 0
   "How many instrumented function bodies this thread is inside.")
@@ -205,12 +219,9 @@ form being stepped over are evaluated in the same frame it is.")
 (defvar *stop-form-depth* 0
   "The form depth at which the last :NEXT command was given.")
 
-(defvar *frontend* nil
-  "The frontend of the session running in this thread.")
-
 (defun steppingp ()
-  "True if this thread is stepping."
-  (and *stepping* *frontend* t))
+  "True if step points in this thread would report to anyone."
+  (and *frontend* t))
 
 (defun stop-here-p (node)
   (ecase *mode*
@@ -262,23 +273,23 @@ form being stepped over are evaluated in the same frame it is.")
 ;;; would square the size of the code at every level of nesting.
 
 (defun %enter (id context)
-  (when *stepping*
+  (when *frontend*
     (let ((node (find-node id)))
-      (when (and node *frontend* (stop-here-p node))
+      (when (and node (stop-here-p node))
         (stop-at node context))))
   nil)
 
 (defun %exit (id values)
-  (when *stepping*
+  (when (and *frontend* (eq *mode* :into))
     (let ((node (find-node id)))
-      (when (and node *frontend* (eq *mode* :into))
+      (when node
         (report-return *frontend* node values))))
   values)
 
 (defmacro %step (id context form)
   "Wrap FORM as the step point ID, with CONTEXT as its lexical scope."
   (let ((values (gensym "VALUES")))
-    ;; FORM appears once: writing this as (if *stepping* <instrumented>
+    ;; FORM appears once: writing this as (if *frontend* <instrumented>
     ;; <plain>) would double the code at every level of nesting, which
     ;; is exponential in the depth of the definition.  The price is that
     ;; an instrumented definition pays for the value list and the depth
@@ -295,18 +306,30 @@ form being stepped over are evaluated in the same frame it is.")
 
 (defmacro %frame (&body body)
   "Mark BODY as the body of an instrumented function.
-This is what makes \"step over\" mean something under recursion."
-  `(let ((*depth* (1+ *depth*)))
-     ,@body))
+The outermost such frame in a thread starts a session, so that a mode
+chosen while stepping lasts exactly as long as the call the user is
+stepping through."
+  `(if *session*
+       (let ((*depth* (1+ *depth*)))
+         ,@body)
+       (let ((*session* t)
+             (*mode* *initial-mode*)
+             (*depth* 1)
+             (*form-depth* 0)
+             (*stop-depth* 0)
+             (*stop-form-depth* 0))
+         (catch 'abort-stepping
+           ,@body))))
 
 (defun call-with-stepping (thunk frontend mode)
-  (let ((*frontend* frontend)
+  (let ((*frontend* (or frontend *frontend*))
+        (*session* t)
         (*mode* mode)
+        (*initial-mode* mode)
         (*depth* 0)
         (*form-depth* 0)
         (*stop-depth* 0)
-        (*stop-form-depth* 0)
-        (*stepping* t))
+        (*stop-form-depth* 0))
     (catch 'abort-stepping
       (funcall thunk))))
 
@@ -314,6 +337,19 @@ This is what makes \"step over\" mean something under recursion."
   "Evaluate BODY with stepping active, reporting to FRONTEND.
 Returns what BODY returns, or :QUIT if the user abandoned it."
   `(call-with-stepping (lambda () ,@body) ,frontend ,mode))
+
+(defun arm (frontend &key (mode :run))
+  "Make instrumented code report to FRONTEND from now on, in any thread.
+With the default mode it stops only at breakpoints, so instrumenting a
+definition and setting one is all it takes to step the next call."
+  (setf *frontend* frontend
+        *initial-mode* mode
+        *mode* mode)
+  frontend)
+
+(defun disarm ()
+  "Stop reporting to any frontend."
+  (setf *frontend* nil))
 
 (defun step-form (form &key frontend (mode :into))
   "Evaluate FORM with stepping active.
