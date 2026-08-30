@@ -3298,14 +3298,17 @@ Show the local variables.
 Set or clear a breakpoint on the innermost form at point.
 
 @kbditem{m, slime-stepper-expand-macro}
-Show the expansion of the macro call at point and step through it.  The
-definition is instrumented again with the expansion compiled in, so this
-cannot take effect on a call that is already running; the expansion
-appears in the buffer the way @code{macrostep} shows one, and
-@kbd{M-x macrostep-collapse} puts it away again.  Stopping inside an
-expansion that is not on screen shows it first, so the stepper always
-has something to point at.  Macros usually expand into other macros, and
-those can be expanded in turn.
+Show the expansion of the macro call at point and step through it.  This
+works in the middle of stepping: expansions are instrumented along with
+the definition, so showing one is all it takes for the stepper to start
+stopping inside it.  The expansion appears in the buffer the way
+@code{macrostep} shows one, and macros usually expand into other macros,
+which can be expanded in turn.
+
+@kbditem{M, slime-stepper-collapse-macro}
+Put the expansion away again.  What is not on screen is not stepped
+through, so the stepper goes back to stopping only at the forms you
+wrote.
 
 @kbditem{d, slime-stepper-debugger}
 Open the SLDB debugger here, for a backtrace, the inspector, and the

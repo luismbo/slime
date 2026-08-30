@@ -55,12 +55,14 @@
 
 (defun print-source-excerpt (stream node)
   "Show the source around NODE, with the form itself marked."
-  (let* ((definition (node-definition node))
-         (source (and definition (definition-source definition)))
-         (start (node-start node))
-         (end (node-end node)))
+  (multiple-value-bind (start end) (node-display-range node)
+    (let* ((layer (node-layer node))
+           (source (if (and layer (layer-visible layer))
+                       (layer-text layer)
+                       (let ((definition (node-definition node)))
+                         (and definition (definition-source definition))))))
     (if (not (and source start end))
-        (format stream "~&  ~A~%" (or (node-text node) "<unknown form>"))
+        (format stream "~&  ~A~%" (or (node-display-text node) "<unknown form>"))
         (let ((first-line (line-and-column source start))
               (last-line (line-and-column source end))
               (context-lines (tty-context-lines (tty-frontend))))
@@ -76,7 +78,7 @@
                                         (when (= line first-line)
                                           (- start line-start))
                                         (when (= line last-line)
-                                          (- end line-start))))))))))
+                                          (- end line-start)))))))))))
 
 (defun mark-line (line start end)
   "LINE with a marker at START and another at END, either of which may
@@ -110,11 +112,15 @@ be NIL when the form does not begin or end on this line."
 (defmethod report-hit ((frontend tty-frontend) node context)
   (let* ((stream (tty-stream frontend))
          (definition (node-definition node))
-         (source (and definition (definition-source definition))))
+         (layer (node-layer node))
+         (source (if (and layer (layer-visible layer))
+                     (layer-text layer)
+                     (and definition (definition-source definition)))))
     (multiple-value-bind (line column)
-        (if (and source (node-start node))
-            (line-and-column source (node-start node))
-            (values nil nil))
+        (let ((start (node-display-range node)))
+          (if (and source start)
+              (line-and-column source start)
+              (values nil nil)))
       (format stream "~&~%~@[~A~]~@[:~D~]~@[:~D~]  ~A~@[ => ~A~]~%"
               (and definition (definition-name definition))
               line column

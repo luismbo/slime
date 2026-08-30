@@ -124,12 +124,23 @@ definition as written, or a macro expansion spliced into it."
 
 (defun slime-stepper--layer-displayed-p (layer)
   "True while LAYER's text is in the buffer.
-The outermost layer always is: it is the definition itself."
+The outermost layer always is: it is the definition itself.
+
+Whether an expansion is showing is macrostep's business, and its own
+overlay is the thing to ask: collapsing puts the original text back
+where the expansion was -- inside the region our overlay covers -- and
+deletes only its own."
   (or (zerop (slime-stepper-layer-id layer))
       (let ((overlay (slime-stepper-layer-overlay layer)))
         (and (overlayp overlay)
              (buffer-live-p (overlay-buffer overlay))
-             (< (overlay-start overlay) (overlay-end overlay))))))
+             (with-current-buffer (overlay-buffer overlay)
+               (cl-find-if (lambda (other)
+                             (and (overlay-get other 'macrostep-original-text)
+                                  (= (overlay-start other)
+                                     (overlay-start overlay))))
+                           (overlays-at (overlay-start overlay))))
+             t))))
 
 (defun slime-stepper--layer-length (layer)
   "How many characters LAYER's text occupies in the buffer."
@@ -159,9 +170,25 @@ offset says."
                  (slime-stepper--layer-displayed-p child))
         (let ((call (slime-stepper--node-in layer (slime-stepper-layer-call child)))
               (length (slime-stepper--layer-length child)))
-          (when (and call length (<= (cl-getf call :end) offset))
+          (when (and call length (cl-getf call :end)
+                     (<= (cl-getf call :end) offset))
             (cl-incf shift (- length (- (cl-getf call :end)
                                         (cl-getf call :start))))))))))
+
+(defun slime-stepper--node-range (definition node)
+  "Where NODE is, in the text that is on screen for it.
+Returns the layer it is shown in and the two offsets into that layer's
+text -- the expansion's own while the expansion is showing, the
+definition's while it is not."
+  (let* ((entry (gethash (cl-getf node :id) slime-stepper--nodes))
+         (layer (cdr entry)))
+    (if (and layer (slime-stepper--layer-displayed-p layer)
+             (cl-getf node :start))
+        (list layer (cl-getf node :start) (cl-getf node :end))
+      (let ((outermost (slime-stepper--layer definition 0)))
+        (when (cl-getf node :source-start)
+          (list outermost (cl-getf node :source-start)
+                (cl-getf node :source-end)))))))
 
 (defun slime-stepper--position (definition layer offset)
   "The buffer position OFFSET characters into LAYER's text.
@@ -260,10 +287,12 @@ macro call."
   (let* ((nodes (slime-stepper-definition-nodes definition))
          (layer (slime-stepper--layer definition 0))
          (start (slime-stepper--position definition layer 0))
-         (end (if nodes
-                  (slime-stepper--position
-                   definition layer
-                   (apply #'max (mapcar (lambda (n) (cl-getf n :end)) nodes)))
+         ;; The definition's own coordinates: a node inside an expansion
+         ;; has no place in the layer text unless the printer put it
+         ;; there, but it does have one here if the user wrote it.
+         (ends (delq nil (mapcar (lambda (n) (cl-getf n :source-end)) nodes)))
+         (end (if ends
+                  (slime-stepper--position definition layer (apply #'max ends))
                 start))
          (overlay (make-overlay start end (slime-stepper--buffer definition))))
     (overlay-put overlay 'face 'slime-stepper-instrumented-face)
@@ -308,12 +337,16 @@ macro call."
       ;; The source is gone; say where we are and let the user drive on.
       (message "Stepping %s: %s" (cl-getf hit :name) (cl-getf hit :text)))
      (t
-      (with-current-buffer buffer
-        ;; Stopping inside a macro expansion that is not on screen: show
-        ;; it, or there would be nothing to point at.
-        (slime-stepper--ensure-displayed definition layer))
-      (let ((start (slime-stepper--position definition layer (cl-getf hit :start)))
-            (end (slime-stepper--position definition layer (cl-getf hit :end))))
+      (let* ((range (slime-stepper--node-range
+                     definition (list :id (cl-getf hit :node)
+                                      :start (cl-getf hit :start)
+                                      :end (cl-getf hit :end)
+                                      :source-start (cl-getf hit :source-start)
+                                      :source-end (cl-getf hit :source-end))))
+             (start (and range (slime-stepper--position
+                                definition (nth 0 range) (nth 1 range))))
+             (end (and range (slime-stepper--position
+                              definition (nth 0 range) (nth 2 range)))))
         (if (not (and start end))
             (message "Stepping %s: %s" (cl-getf hit :name) (cl-getf hit :text))
           (pop-to-buffer buffer '(display-buffer-reuse-window))
@@ -389,10 +422,6 @@ would have shown."
                          (slime-stepper--expansion-of definition
                                                       (cl-getf node :id)))))
         (unless (or layer (null definition))
-          (when slime-stepper--hit
-            (user-error "%s: %s"
-                        "Cannot expand while the stepper is stopped"
-                        "the call on the stack runs the code it was compiled with"))
           (setq layer (slime-stepper--request-expansion definition node)))
         (if (null layer)
             (macrostep-slime-expand-1 sexp context)
@@ -457,11 +486,25 @@ Anything the stepper did not produce is macrostep's to insert."
 (defun slime-stepper-expand-macro ()
   "Show the expansion of the macro call at point, and step through it.
 
-The definition is instrumented again with the expansion compiled in, so
-this cannot take effect on a call that is already running.  Collapse it
-again with \[macrostep-collapse]."
+Works in the middle of stepping.  The expansion was instrumented along
+with the definition, so showing it is all it takes for the stepper to
+start stopping inside it -- nothing is compiled, and the call on the
+stack is the one you are already in.
+
+Put it away again with \[slime-stepper-collapse-macro], and the stepper
+stops stepping through what is no longer on screen."
   (interactive)
   (macrostep-expand))
+
+(defun slime-stepper-collapse-macro ()
+  "Put away the macro expansion at point.
+What is not on screen is not stepped through, so the stepper goes back
+to stopping only at the forms you wrote."
+  (interactive)
+  (macrostep-collapse)
+  (when (slime-connected-p)
+    (slime-eval-async `(swank-stepper:set-visible
+                        ',(slime-stepper--visible-layers)))))
 
 
 ;;;; Events
@@ -485,13 +528,26 @@ again with \[macrostep-collapse]."
 
 ;;;; Commands
 
+(defun slime-stepper--visible-layers ()
+  "Every expansion currently on screen, as (DEFINITION-ID LAYER-ID)."
+  (let ((visible '()))
+    (dolist (entry slime-stepper--definitions visible)
+      (let ((definition (cdr entry)))
+        (dolist (layer (slime-stepper-definition-layers definition))
+          (when (and (not (zerop (slime-stepper-layer-id layer)))
+                     (slime-stepper--layer-displayed-p layer))
+            (push (list (slime-stepper-definition-id definition)
+                        (slime-stepper-layer-id layer))
+                  visible)))))))
+
 (defun slime-stepper--send (command)
   "Answer the stopped thread with COMMAND and let it run on."
   (unless slime-stepper--hit
     (user-error "The stepper is not stopped anywhere"))
   (let ((thread (cl-getf slime-stepper--hit :thread)))
     (slime-stepper--hide)
-    (slime-eval-async `(swank-stepper:stepper-command ,command)
+    (slime-eval-async `(swank-stepper:stepper-command
+                        ,command ',(slime-stepper--visible-layers))
       #'ignore
       nil
       thread)))
@@ -570,10 +626,11 @@ macro expansion counts."
                 ;; A call whose expansion is showing has no text of its
                 ;; own in the buffer any more.
                 (unless (slime-stepper--expanded-call-p definition node)
-                (let ((start (slime-stepper--position
-                              definition layer (cl-getf node :start)))
-                      (end (slime-stepper--position
-                            definition layer (cl-getf node :end))))
+                (let* ((range (slime-stepper--node-range definition node))
+                       (start (and range (slime-stepper--position
+                                          definition (nth 0 range) (nth 1 range))))
+                       (end (and range (slime-stepper--position
+                                        definition (nth 0 range) (nth 2 range)))))
                   (when (and start end
                              (<= start (point)) (< (point) end)
                              (or (null best) (< (- end start) (cdr best))))
@@ -585,7 +642,7 @@ macro expansion counts."
   (interactive)
   (message
    (concat "SPC step into  n step over  o out  c continue  f finish  q quit  "
-           "e eval  l locals  b breakpoint  m expand macro  d SLDB")))
+           "e eval  l locals  b breakpoint  m/M expand/collapse macro  d SLDB")))
 
 
 ;;;; The minor mode
@@ -610,6 +667,7 @@ macro expansion counts."
     (define-key map (kbd "b") 'slime-stepper-toggle-breakpoint)
     (define-key map (kbd "d") 'slime-stepper-debugger)
     (define-key map (kbd "m") 'slime-stepper-expand-macro)
+    (define-key map (kbd "M") 'slime-stepper-collapse-macro)
     (define-key map (kbd "?") 'slime-stepper-help)
     (define-key map (kbd "h") 'slime-stepper-help)
     map)

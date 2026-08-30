@@ -13,9 +13,10 @@
    LOOP -- without stopping on the machinery around them.  Reading a
    variable is a step point as well, stopping after the read to show its
    value, as Edebug does.  A macro call can
-   be expanded in place with m: the expansion is compiled into the
-   definition and shown the way slime-macrostep shows one, and stepping
-   goes through it.
+   be expanded in place with m and put away with M, in the middle of
+   stepping: expansions are instrumented along with the definition, so
+   showing one -- the way slime-macrostep shows it -- is what makes the
+   stepper step through it, and collapsing it stops that again.
 ** Eclector and Concrete-Syntax-Tree are vendored under contrib/eclector/
    The stepper reads code with them to get exact source locations for
    every subform.  Package names are prefixed, so a copy you load

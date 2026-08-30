@@ -44,6 +44,11 @@
                 #:node-kind
                 #:node-start
                 #:node-end
+                #:node-source-start
+                #:node-source-end
+                #:node-display-text
+                #:node-display-range
+                #:layer-visible
                 #:node-text
                 #:node-breakpoint
                 #:node-definition
@@ -69,6 +74,7 @@
                 #:visible-variables)
   (:export #:instrument
            #:expand-node
+           #:set-visible
            #:uninstrument
            #:uninstrument-all
            #:instrumented
@@ -108,8 +114,12 @@ not collapse the first: instrumenting again has to be told about both.")
 
 (defun node-description (node)
   (list :id (node-id node)
+        ;; Both coordinate systems: which one Emacs uses depends on
+        ;; whether it is showing the expansion this node is in.
         :start (node-start node)
         :end (node-end node)
+        :source-start (node-source-start node)
+        :source-end (node-source-end node)
         :kind (node-kind node)
         :breakpoint (and (node-breakpoint node) t)))
 
@@ -162,10 +172,12 @@ not collapse the first: instrumenting again has to be told about both.")
           :node (node-id node)
           :start (node-start node)
           :end (node-end node)
+          :source-start (node-source-start node)
+          :source-end (node-source-end node)
           :kind (node-kind node)
           :layer (let ((layer (node-layer node)))
                    (if layer (layer-id layer) 0))
-          :text (or (node-text node) "")
+          :text (or (node-display-text node) "")
           ;; A variable stop happens after the read; its value is what
           ;; there is to show.
           :value (when swank/stepper:*value*
@@ -260,11 +272,14 @@ naming the layer by its chain, since layer numbers shift."
          (definition (swank/stepper:instrument-source
                       string :package *package*
                              :expand expanded
+                             ;; One level always, so that any macro call
+                             ;; the user wrote can be shown -- and
+                             ;; stepped -- without instrumenting again.
+                             ;; Deeper only where a chain asks for it.
                              :expansion-depth
-                             (if expanded
-                                 (reduce #'max expanded :key #'length
-                                                        :initial-value 0)
-                                 0))))
+                             (max swank/stepper:*expansion-depth*
+                                  (reduce #'max expanded :key #'length
+                                                         :initial-value 0)))))
     (setf (gethash definition *expanded*) expanded)
     (carry-breakpoints previous definition)
     (when (and break-on-entry (plusp (length (definition-nodes definition))))
@@ -292,12 +307,26 @@ afresh, so nothing about the objects does."
         (when foundp
           (append (layer-chain layer) (list path)))))))
 
-(defslimefun expand-node (definition-id node-id)
-  "Instrument the definition again with the macro call NODE-ID expanded.
+(defslimefun set-visible (visible)
+  "Record which expansions are on screen; see SET-VISIBLE-LAYERS."
+  (set-visible-layers visible)
+  t)
 
-The expansion has to be compiled into the definition rather than merely
-shown, or stepping could not enter it, so this replaces the definition.
-A call already running goes on running the code it was compiled with."
+(defun expansion-layer-of (definition node-id)
+  "The layer holding the expansion of the step point NODE-ID, if there is one."
+  (find node-id (definition-layers definition)
+        :key (lambda (layer)
+               (let ((call (layer-call layer)))
+                 (and call (node-id call))))))
+
+(defslimefun expand-node (definition-id node-id)
+  "Show the expansion of the macro call NODE-ID.
+
+Usually nothing has to be compiled: the expansion was instrumented when
+the definition was, and showing it is a matter of saying so -- which is
+why this works in the middle of stepping.  Only an expansion deeper than
+the definition was instrumented for needs instrumenting again, and that
+cannot reach a call already running."
   (with-buffer-syntax ()
     (handler-case
         (let ((definition (gethash definition-id *definitions-by-id*))
@@ -305,6 +334,9 @@ A call already running goes on running the code it was compiled with."
           (cond
             ((null definition) (list :error "That definition is gone."))
             ((null node) (list :error "That form is gone."))
+            ((expansion-layer-of definition node-id)
+             (setf (layer-visible (expansion-layer-of definition node-id)) t)
+             (definition-description definition))
             (t
              (let ((chain (node-chain node)))
                (if (null chain)
@@ -339,10 +371,31 @@ A call already running goes on running the code it was compiled with."
       (set-breakpoint node (not (node-breakpoint node)))
       (and (node-breakpoint node) t))))
 
-(defslimefun stepper-command (command)
+(defun set-visible-layers (visible)
+  "Record which expansions are on screen, as VISIBLE says.
+VISIBLE is a list of (DEFINITION-ID LAYER-ID).  Showing an expansion and
+stepping through it are the same act, so this is what decides whether
+the stepper stops inside one."
+  (when visible
+    (dolist (definition (swank/stepper:instrumented-definitions))
+      (let ((id (gethash definition *definition-ids*)))
+        (dolist (layer (definition-layers definition))
+          (setf (layer-visible layer)
+                (or (zerop (layer-id layer))
+                    (and id
+                         (member (list id (layer-id layer)) visible
+                                 :test #'equal)
+                         t))))))))
+
+(defslimefun stepper-command (command &optional visible)
   "Answer the stopped thread's READ-COMMAND with COMMAND.
 Posting the answer as an event rather than throwing lets this RPC return
-normally, so Emacs still gets its reply."
+normally, so Emacs still gets its reply.
+
+VISIBLE carries which expansions are on screen at the moment the command
+was given, so that expanding or collapsing one while stopped decides
+where the very next step stops."
+  (set-visible-layers visible)
   (setf *command* command)
   (send-event (current-thread) `(:stepper-answer ,*level*))
   t)

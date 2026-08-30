@@ -39,6 +39,12 @@
    #:node-text
    #:node-definition
    #:node-breakpoint
+   #:node-source-start
+   #:node-source-end
+   #:node-source-text
+   #:node-located-p
+   #:node-display-range
+   #:node-display-text
    #:node-layer
    #:node-object
    #:layer
@@ -47,6 +53,7 @@
    #:layer-parent
    #:layer-call
    #:layer-chain
+   #:layer-visible
    #:layer-form
    #:layer-nodes
    #:form-path
@@ -103,10 +110,16 @@
   ;; function, :MACRO for an unexpanded macro call, :BODY for the body
   ;; of a definition.
   (kind :form)
-  ;; Character range in the source string the definition was read from,
-  ;; or NIL if the reader could not say.
+  ;; Where the node is in its layer's text, or NIL if the printer could
+  ;; not place it.
   start
   end
+  ;; Where the user wrote it, for a form a macro passed on rather than
+  ;; built.  A node of the definition itself has both, the same.  Which
+  ;; pair is in force depends on whether the layer is on screen.
+  source-start
+  source-end
+  source-text
   ;; The source text itself, for frontends that do not have the file.
   text
   (breakpoint nil)
@@ -150,6 +163,11 @@
 
 (defstruct (layer (:constructor make-layer (id parent call chain)))
   (id 0 :type fixnum)
+  ;; Whether this expansion's text is on screen.  Expansions are
+  ;; instrumented whether or not anyone asks to see them, and this is
+  ;; what decides if the stepper stops in one: showing an expansion and
+  ;; stepping through it are the same act.
+  (visible nil)
   ;; What names this layer no matter how often the definition is
   ;; instrumented again: the path of the macro call it expands, within
   ;; its parent, preceded by the paths that led to the parent.  Layer
@@ -238,6 +256,7 @@ what is being looked at, where they are there on the screen."
   (when context
     (let ((expansionp (and node
                            (node-layer node)
+                           (layer-visible (node-layer node))
                            (plusp (layer-id (node-layer node))))))
       (remove-if-not (lambda (name) (or expansionp (symbol-package name)))
                      (context-names context)))))
@@ -324,7 +343,35 @@ form being stepped over are evaluated in the same frame it is.")
   "True if step points in this thread would report to anyone."
   (and *frontend* t))
 
+(defun node-located-p (node)
+  "Whether NODE has somewhere to point, as things stand.
+A node of a macro expansion has a place in the expansion's text, and --
+if the macro passed the form on rather than building it -- a place in
+the definition the user wrote.  Which one counts depends on which text
+is on screen."
+  (let ((layer (node-layer node)))
+    (if (and layer (layer-visible layer))
+        (and (node-start node) t)
+        (and (node-source-start node) t))))
+
+(defun node-display-range (node)
+  "Where NODE is, in the text that is on screen for it.
+The expansion's own coordinates while the expansion is showing, the
+definition's while it is not."
+  (if (and (node-layer node) (layer-visible (node-layer node)))
+      (values (node-start node) (node-end node))
+      (values (node-source-start node) (node-source-end node))))
+
+(defun node-display-text (node)
+  "The text of NODE as it is on screen."
+  (if (and (node-layer node) (layer-visible (node-layer node)))
+      (node-text node)
+      (node-source-text node)))
+
 (defun stop-here-p (node)
+  (and (node-located-p node) (stop-for-mode-p node)))
+
+(defun stop-for-mode-p (node)
   (ecase *mode*
     (:into t)
     ;; Step over: anything nested inside the form we stepped over is

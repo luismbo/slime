@@ -231,15 +231,11 @@ comparing it with what Lisp printed has to ignore that."
             (slime-check "the macro call and the form inside it are step points"
               (equal '("(stepper-test-outer (* n 10))" "(* n 10)" "n")
                      (mapcar (lambda (node)
-                               (buffer-substring-no-properties
-                                (slime-stepper--position
-                                 definition
-                                 (slime-stepper--layer definition 0)
-                                 (cl-getf node :start))
-                                (slime-stepper--position
-                                 definition
-                                 (slime-stepper--layer definition 0)
-                                 (cl-getf node :end))))
+                               (cl-destructuring-bind (layer start end)
+                                   (slime-stepper--node-range definition node)
+                                 (buffer-substring-no-properties
+                                  (slime-stepper--position definition layer start)
+                                  (slime-stepper--position definition layer end))))
                              (slime-stepper-definition-nodes definition)))))
           ;; Expand it, the way macrostep would.
           (goto-char (point-min))
@@ -253,8 +249,8 @@ comparing it with what Lisp printed has to ignore that."
               (search-forward "STEPPER-TEST-TWICE" nil t)))
           (let* ((definition (cdr (car slime-stepper--definitions)))
                  (layers (slime-stepper-definition-layers definition)))
-            (slime-check "the definition now has an expansion layer"
-              (= 2 (length layers)))
+            (slime-check "the expansions were instrumented along with it"
+              (> (length layers) 1))
             (slime-check "and the layer is on screen"
               (slime-stepper--layer-displayed-p (cl-second layers)))
             (slime-check "a step point in the expansion maps onto its text"
@@ -313,6 +309,66 @@ comparing it with what Lisp printed has to ignore that."
                              (append (slime-stepper-layer-chain (cl-second layers))
                                      (list (car (last (slime-stepper-layer-chain
                                                        (cl-third layers))))))))))))
+      (slime-stepper-tests--release)
+      (ignore-errors (slime-eval '(swank-stepper:uninstrument-all)))
+      (setq slime-stepper--definitions '())
+      (slime-stepper--hide)
+      (kill-buffer buffer))))
+
+(def-slime-test (slime-stepper-expand-while-stopped)
+    ()
+    "Showing an expansion mid-step makes the stepper step through it."
+  '(())
+  (slime-check-top-level)
+  (slime-eval `(cl:eval
+                (cl:read-from-string
+                 ,(concat "(defmacro stepper-test-twice (form)"
+                          "  (let ((value (gensym)))"
+                          "    (list 'let (list (list value form))"
+                          "          (list 'list value value))))"))))
+  (slime-sync-to-top-level 10)
+  (let ((buffer (generate-new-buffer " *slime-stepper-live-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (lisp-mode)
+          (setq slime-buffer-package "COMMON-LISP-USER")
+          (insert "(defun live-demo (n)\n  (stepper-test-twice (* n 10)))")
+          (goto-char (point-min))
+          (slime-stepper-instrument-defun)
+          (slime-sync-to-top-level 10)
+          (macrostep-slime-mode-hook)
+          (slime-stepper--macrostep-hook)
+          (cl-flet ((expansions-shown ()
+                      (cl-some #'slime-stepper--layer-displayed-p
+                               (cdr (slime-stepper-definition-layers
+                                     (cdr (car slime-stepper--definitions)))))))
+            (slime-eval-async '(cl:funcall (cl:read-from-string "live-demo") 2))
+            (slime-stepper-tests--wait-for-hit)
+            (slime-check "stopped on the macro call, which is not expanded"
+              (and (equal "(stepper-test-twice (* n 10))"
+                          (slime-stepper-tests--current-text))
+                   (not (expansions-shown))))
+            ;; Show it, without leaving the stepper.  No syncing to top
+            ;; level here: the thread is stopped, which is the point.
+            (slime-stepper-expand-macro)
+            (slime-check "the expansion is on screen while still stopped"
+              (and slime-stepper--hit (expansions-shown)))
+            ;; And now stepping goes through it.
+            (slime-stepper-step)
+            (slime-stepper-tests--wait-for-hit)
+            (slime-check "the next stop is inside the expansion"
+              (let ((text (slime-stepper-tests--current-text)))
+                (and text (string-prefix-p "(LET" text))))
+            ;; Put it away again: the machinery stops being stepped.
+            (slime-stepper-collapse-macro)
+            (slime-check "collapsing takes it off screen"
+              (not (expansions-shown)))
+            (slime-stepper-step)
+            (slime-stepper-tests--wait-for-hit)
+            (slime-check "so the next stop is a form the user wrote"
+              (equal "(* n 10)" (slime-stepper-tests--current-text)))
+            (slime-stepper-finish)
+            (slime-sync-to-top-level 10)))
       (slime-stepper-tests--release)
       (ignore-errors (slime-eval '(swank-stepper:uninstrument-all)))
       (setq slime-stepper--definitions '())

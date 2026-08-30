@@ -44,10 +44,23 @@
   form)
 
 (defun definition-nodes (definition)
-  "The step points in the definition's own text, in source order.
-Step points inside macro expansions belong to those expansions' layers."
-  (let ((layer (first (definition-layers definition))))
-    (if layer (coerce (layer-nodes layer) 'vector) #())))
+  "The step points located in the definition's own text, in source order.
+
+Not the same as the outermost layer's nodes: a form the user wrote
+inside a macro call belongs to that expansion's layer and still has a
+place in the definition, and stops there while the expansion is not on
+screen."
+  (let ((nodes '()))
+    (dolist (layer (definition-layers definition))
+      (dolist (node (layer-nodes layer))
+        (when (node-source-start node)
+          (push node nodes))))
+    (coerce (sort nodes (lambda (a b)
+                          (or (< (node-source-start a) (node-source-start b))
+                              (and (= (node-source-start a) (node-source-start b))
+                                   (> (or (node-source-end a) 0)
+                                      (or (node-source-end b) 0))))))
+            'vector)))
 
 (defvar *definitions* (make-hash-table :test #'equal)
   "Instrumented definitions, keyed by name.")
@@ -92,11 +105,19 @@ are step points that the walk does not enter.")
 (defvar *layers* '()
   "Layers of the definition being instrumented, outermost first.")
 
-(defvar *expansion-depth* 0
-  "How many levels of macro call to expand and instrument.
-Zero, the default, leaves every macro call the walker does not know as a
-single step point.  Expanding is what lets the stepper go through the
-expansion, at the cost of compiling it.")
+(defvar *expansion-depth* 10
+  "How far down to expand macro calls and instrument what comes out.
+
+Every macro call gets its expansion walked, and so can be shown -- and
+stepped through -- without instrumenting anything again.  Nothing of an
+expansion stops until it is shown, so the price is compiling it, not
+stepping through machinery nobody asked to see.
+
+Deep rather than shallow because a macro often expands into another, and
+the forms the user wrote can be several expansions down: (plusp x) is
+one level inside a LOOP, but a macro of one's own may bury it further.
+In practice this saturates after two or three levels, when the
+expansions bottom out in special operators.")
 
 (defvar *expand* nil
   "Which macro calls to expand: T for all of them, or a list of chains.
@@ -121,24 +142,11 @@ the ones the reader read and still have source ranges.  Walking the
 expansion and instrumenting only those gives step points on (plusp x)
 inside a LOOP without step points on the machinery around it.")
 
-(defvar *source-form-limit* 10
-  "How deep to look for source forms through nested macro calls.")
-
-(defvar *source-form-depth* 0)
-
-(defvar *only-source* nil
-  "True while walking an expansion for the user's own forms alone.")
-
 (defvar *in-source* t
   "True while inside a form the user wrote.
 Reconstruction guesses at where an atom in an expansion came from, and
 the guess is only trustworthy inside a form that was passed on whole --
 there the nodes are the reader's own.")
-
-(defvar *wrap-atoms* t
-  "Whether variable references are step points here.
-Not in an expansion being displayed: the printer locates conses, so an
-atom there would have nowhere to point.")
 
 (defvar *layer-cst* nil
   "The concrete syntax tree being walked, which an expansion of anything
@@ -186,7 +194,10 @@ seeing after, which is how Edebug treats them too."
                                (when (and *source* start end)
                                  (subseq *source* start end)))))
       (setf (node-layer node) *layer*
-            (node-object node) (raw cst))
+            (node-object node) (raw cst)
+            (node-source-start node) start
+            (node-source-end node) end
+            (node-source-text node) (node-text node))
       (push node (layer-nodes *layer*))
       (push node *walked-nodes*)
       `(%step-value ,(node-id node) ,*context-var* ,(raw cst)))))
@@ -198,7 +209,12 @@ seeing after, which is how Edebug treats them too."
                                (when (and *source* start end)
                                  (subseq *source* start end)))))
       (setf (node-layer node) *layer*
-            (node-object node) (raw source))
+            (node-object node) (raw source)
+            ;; Where the user wrote it, if they did.  A layer's own
+            ;; coordinates arrive later, from the printer.
+            (node-source-start node) start
+            (node-source-end node) end
+            (node-source-text node) (node-text node))
       (push node (layer-nodes *layer*))
       (push node *walked-nodes*)
       `(%step ,(node-id node) ,*context-var* ,form))))
@@ -361,6 +377,13 @@ in front of it is one of these."
           (when (consp target)
             (setf (gethash target table) path)))))))
 
+(defun requested-p (source)
+  "True if this call is one the user asked to see expanded.
+Those layers start on screen; the ones instrumented on spec do not."
+  (or (eq *expand* t)
+      (and *expand-here*
+           (nth-value 1 (gethash (raw source) *expand-here*)))))
+
 (defun call-path (source)
   "Where this call sits in the layer being walked.
 The empty path is a real answer -- a macro that expands into another
@@ -377,13 +400,13 @@ the table whether the form is there, not whether the path is non-nil."
         (values (form-path (layer-form *layer*) (raw source))))))
 
 (defun expandable-p (source)
-  "Should this macro call be expanded and walked rather than left whole?"
+  "Should this macro call be expanded and walked rather than left whole?
+Everything within the depth, plus anything named by a chain beyond it --
+which is how asking to see a deeper expansion reaches the walk."
   (and (plusp *expansion-depth*)
-       (< (layer-depth *layer*) *expansion-depth*)
-       (cond ((eq *expand* t) t)
-             ((null *expand*) nil)
-             (t (and *expand-here*
-                     (nth-value 1 (gethash (raw source) *expand-here*)))))))
+       (or (< (layer-depth *layer*) *expansion-depth*)
+           (and *expand-here*
+                (nth-value 1 (gethash (raw source) *expand-here*))))))
 
 (defun expansion-printer-bindings (thunk)
   ;; The same shape of output macrostep shows, so that what the stepper
@@ -395,7 +418,7 @@ the table whether the form is there, not whether the path is non-nil."
         (*print-length* nil))
     (funcall thunk)))
 
-(defun walk-expansion (expansion env call-node path)
+(defun walk-expansion (expansion env call-node path requestedp)
   "Walk EXPANSION, what CALL-NODE's form expanded to, as a layer of its own.
 PATH names the call within the layer it was found in, so that the new
 layer can be named the same way next time; it may be the empty path,
@@ -405,6 +428,7 @@ afterwards, which is also where its step points get their ranges, since
 the expansion has no source to take them from."
   (let* ((chain (append *expand-prefix* (list path)))
          (layer (make-layer (length *layers*) *layer* call-node chain)))
+    (setf (layer-visible layer) requestedp)
     ;; Before walking, not after: an expansion nested in this one adds
     ;; its layer during that walk, and layers should come out in the
     ;; order they are reached.
@@ -415,10 +439,6 @@ the expansion has no source to take them from."
                                    expansion *layer-cst*))
                    (*layer* layer)
                    (*layer-cst* expansion-cst)
-                   (*source* nil)
-                   ;; The printer locates conses, so an atom in here
-                   ;; would have nowhere to point.
-                   (*wrap-atoms* nil)
                    (*expand-prefix* chain)
                    (*expand-here* (expansion-targets expansion chain)))
               (walk expansion-cst env)))
@@ -432,60 +452,33 @@ the expansion has no source to take them from."
               (layer-nodes layer) nodes)
         (loop for node in nodes
               for range across ranges
+              ;; The layer's own coordinates.  Where the printer could
+              ;; not place a node -- an atom, which it does not locate --
+              ;; the node keeps only the place the user wrote it, and
+              ;; stops only while the expansion is not on screen.
               do (if range
                      (setf (node-start node) (car range)
                            (node-end node) (cdr range)
                            (node-text node) (subseq text (car range) (cdr range)))
-                     ;; Reconstruction may have given it the range it had
-                     ;; in the definition; in this layer that means
-                     ;; nothing.
+                     ;; It has no text of its own in this layer either.
                      (setf (node-start node) nil
                            (node-end node) nil
                            (node-text node) nil))))
       instrumented)))
 
-(defun walk-source-forms (source env)
-  "Instrument the parts of a macro call that the user actually wrote.
-
-A macro splices the subforms it was handed, so those conses are still
-the ones the reader read and still carry source ranges.  Walking the
-expansion while wrapping only those puts step points on (plusp x) inside
-a LOOP and on nothing else, and they highlight the LOOP's own text.
-
-If the expansion turns out to hold none of the user's forms -- (incf x)
-expanding to a SETQ of the same two symbols -- the call is left exactly
-as it was, so the compiled code only changes where the change buys a
-step point."
-  (if (or (not *step-source-forms*)
-          (>= *source-form-depth* *source-form-limit*))
-      (values (raw source) :macro)
-      (let ((expansion (handler-case (macroexpand-1 (raw source))
-                         (error () nil))))
-        (if (or (null expansion) (eq expansion (raw source)))
-            (values (raw source) :macro)
-            (let* ((nodes-before (fill-pointer *nodes*))
-                   (walked-before *walked-nodes*)
-                   (layer-before (layer-nodes *layer*))
-                   (expansion-cst (swank/stepper-reader:cst-reconstruct
-                                   expansion *layer-cst*))
-                   (form (let ((*layer-cst* expansion-cst)
-                               (*only-source* t)
-                               (*source-form-depth* (1+ *source-form-depth*)))
-                           (walk expansion-cst env))))
-              (if (eq *walked-nodes* walked-before)
-                  (progn                ; nothing of the user's in there
-                    (setf (fill-pointer *nodes*) nodes-before
-                          (layer-nodes *layer*) layer-before)
-                    (values (raw source) :macro))
-                  (values form :macro)))))))
-
 (defun walk-macro-call (source elements env)
   "A macro call the walker has no rule for.
-Expanded and walked in full if the user asked to see it expanded;
-otherwise looked into just far enough to find the forms they wrote."
+
+Expanded and walked as a layer of its own, whether or not anyone has
+asked to see it.  What that buys is that showing the expansion later --
+in the middle of stepping, even -- is a matter of display alone: the
+step points are already in the compiled code, waiting for the layer to
+become visible.  The forms the user wrote inside it keep their place in
+the definition as well, and stop whether or not the expansion is
+showing."
   (declare (ignore elements))
   (if (not (expandable-p source))
-      (walk-source-forms source env)
+      (values (raw source) :macro)
       (let ((expansion (handler-case (macroexpand-1 (raw source))
                          (error () nil))))
         (if (null expansion)
@@ -495,7 +488,10 @@ otherwise looked into just far enough to find the forms they wrote."
                                               (when (and *source* start end)
                                                 (subseq *source* start end)))))
                 (setf (node-layer call-node) *layer*
-                      (node-object call-node) (raw source))
+                      (node-object call-node) (raw source)
+                      (node-source-start call-node) start
+                      (node-source-end call-node) end
+                      (node-source-text call-node) (node-text call-node))
                 (push call-node (layer-nodes *layer*))
                 (push call-node *walked-nodes*)
                 ;; The call is the step point; the expansion is what it
@@ -503,7 +499,8 @@ otherwise looked into just far enough to find the forms they wrote."
                 ;; exist before the expansion can point back at it.
                 (values `(%step ,(node-id call-node) ,*context-var*
                                 ,(walk-expansion expansion env call-node
-                                                 (call-path source)))
+                                                 (call-path source)
+                                                 (requested-p source)))
                         :no-wrap)))))))
 
 (defvar *special-walkers* (make-hash-table :test #'eq))
@@ -536,10 +533,6 @@ Constants are not worth stopping at: their value is on the screen."
        (not (eq object t))
        (not (constantp object))))
 
-(defun wrappable-p (cst)
-  "Whether a step point here would know where to point."
-  (or (not *only-source*) (source-form-p cst)))
-
 (defun walk (cst env)
   "Instrument CST, which stands in a position whose value is used."
   (cond
@@ -549,14 +542,13 @@ Constants are not worth stopping at: their value is on the screen."
      (multiple-value-bind (form kind)
          (let ((*in-source* (source-form-p cst)))
            (walk-compound cst env))
-       (if (or (eq kind :no-wrap) (not (wrappable-p cst)))
+       (if (eq kind :no-wrap)
            form
            (wrap cst form kind))))
-    ((and *wrap-atoms*
-          (variable-reference-p (raw cst))
+    ((and (variable-reference-p (raw cst))
           ;; Reconstruction guesses where an atom of an expansion came
           ;; from; only trust it inside a form that was passed on whole.
-          (or (not *only-source*) *in-source*)
+          *in-source*
           (source-form-p cst))
      (wrap-value cst))
     (t (raw cst))))
@@ -867,10 +859,7 @@ bounds how far that nesting goes."
       (let* ((*bridged* bridged)
              (*source* string)
              (*layer-cst* cst)
-             (*only-source* nil)
              (*in-source* t)
-             (*wrap-atoms* t)
-             (*source-form-depth* 0)
              (*expansion-depth* expansion-depth)
              (*expand* expand)
              (*walked-nodes* '())
@@ -895,7 +884,8 @@ bounds how far that nesting goes."
              (name (or name (definition-name-from-form (raw cst))))
              (layers *layers*)
              (definition (make-definition name string package layers form)))
-        (setf (layer-text outermost) string)
+        (setf (layer-text outermost) string
+              (layer-visible outermost) t)
         (dolist (layer layers)
           (setf (layer-nodes layer)
                 (sort (coerce (layer-nodes layer) 'list) #'node-precedes-p)))

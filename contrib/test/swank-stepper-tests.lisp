@@ -53,7 +53,7 @@
    (contexts :accessor contexts :initform '())))
 
 (defmethod swank/stepper:report-hit ((frontend scripted-frontend) node context)
-  (push (swank/stepper:node-text node) (visited frontend))
+  (push (swank/stepper:node-display-text node) (visited frontend))
   (push node (visited-nodes frontend))
   (push context (contexts frontend)))
 
@@ -460,21 +460,27 @@
              '("(let ((total 0))" "(loop for x in items" "(plusp x)" "x"
                "(incf total x)" "total")
              (map 'list (lambda (node)
-                          (let ((text (swank/stepper:node-text node)))
+                          (let ((text (swank/stepper:node-source-text node)))
                             (subseq text 0 (or (position #\Newline text)
                                                (length text)))))
                   (swank/stepper:definition-nodes definition)))
-      (check "and they are in the definition's own text, not an expansion"
-             '(0 0 0 0 0 0)
+      (check "the ones inside the LOOP belong to its expansion's layer"
+             '(0 0 1 1 1 0)
              (map 'list (lambda (node)
                           (swank/stepper:layer-id (swank/stepper:node-layer node)))
                   (swank/stepper:definition-nodes definition)))
+      (check "the definition is on screen and no expansion of it is"
+             '(t nil)
+             (let ((shown (mapcar #'swank/stepper:layer-visible
+                                  (swank/stepper:definition-layers definition))))
+               (list (first shown) (some #'identity (rest shown)))))
       (check "each one covers the characters it says it does"
              t
              (every (lambda (node)
-                      (string= (swank/stepper:node-text node)
-                               (subseq source (swank/stepper:node-start node)
-                                       (swank/stepper:node-end node))))
+                      (string= (swank/stepper:node-source-text node)
+                               (subseq source
+                                       (swank/stepper:node-source-start node)
+                                       (swank/stepper:node-source-end node))))
                     (swank/stepper:definition-nodes definition)))
       (check "stepping stops on them, once per iteration"
              '("(plusp x)" "(incf total x)" "(plusp x)" "(plusp x)" "(incf total x)")
@@ -608,18 +614,21 @@
                         (swank/stepper:instrument-source source :package package))))
       (check "a macro call keeps its own step point, plus the user's forms"
              '("(corpus-twice (note n))" "(note n)" "n")
-             (map 'list #'swank/stepper:node-text
+             (map 'list #'swank/stepper:node-source-text
                   (swank/stepper:definition-nodes definition)))
-      (check "and there is only the one layer"
-             1
-             (length (swank/stepper:definition-layers definition))))
+      (check "the expansion is instrumented all the same, just not shown"
+             '(t nil)
+             (mapcar #'swank/stepper:layer-visible
+                     (swank/stepper:definition-layers definition))))
     ;; Asked to expand, the call keeps its step point and gains a layer.
     (let* ((definition (handler-bind ((warning #'muffle-warning))
                          (swank/stepper:instrument-source
                           source :package package :expand t :expansion-depth 1)))
            (layers (swank/stepper:definition-layers definition))
            (expansion (second layers)))
-      (check "expanding adds a layer" 2 (length layers))
+      (check "asking to see it puts the layer on screen"
+             '(t t)
+             (mapcar #'swank/stepper:layer-visible layers))
       (check "the new layer is anchored to the macro call"
              "(corpus-twice (note n))"
              (swank/stepper:node-text (swank/stepper:layer-call expansion)))
@@ -630,21 +639,21 @@
                (list (first (third form))
                      (if (second (third form)) 'value)
                      (if (third (third form)) 'value))))
-      (check "every step point in the layer knows its text"
+      (check "every step point the printer placed knows its text"
              t
              (every (lambda (node)
-                      (let ((text (swank/stepper:node-text node)))
-                        (and text
-                             (string= text
-                                      (subseq (swank/stepper:layer-text expansion)
-                                              (swank/stepper:node-start node)
-                                              (swank/stepper:node-end node))))))
+                      (or (null (swank/stepper:node-start node)) ; an atom
+                          (string= (swank/stepper:node-text node)
+                                   (subseq (swank/stepper:layer-text expansion)
+                                           (swank/stepper:node-start node)
+                                           (swank/stepper:node-end node)))))
                     (swank/stepper:layer-nodes expansion)))
       (check "the expansion's own subforms became step points, in order"
              '(let note list)
-             (mapcar (lambda (node)
-                       (first (read-from-string (swank/stepper:node-text node))))
-                     (swank/stepper:layer-nodes expansion)))
+             (loop for node in (swank/stepper:layer-nodes expansion)
+                   for text = (swank/stepper:node-text node)
+                   when text
+                     collect (first (read-from-string text))))
       ;; And the instrumented definition still does what it did.
       (check "the expanded definition behaves like the original"
              '((3 3) (3))
