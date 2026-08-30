@@ -56,6 +56,9 @@
                 #:find-node
                 #:set-breakpoint
                 #:definition-name
+                #:definition-package
+                #:redefined-definitions
+                #:forget-definition
                 #:definition-nodes
                 #:definition-source
                 #:definition-layers
@@ -240,16 +243,84 @@ not collapse the first: instrumenting again has to be told about both.")
 
 (defparameter *events*
   '(:stepper-hit :stepper-done :stepper-return :stepper-message
-    :stepper-finished)
+    :stepper-finished :stepper-lost)
   "The events this contrib sends to Emacs.")
+
+;;; Noticing that a definition has been replaced
+;;;
+;;; Instrumented code is ordinary code: recompiling the definition with
+;;; C-c C-c, evaluating it with C-M-x, compiling the file, LOADing it,
+;;; typing a DEFUN at the REPL, or another thread doing any of those,
+;;; all replace it and take the instrumentation with it.  Emacs would go
+;;; on showing the definition as instrumented, and stepping it would
+;;; simply never stop.
+;;;
+;;; Hooking those commands one by one would be a list that is never
+;;; finished.  Instead the question is asked where it has a single
+;;; answer -- is the object we installed still the one that runs -- and
+;;; asked after every request, so that a redefinition is reported before
+;;; Emacs can act on what it thinks it knows.  A definition replaced by
+;;; a thread of its own is noticed at the next request, which is still
+;;; before anything could have shown it.
+;;;
+;;; The obvious place for this is *PRE-REPLY-HOOK*, where
+;;; SYNC-INDENTATION-TO-EMACS keeps Emacs's idea of indentation up to
+;;; date, and it is the wrong one: EVAL-FOR-EMACS rebinds that hook
+;;; around each request so that a request can add a hook of its own for
+;;; its own reply.  A contrib loaded at runtime is loaded *inside* such
+;;; a request, so pushing there pushes onto a binding that is unwound as
+;;; soon as the SWANK-REQUIRE returns.  *EVENT-HOOK* is not rebound, and
+;;; sees the reply go past, which does just as well.
+
+(defun definition-label (definition)
+  "DEFINITION's name, printed for Emacs to show.
+
+Not TO-STRING, which prints in *BUFFER-PACKAGE* and so only works inside
+a request: this runs on the connection's own thread, where that is not
+bound.  The definition knows the package it was read in, which is the
+right one to print its name in anyway."
+  (handler-case
+      (let ((*package* (or (definition-package definition)
+                           (find-package '#:common-lisp-user)))
+            (*print-readably* nil)
+            (*print-circle* nil)
+            (*print-level* 3)
+            (*print-length* 10))
+        (prin1-to-string (definition-name definition)))
+    (error () "a definition")))
+
+(defun lost-event ()
+  "The :STEPPER-LOST event for definitions that have since been replaced.
+NIL when there are none.  Forgets them on the way out: their nodes point
+at code that no longer runs.
+
+Errors are swallowed rather than let out.  This runs on the thread that
+serves the connection, where an error of ours would take the connection
+down with it, and no bug in the stepper is worth that."
+  (handler-case
+      (let ((lost (redefined-definitions)))
+        (when lost
+          (let ((ids (mapcar #'definition-id lost))
+                (names (mapcar #'definition-label lost)))
+            (mapc #'forget-definition lost)
+            (list :stepper-lost ids names))))
+    (error () nil)))
 
 (defun forward-event (connection event)
   (declare (ignore connection))
-  (when (and (consp event) (member (car event) *events*))
-    (encode-message event (current-socket-io))
-    t))
+  (when (consp event)
+    (cond ((member (car event) *events*)
+           (encode-message event (current-socket-io))
+           t)
+          ((eq (car event) :return)
+           ;; A request has just finished, so anything it redefined is
+           ;; visible now.  NIL, so the reply itself still goes out.
+           (let ((lost (lost-event)))
+             (when lost (encode-message lost (current-socket-io))))
+           nil))))
 
 (pushnew 'forward-event swank::*event-hook*)
+
 
 
 ;;;; The RPCs Emacs calls

@@ -805,6 +805,54 @@ real code uses -- named-readtables, cl-interpol, and the like."
 
 ;;;; Running everything
 
+(defun test-redefinition ()
+  "Noticing that somebody else has replaced an instrumented definition."
+  (let* ((package (find-package '#:swank/stepper-tests))
+         (definition (swank/stepper:instrument-source
+                      "(defun redefined-demo (n) (* n 2))"
+                      :package package)))
+    (check "a freshly instrumented definition is live"
+           t
+           (swank/stepper:definition-live-p definition))
+    (check "and nothing is reported as redefined"
+           '()
+           (remove definition (swank/stepper:redefined-definitions)))
+    ;; Anything at all that installs a new definition -- here the plain
+    ;; DEFUN that C-c C-c or LOAD would compile -- takes the
+    ;; instrumentation with it.
+    (let ((*package* package))
+      (eval (read-from-string "(defun redefined-demo (n) (* n 3))")))
+    (check "redefining it is noticed"
+           nil
+           (swank/stepper:definition-live-p definition))
+    (check "and it is named as lost"
+           t
+           (and (member definition (swank/stepper:redefined-definitions)) t))
+    (check "the new definition is the one that runs"
+           6
+           (funcall (find-symbol "REDEFINED-DEMO" package) 2))
+    (swank/stepper:forget-definition definition)
+    (check "forgetting it takes it off the books"
+           nil
+           (and (member definition (swank/stepper:redefined-definitions)) t))
+    (check "and leaves what is now defined alone"
+           t
+           (and (fboundp (find-symbol "REDEFINED-DEMO" package)) t)))
+  ;; A macro is the same question asked of MACRO-FUNCTION.
+  (let* ((package (find-package '#:swank/stepper-tests))
+         (definition (swank/stepper:instrument-source
+                      "(defmacro redefined-macro (x) `(list ,x))"
+                      :package package)))
+    (check "an instrumented macro is live"
+           t
+           (swank/stepper:definition-live-p definition))
+    (let ((*package* package))
+      (eval (read-from-string "(defmacro redefined-macro (x) `(cons ,x nil))")))
+    (check "and redefining the macro is noticed too"
+           nil
+           (swank/stepper:definition-live-p definition))
+    (swank/stepper:forget-definition definition)))
+
 (defun run-tests ()
   "Run every check.  Returns true if they all passed."
   (let ((*failures* 0)
@@ -821,6 +869,7 @@ real code uses -- named-readtables, cl-interpol, and the like."
     (test-result-stop)
     (test-arming)
     (test-locals)
+    (test-redefinition)
     (test-tty)
     (format t "~&~%~D check~:P, ~D failure~:P~%" *checks* *failures*)
     (zerop *failures*)))
