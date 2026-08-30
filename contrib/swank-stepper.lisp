@@ -65,7 +65,8 @@
                 #:form-path
                 #:context-names
                 #:context-value
-                #:context-eval)
+                #:context-eval
+                #:visible-variables)
   (:export #:instrument
            #:expand-node
            #:uninstrument
@@ -165,11 +166,12 @@ not collapse the first: instrumenting again has to be told about both.")
           :layer (let ((layer (node-layer node)))
                    (if layer (layer-id layer) 0))
           :text (or (node-text node) "")
-          :locals (locals-description context))))
+          :locals (locals-description context node))))
 
-(defun locals-description (context)
+(defun locals-description (context &optional node)
   (when context
-    (loop for name in (context-names context)
+    (loop for name in (or (visible-variables context node)
+                          (and (null node) (context-names context)))
           collect (list (to-string name)
                         (handler-case (to-string (context-value context name))
                           (error () "<error printing value>"))))))
@@ -350,7 +352,7 @@ normally, so Emacs still gets its reply."
 (defslimefun stepper-locals ()
   "The lexical variables visible at the step point."
   (with-buffer-syntax ()
-    (locals-description *context*)))
+    (locals-description *context* *node*)))
 
 (defslimefun stepper-debugger ()
   "Enter SLDB from the step point, for a backtrace and the usual tools.

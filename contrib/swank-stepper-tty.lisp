@@ -91,8 +91,10 @@ be NIL when the form does not begin or end on this line."
       (when start (insert start "»")))
     result))
 
-(defun print-locals (stream context)
-  (let ((alist (and context (context-alist context))))
+(defun print-locals (stream context &optional node)
+  (let ((alist (when context
+                 (loop for name in (visible-variables context node)
+                       collect (cons name (context-value context name))))))
     (when alist
       (format stream "~&  ~{~{~A = ~S~}~^, ~}~%"
               (mapcar (lambda (entry)
@@ -117,7 +119,7 @@ be NIL when the form does not begin or end on this line."
                 (:call "call")
                 (t "form"))))
     (print-source-excerpt stream node)
-    (print-locals stream context)))
+    (print-locals stream context node)))
 
 (defmethod report-return ((frontend tty-frontend) node values)
   (let ((stream (tty-stream frontend)))
@@ -161,7 +163,7 @@ be NIL when the form does not begin or end on this line."
           ((nil) (format stream "~&Unknown command ~S.  Type ? for help.~%"
                          character))
           (:help (print-help stream))
-          (:locals (print-locals stream context)
+          (:locals (print-locals stream context node)
                    (unless context
                      (format stream "~&  no locals here~%")))
           (:breakpoint

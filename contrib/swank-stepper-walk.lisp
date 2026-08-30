@@ -118,6 +118,25 @@ and even its text can shift as gensym names change length.")
 (defvar *expand-here* nil
   "The forms to expand in this layer, mapped to their paths.")
 
+(defvar *step-source-forms* t
+  "Whether to look inside a macro call for the code the user wrote.
+
+A macro splices the subforms it was handed, so those conses are still
+the ones the reader read and still have source ranges.  Walking the
+expansion and instrumenting only those gives step points on (plusp x)
+inside a LOOP without step points on the machinery around it.")
+
+(defvar *source-form-limit* 10
+  "How deep to look for source forms through nested macro calls.")
+
+(defvar *source-form-depth* 0)
+
+(defvar *source-ranges* nil
+  "Every compound form the reader read, mapped to its source range.")
+
+(defvar *only-source* nil
+  "True while walking an expansion for the user's own forms alone.")
+
 (defvar *printer* #'prin1-to-string
   "How to print an expansion.  The Swank layer sets this to TO-STRING so
 that expansions print the way everything else Emacs sees does.")
@@ -147,14 +166,36 @@ that expansions print the way everything else Emacs sees does.")
 
 (defun source-range (source)
   "Where SOURCE sits in its layer's text, if that is known yet.
-Inside an expansion it is not: the text does not exist until the walk
-has finished and the expansion can be printed."
+A form the reader read has a range even when met inside an expansion:
+the expansion is holding the very cons the reader made.  Anything the
+macro built itself has none until the layer is printed."
   (if (eq *source-kind* :cst)
       (let ((range (swank/stepper-reader:cst-source source)))
         (if (consp range)
             (values (car range) (cdr range))
             (values nil nil)))
-      (values nil nil)))
+      (let ((range (and *source-ranges* (gethash source *source-ranges*))))
+        (if range
+            (values (car range) (cdr range))
+            (values nil nil)))))
+
+(defun source-form-p (source)
+  "True if SOURCE is a form the user wrote, rather than one a macro made."
+  (and *source-ranges*
+       (nth-value 1 (gethash (raw source) *source-ranges*))))
+
+(defun collect-source-ranges (cst)
+  "Every compound form in CST, mapped to the characters it came from."
+  (let ((table (make-hash-table :test #'eq)))
+    (labels ((walk (cst)
+               (when (swank/stepper-reader:cst-consp cst)
+                 (let ((range (swank/stepper-reader:cst-source cst)))
+                   (when (consp range)
+                     (setf (gethash (swank/stepper-reader:cst-raw cst) table)
+                           range)))
+                 (mapc #'walk (swank/stepper-reader:cst-list cst)))))
+      (walk cst))
+    table))
 
 (defun wrap (source form kind)
   "Make FORM, read from SOURCE, a step point."
@@ -398,14 +439,46 @@ the expansion has no source to take them from."
                          (node-text node) (subseq text (car range) (cdr range))))))
       instrumented)))
 
+(defun walk-source-forms (source env)
+  "Instrument the parts of a macro call that the user actually wrote.
+
+A macro splices the subforms it was handed, so those conses are still
+the ones the reader read and still carry source ranges.  Walking the
+expansion while wrapping only those puts step points on (plusp x) inside
+a LOOP and on nothing else, and they highlight the LOOP's own text.
+
+If the expansion turns out to hold none of the user's forms -- (incf x)
+expanding to a SETQ of the same two symbols -- the call is left exactly
+as it was, so the compiled code only changes where the change buys a
+step point."
+  (if (or (not *step-source-forms*)
+          (>= *source-form-depth* *source-form-limit*))
+      (values (raw source) :macro)
+      (let ((expansion (handler-case (macroexpand-1 (raw source))
+                         (error () nil))))
+        (if (or (null expansion) (eq expansion (raw source)))
+            (values (raw source) :macro)
+            (let ((nodes-before (fill-pointer *nodes*))
+                  (walked-before *walked-nodes*)
+                  (layer-before (layer-nodes *layer*))
+                  (form (let ((*source-kind* :form)
+                              (*only-source* t)
+                              (*source-form-depth* (1+ *source-form-depth*)))
+                          (walk expansion env))))
+              (if (eq *walked-nodes* walked-before)
+                  (progn                ; nothing of the user's in there
+                    (setf (fill-pointer *nodes*) nodes-before
+                          (layer-nodes *layer*) layer-before)
+                    (values (raw source) :macro))
+                  (values form :macro)))))))
+
 (defun walk-macro-call (source elements env)
   "A macro call the walker has no rule for.
-Left whole unless it is one the user asked to see expanded, in which
-case the expansion is walked and takes its place -- so that stepping
-goes through the code that will actually run."
+Expanded and walked in full if the user asked to see it expanded;
+otherwise looked into just far enough to find the forms they wrote."
   (declare (ignore elements))
   (if (not (expandable-p source))
-      (values (raw source) :macro)
+      (walk-source-forms source env)
       (let ((expansion (handler-case (macroexpand-1 (raw source))
                          (error () nil))))
         (if (null expansion)
@@ -447,14 +520,17 @@ under -- or :NO-WRAP for a form that is not a step point."
 (defmacro define-macro-walker (names (cst elements env) &body body)
   `(define-walker *macro-walkers* ,names (,cst ,elements ,env) ,@body))
 
-(defun walk (cst env)
-  "Instrument CST, which stands in a position whose value is used."
-  (if (compoundp cst)
-      (multiple-value-bind (form kind) (walk-compound cst env)
-        (if (eq kind :no-wrap)
+(defun walk (source env)
+  "Instrument SOURCE, which stands in a position whose value is used."
+  (if (compoundp source)
+      (multiple-value-bind (form kind) (walk-compound source env)
+        (if (or (eq kind :no-wrap)
+                ;; Inside a macro expansion, only the forms the user
+                ;; wrote are step points, not the machinery around them.
+                (and *only-source* (not (source-form-p source))))
             form
-            (wrap cst form kind)))
-      (raw cst)))
+            (wrap source form kind)))
+      (raw source)))
 
 (defun walk-each (csts env)
   (mapcar (lambda (cst) (walk cst env)) csts))
@@ -762,6 +838,9 @@ bounds how far that nesting goes."
       (let* ((*bridged* bridged)
              (*source* string)
              (*source-kind* :cst)
+             (*source-ranges* (collect-source-ranges cst))
+             (*only-source* nil)
+             (*source-form-depth* 0)
              (*expansion-depth* expansion-depth)
              (*expand* expand)
              (*walked-nodes* '())

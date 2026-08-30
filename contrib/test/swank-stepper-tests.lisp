@@ -48,11 +48,13 @@
 (defclass scripted-frontend (swank/stepper:frontend)
   ((commands :initarg :commands :accessor commands :initform '())
    (visited :accessor visited :initform '())
+   (visited-nodes :accessor visited-nodes :initform '())
    (values-seen :accessor values-seen :initform '())
    (contexts :accessor contexts :initform '())))
 
 (defmethod swank/stepper:report-hit ((frontend scripted-frontend) node context)
   (push (swank/stepper:node-text node) (visited frontend))
+  (push node (visited-nodes frontend))
   (push context (contexts frontend)))
 
 (defmethod swank/stepper:read-command ((frontend scripted-frontend) node context)
@@ -434,6 +436,73 @@
       (swank/stepper:uninstrument-all))))
 
 
+;;;; Stepping the code the user wrote inside a macro call
+
+(defun test-source-forms-in-macros ()
+  (let ((package (find-package '#:swank/stepper-tests))
+        (source "(defun looper (items)
+  (let ((total 0))
+    (loop for x in items
+          when (plusp x)
+            do (incf total x))
+    total))"))
+    (let ((definition (handler-bind ((warning #'muffle-warning))
+                        (swank/stepper:instrument-source source :package package))))
+      (check "the forms the user wrote inside a LOOP are step points"
+             '("(let ((total 0))" "(loop for x in items" "(plusp x)" "(incf total x)")
+             (map 'list (lambda (node)
+                          (let ((text (swank/stepper:node-text node)))
+                            (subseq text 0 (or (position #\Newline text)
+                                               (length text)))))
+                  (swank/stepper:definition-nodes definition)))
+      (check "and they are in the definition's own text, not an expansion"
+             '(0 0 0 0)
+             (map 'list (lambda (node)
+                          (swank/stepper:layer-id (swank/stepper:node-layer node)))
+                  (swank/stepper:definition-nodes definition)))
+      (check "each one covers the characters it says it does"
+             t
+             (every (lambda (node)
+                      (string= (swank/stepper:node-text node)
+                               (subseq source (swank/stepper:node-start node)
+                                       (swank/stepper:node-end node))))
+                    (swank/stepper:definition-nodes definition)))
+      (check "stepping stops on them, once per iteration"
+             '("(plusp x)" "(incf total x)" "(plusp x)" "(plusp x)" "(incf total x)")
+             (remove-if-not (lambda (text)
+                              (member text '("(plusp x)" "(incf total x)")
+                                      :test #'string=))
+                            (trace-of '(looper '(1 -2 3))
+                                      :into :into :into :into :into :into
+                                      :into :into :into :into)))
+      (check "the loop variable is in scope where the user's form is"
+             '(x total items)
+             (let* ((frontend (make-instance 'scripted-frontend
+                                             :commands '(:into :into :into)))
+                    (contexts (progn (swank/stepper:step-form
+                                      '(looper '(5)) :frontend frontend)
+                                     (remove nil (reverse (contexts frontend))))))
+               (swank/stepper:visible-variables
+                (car (last contexts))
+                (car (last (remove nil (reverse (visited-nodes frontend))))))))
+      (check "the definition still behaves as it did"
+             4
+             (funcall (find-symbol "LOOPER" '#:swank/stepper-tests) '(1 -2 3))))
+    ;; A macro whose expansion holds none of the user's forms is left
+    ;; exactly as it was, so the compiled code only changes where the
+    ;; change buys a step point.
+    (let ((definition (handler-bind ((warning #'muffle-warning))
+                        (swank/stepper:instrument-source
+                         "(defun summing (n) (loop for i to n sum i))"
+                         :package package))))
+      (check "a macro call with no forms of the user's inside stays whole"
+             '(:macro)
+             (map 'list #'swank/stepper:node-kind
+                  (swank/stepper:definition-nodes definition))))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
+
 ;;;; Macro expansions as layers of their own
 
 (defmacro corpus-twice (form)
@@ -528,8 +597,8 @@
     ;; Left alone, a macro call is one step point and nothing more.
     (let ((definition (handler-bind ((warning #'muffle-warning))
                         (swank/stepper:instrument-source source :package package))))
-      (check "without expansion a macro call is a single step point"
-             '("(corpus-twice (note n))")
+      (check "a macro call keeps its own step point, plus the user's forms"
+             '("(corpus-twice (note n))" "(note n)")
              (map 'list #'swank/stepper:node-text
                   (swank/stepper:definition-nodes definition)))
       (check "and there is only the one layer"
@@ -689,6 +758,7 @@ real code uses -- named-readtables, cl-interpol, and the like."
     (test-equivalence)
     (test-step-points)
     (test-stepping)
+    (test-source-forms-in-macros)
     (test-expansion-layers)
     (test-nested-expansion)
     (test-reader-macros)

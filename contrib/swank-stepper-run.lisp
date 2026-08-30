@@ -79,6 +79,7 @@
    #:context-value
    #:context-alist
    #:context-eval
+   #:visible-variables
    ;; Called by instrumented code
    #:%step
    #:%frame))
@@ -226,6 +227,18 @@ nothing about the objects survives, but the shape does."
   "The visible lexical variables and their values, innermost first."
   (loop for name in (context-names context)
         collect (cons name (context-value context name))))
+
+(defun visible-variables (context node)
+  "The variables worth showing at NODE.
+A macro's own variables are uninterned: the user cannot name them and
+did not write them, so they are noise -- unless the expansion itself is
+what is being looked at, where they are there on the screen."
+  (when context
+    (let ((expansionp (and node
+                           (node-layer node)
+                           (plusp (layer-id (node-layer node))))))
+      (remove-if-not (lambda (name) (or expansionp (symbol-package name)))
+                     (context-names context)))))
 
 (defun context-eval (context form)
   "Evaluate FORM with the lexical variables of the step point in scope.

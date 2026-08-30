@@ -3234,9 +3234,19 @@ buffer itself, the way Edebug does for Emacs Lisp.  It works by reading
 a definition, walking it, and recompiling it with a breakpoint at every
 subform, so it needs no support from the Lisp implementation and works
 the same everywhere.  What it cannot do is step through code it has not
-instrumented, or through the inside of a macro it does not know: a call
-to @code{loop}, or to a macro of your own, is a single step until you
-ask for it to be expanded (@pxref{slime-stepper} below).
+instrumented.  It does step through the forms you wrote inside a macro
+call: given
+
+@lisp
+(loop for x in items
+      when (plusp x) do (incf total x))
+@end lisp
+
+it stops on the @code{loop} itself, then on @code{(plusp x)} and
+@code{(incf total x)} each time round, because a macro passes on the
+subforms it was given and those are still the ones you wrote.  What it
+cannot show you without being asked is the machinery the macro built
+around them; for that, expand the call (@kbd{m} below).
 
 Code that uses reader macros of its own -- through
 @code{named-readtables}, say -- can be instrumented too.  Whatever the

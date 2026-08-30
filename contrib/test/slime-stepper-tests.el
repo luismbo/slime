@@ -227,8 +227,8 @@ comparing it with what Lisp printed has to ignore that."
           (macrostep-slime-mode-hook)
           (slime-stepper--macrostep-hook)
           (let ((definition (cdr (car slime-stepper--definitions))))
-            (slime-check "the macro call is a single step point to begin with"
-              (equal '("(stepper-test-outer (* n 10))")
+            (slime-check "the macro call and the form inside it are step points"
+              (equal '("(stepper-test-outer (* n 10))" "(* n 10)")
                      (mapcar (lambda (node)
                                (buffer-substring-no-properties
                                 (slime-stepper--position

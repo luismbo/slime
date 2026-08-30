@@ -8,7 +8,9 @@
    It works by recompiling the definition with breakpoints woven in, so
    it needs nothing from the implementation and behaves the same on all
    of them.  Code using custom reader macros can be instrumented: what
-   the buffer's readtable reads is a single step point.  A macro call can
+   the buffer's readtable reads is a single step point.  Stepping goes
+   through the forms you wrote inside a macro call -- (plusp x) inside a
+   LOOP -- without stopping on the machinery around them.  A macro call can
    be expanded in place with m: the expansion is compiled into the
    definition and shown the way slime-macrostep shows one, and stepping
    goes through it.
