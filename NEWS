@@ -21,7 +21,8 @@
    the value shown.  A definition is held read-only while the stepper is
    stopped in it, and editing it between sessions is noticed: it is
    marked stale, since what runs is still the code as it was
-   instrumented.
+   instrumented.  Redefining it by any means -- C-c C-c, C-M-x, loading
+   the file -- drops the instrumentation and the marks with it.
 ** Eclector and Concrete-Syntax-Tree are vendored under contrib/eclector/
    The stepper reads code with them to get exact source locations for
    every subform.  Package names are prefixed, so a copy you load

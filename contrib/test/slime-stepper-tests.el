@@ -501,6 +501,44 @@ comparing it with what Lisp printed has to ignore that."
       (slime-stepper--hide)
       (kill-buffer buffer))))
 
+(def-slime-test (slime-stepper-notices-redefinition)
+    ()
+    "Recompiling an instrumented definition takes its marks with it."
+  '(())
+  (slime-check-top-level)
+  (let ((buffer (generate-new-buffer " *slime-stepper-redefine-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (lisp-mode)
+          (setq slime-buffer-package "COMMON-LISP-USER")
+          (insert "(defun redefine-demo (n) (* n 2))")
+          (goto-char (point-min))
+          (slime-stepper-instrument-defun)
+          (slime-sync-to-top-level 10)
+          (let ((definition (cdr (car slime-stepper--definitions))))
+            (slime-check "it is instrumented to begin with"
+              (overlayp (slime-stepper-definition-overlay definition)))
+            ;; C-c C-c: the instrumentation goes with the old definition,
+            ;; and nothing about this went through the stepper.
+            (goto-char (point-min))
+            (slime-compile-defun)
+            (slime-sync-to-top-level 10)
+            ;; The report rides on the reply to the next request.
+            (slime-eval '(cl:+ 1 1))
+            (slime-sync-to-top-level 10)
+            (slime-check "the definition is forgotten"
+              (null slime-stepper--definitions))
+            (slime-check "and its overlay is gone from the buffer"
+              (not (overlay-buffer
+                    (slime-stepper-definition-overlay definition))))
+            (slime-check "Lisp agrees nothing is instrumented"
+              (null (slime-eval '(swank-stepper:instrumented))))))
+      (slime-stepper-tests--release)
+      (ignore-errors (slime-eval '(swank-stepper:uninstrument-all)))
+      (setq slime-stepper--definitions '())
+      (slime-stepper--hide)
+      (kill-buffer buffer))))
+
 (provide 'slime-stepper-tests)
 
 ;;; slime-stepper-tests.el ends here

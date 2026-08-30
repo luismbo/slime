@@ -41,7 +41,11 @@
   ;; inside it.
   layers
   ;; The instrumented form, for debugging the stepper itself.
-  form)
+  form
+  ;; What EVALing FORM installed -- the function, the macro function, or
+  ;; the method object.  NIL when there is no way to tell.  See
+  ;; DEFINITION-LIVE-P.
+  installed)
 
 (defun definition-nodes (definition)
   "The step points located in the definition's own text, in source order.
@@ -68,6 +72,64 @@ screen."
 
 (defvar *definitions* (make-hash-table :test #'equal)
   "Instrumented definitions, keyed by name.")
+
+(defun function-name-p (name)
+  "Whether NAME is something FBOUNDP and FDEFINITION accept."
+  (or (and name (symbolp name))
+      (and (consp name)
+           (eq (first name) 'setf)
+           (consp (rest name))
+           (symbolp (second name))
+           (null (cddr name)))))
+
+(defun installed-object (name value)
+  "The object an instrumented definition installed, to recognise later.
+
+VALUE is what evaluating the instrumented form returned, which for
+DEFMETHOD is the method itself.  NIL means there is no way to tell what
+was installed, and DEFINITION-LIVE-P then has to assume the best."
+  (cond ((typep value 'method) value)
+        ((not (function-name-p name)) nil)
+        ((macro-function name) (macro-function name))
+        ((fboundp name) (fdefinition name))
+        (t nil)))
+
+(defun definition-live-p (definition)
+  "Whether DEFINITION's instrumented code is still what NAME runs.
+
+This is the one question that covers every way a definition can be
+replaced -- recompiling it, evaluating it, loading a file, a DEFUN typed
+at the REPL, another thread -- without having to know about any of them:
+either the object we installed is still there or it is not.
+
+A method is out once it has been removed from its generic function,
+which is what redefining it does.  A definition whose installed object
+we could not name is assumed to be live, since saying otherwise on no
+evidence would throw away a working session."
+  (let ((installed (definition-installed definition))
+        (name (definition-name definition)))
+    (cond ((null installed) t)
+          ((typep installed 'method)
+           (and (swank-mop:method-generic-function installed) t))
+          ((not (function-name-p name)) t)
+          ((macro-function name) (eq installed (macro-function name)))
+          ((fboundp name) (eq installed (fdefinition name)))
+          (t nil))))
+
+(defun redefined-definitions ()
+  "Instrumented definitions that something else has redefined since.
+Their instrumentation is gone: what runs is the new definition, and the
+stepper will never stop in them again."
+  (loop for definition being the hash-values of *definitions*
+        unless (definition-live-p definition)
+          collect definition))
+
+(defun forget-definition (definition)
+  "Drop DEFINITION from the registry, leaving whatever runs now alone.
+UNINSTRUMENT is for putting the original back; this is for a definition
+that somebody else has already replaced."
+  (remhash (definition-name definition) *definitions*)
+  t)
 
 (defun find-definition (name)
   (gethash name *definitions*))
@@ -919,7 +981,8 @@ bounds how far that nesting goes."
         (dolist (node *walked-nodes*)
           (setf (node-definition node) definition))
         (when evaluate
-          (eval form))
+          (setf (definition-installed definition)
+                (installed-object name (eval form))))
         (when name
           (setf (gethash name *definitions*) definition))
         definition))))

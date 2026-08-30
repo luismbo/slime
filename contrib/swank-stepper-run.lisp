@@ -25,9 +25,13 @@
    #:uninstrument
    #:uninstrument-all
    #:instrumented-definitions
+   #:redefined-definitions
+   #:forget-definition
+   #:definition-live-p
    #:find-definition
    #:definition
    #:definition-name
+   #:definition-package
    #:definition-source
    #:definition-nodes
    ;; Nodes

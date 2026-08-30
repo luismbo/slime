@@ -415,6 +415,35 @@ modifications, so neither of them lands here."
   (let ((overlay (slime-stepper-definition-overlay definition)))
     (when (overlayp overlay) (delete-overlay overlay))))
 
+(defun slime-stepper--forget (definition)
+  "Take DEFINITION's marks out of the buffer and off the books."
+  (slime-stepper--unmark definition)
+  (dolist (layer (slime-stepper-definition-layers definition))
+    (let ((overlay (slime-stepper-layer-overlay layer)))
+      (when (overlayp overlay) (delete-overlay overlay)))
+    (dolist (node (slime-stepper-layer-nodes layer))
+      (remhash (cl-getf node :id) slime-stepper--nodes)))
+  (setq slime-stepper--definitions
+        (assq-delete-all (slime-stepper-definition-id definition)
+                         slime-stepper--definitions)))
+
+(defun slime-stepper--lost (ids names)
+  "Forget definitions whose instrumentation Lisp says is no longer installed.
+Something redefined them -- C-c C-c, C-M-x, compiling the file, LOAD --
+and took the instrumentation with it.  Stepping them would never stop,
+so the marks come out rather than promise something that will not
+happen."
+  (let ((forgotten '()))
+    (dolist (id ids)
+      (let ((definition (slime-stepper--definition id)))
+        (when definition
+          (push definition forgotten)
+          (slime-stepper--forget definition))))
+    (when forgotten
+      (message "%s no longer instrumented: %s"
+               (if (cdr names) "Redefined, so" "Redefined, so it is")
+               (mapconcat #'identity names ", ")))))
+
 (defun slime-stepper-uninstrument-all ()
   "Put every instrumented definition back the way it was."
   (interactive)
@@ -678,6 +707,9 @@ to stopping only at the forms you wrote."
      t)
     ((:stepper-finished)
      (slime-stepper--hide)
+     t)
+    ((:stepper-lost ids names)
+     (slime-stepper--lost ids names)
      t)
     ((:stepper-return _node text)
      (when slime-stepper--hit (message "=> %s" text))
