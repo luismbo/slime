@@ -460,6 +460,47 @@ comparing it with what Lisp printed has to ignore that."
               (kill-buffer buffer))))
       (delete-file file))))
 
+(def-slime-test (slime-stepper-notices-editing)
+    ()
+    "Editing an instrumented definition is noticed and said."
+  '(())
+  (slime-check-top-level)
+  (let ((buffer (generate-new-buffer " *slime-stepper-stale-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (lisp-mode)
+          (setq slime-buffer-package "COMMON-LISP-USER")
+          (insert "(defun stale-demo (n) (* n 2))")
+          (goto-char (point-min))
+          (slime-stepper-instrument-defun)
+          (slime-sync-to-top-level 10)
+          (let ((definition (cdr (car slime-stepper--definitions))))
+            (slime-check "it starts out matching what was instrumented"
+              (not (slime-stepper-definition-stale definition)))
+            ;; Edit it, without instrumenting again.
+            (goto-char (point-min))
+            (search-forward "* n 2")
+            (replace-match "* n 3")
+            (slime-check "editing it is noticed"
+              (slime-stepper-definition-stale definition))
+            (slime-check "and the buffer says so"
+              (eq 'slime-stepper-stale-face
+                  (overlay-get (slime-stepper-definition-overlay definition)
+                               'face)))
+            ;; Instrumenting again makes it current, and it is the new
+            ;; code that runs.
+            (goto-char (point-min))
+            (slime-stepper-instrument-defun)
+            (slime-sync-to-top-level 10)
+            (let ((fresh (cdr (car slime-stepper--definitions))))
+              (slime-check "instrumenting again clears it"
+                (not (slime-stepper-definition-stale fresh))))))
+      (slime-stepper-tests--release)
+      (ignore-errors (slime-eval '(swank-stepper:uninstrument-all)))
+      (setq slime-stepper--definitions '())
+      (slime-stepper--hide)
+      (kill-buffer buffer))))
+
 (provide 'slime-stepper-tests)
 
 ;;; slime-stepper-tests.el ends here

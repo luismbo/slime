@@ -18,7 +18,10 @@
    showing one -- the way slime-macrostep shows it -- is what makes the
    stepper step through it, and collapsing it stops that again.
    Stepping ends on the form that produced the definition's value, with
-   the value shown.
+   the value shown.  A definition is held read-only while the stepper is
+   stopped in it, and editing it between sessions is noticed: it is
+   marked stale, since what runs is still the code as it was
+   instrumented.
 ** Eclector and Concrete-Syntax-Tree are vendored under contrib/eclector/
    The stepper reads code with them to get exact source locations for
    every subform.  Package names are prefixed, so a copy you load

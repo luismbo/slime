@@ -79,6 +79,13 @@
   "Face for a definition that has been instrumented."
   :group 'slime-stepper)
 
+(defface slime-stepper-stale-face
+  '((t :underline (:style wave :color "orange3")))
+  "Face for an instrumented definition whose text has changed since.
+What runs is still the code as it was instrumented, and the stepper's
+idea of where things are is the old text's."
+  :group 'slime-stepper)
+
 (defface slime-stepper-breakpoint-face
   '((((background light)) :background "#f6dcd6")
     (((background dark)) :background "#4a2a24"))
@@ -98,7 +105,10 @@
   id name marker nodes overlay layers
   ;; Where to find it again when the buffer holding the marker has been
   ;; killed: the file, roughly where it was, and the text to look for.
-  file position source)
+  file position source
+  ;; True once the text has been edited: what runs is no longer what is
+  ;; on the screen, and the offsets are the old text's.
+  stale)
 
 (cl-defstruct (slime-stepper-layer
                (:constructor slime-stepper-make-layer)
@@ -138,6 +148,7 @@ it was outlive it."
     (when buffer
       (with-current-buffer buffer
         (let* ((source (slime-stepper-definition-source definition))
+               (found t)
                (start (save-excursion
                         (goto-char (min (or (slime-stepper-definition-position
                                              definition)
@@ -152,11 +163,14 @@ it was outlive it."
                                        (goto-char (point-min))
                                        (search-forward source nil t)
                                        (match-beginning 0))))
-                            (point)))))
+                            (progn (setq found nil) (point))))))
           (when start
             (setf (slime-stepper-definition-marker definition)
                   (copy-marker start))
             (slime-stepper--mark definition)
+            ;; The file changed while the buffer was closed: this is
+            ;; roughly where it was, not where it is.
+            (unless found (slime-stepper--mark-stale definition))
             buffer))))))
 
 (defun slime-stepper--reattach-buffer ()
@@ -367,10 +381,35 @@ macro call."
          (overlay (make-overlay start end (slime-stepper--buffer definition))))
     (overlay-put overlay 'face 'slime-stepper-instrumented-face)
     (overlay-put overlay 'slime-stepper t)
+    (overlay-put overlay 'slime-stepper-definition definition)
+    (overlay-put overlay 'modification-hooks
+                 (list #'slime-stepper--note-edit))
     (overlay-put overlay 'help-echo
                  (format "%s is instrumented for stepping"
                          (slime-stepper-definition-name definition)))
-    (setf (slime-stepper-definition-overlay definition) overlay)))
+    (setf (slime-stepper-definition-overlay definition) overlay)
+    ;; Marking it afresh is the point at which it matches again.
+    (setf (slime-stepper-definition-stale definition) nil)))
+
+(defun slime-stepper--note-edit (overlay after-p _beg _end &optional _len)
+  "Notice that an instrumented definition has been edited.
+Macrostep's expanding and the stepper's own marking are silent
+modifications, so neither of them lands here."
+  (when after-p
+    (let ((definition (overlay-get overlay 'slime-stepper-definition)))
+      (when definition (slime-stepper--mark-stale definition)))))
+
+(defun slime-stepper--mark-stale (definition)
+  "Say that DEFINITION no longer matches the code that was instrumented."
+  (unless (slime-stepper-definition-stale definition)
+    (setf (slime-stepper-definition-stale definition) t)
+    (let ((overlay (slime-stepper-definition-overlay definition)))
+      (when (overlayp overlay)
+        (overlay-put overlay 'face 'slime-stepper-stale-face)
+        (overlay-put overlay 'help-echo
+                     (format "%s was instrumented before this edit -- %s"
+                             (slime-stepper-definition-name definition)
+                             "instrument it again with C-c M-s"))))))
 
 (defun slime-stepper--unmark (definition)
   (let ((overlay (slime-stepper-definition-overlay definition)))
@@ -427,7 +466,13 @@ macro call."
           (slime-stepper--move-overlay buffer start end)
           (slime-stepper--protect definition)
           (slime-stepper-mode 1)
-          (slime-stepper--echo hit)))))))
+          (if (slime-stepper-definition-stale definition)
+              ;; The offsets are the old text's, so the highlight is a
+              ;; guess and what is running is not what is on the screen.
+              (message "%s has changed since it was instrumented: %s"
+                       (slime-stepper-definition-name definition)
+                       "stepping the old code; C-c M-s to instrument again")
+            (slime-stepper--echo hit))))))))
 
 (defun slime-stepper--move-overlay (buffer start end)
   (unless (overlayp slime-stepper--overlay)
@@ -472,10 +517,17 @@ rest of the buffer is none of the stepper's business."
                                     (overlay-end overlay)
                                     '(read-only nil))))))))
 
-(defun slime-stepper--hide ()
+(defun slime-stepper--unhighlight ()
+  "Take the highlight down, but stay in charge of the buffer.
+Between one stop and the next the stepper is still running: its keys
+have to keep working, and the definition stays held still."
   (when (overlayp slime-stepper--overlay)
     (delete-overlay slime-stepper--overlay))
-  (setq slime-stepper--hit nil)
+  (setq slime-stepper--hit nil))
+
+(defun slime-stepper--hide ()
+  "Hand the buffer back: the call being stepped is over."
+  (slime-stepper--unhighlight)
   (slime-stepper--unprotect)
   (dolist (buffer (buffer-list))
     (with-current-buffer buffer
@@ -621,6 +673,10 @@ to stopping only at the forms you wrote."
      (slime-stepper--show hit)
      t)
     ((:stepper-done _level)
+     ;; One stop is over; the session may not be.
+     (slime-stepper--unhighlight)
+     t)
+    ((:stepper-finished)
      (slime-stepper--hide)
      t)
     ((:stepper-return _node text)
@@ -651,7 +707,9 @@ to stopping only at the forms you wrote."
   (unless slime-stepper--hit
     (user-error "The stepper is not stopped anywhere"))
   (let ((thread (cl-getf slime-stepper--hit :thread)))
-    (slime-stepper--hide)
+    (if (memq command '(:off :quit))
+        (slime-stepper--hide)
+      (slime-stepper--unhighlight))
     (slime-eval-async `(swank-stepper:stepper-command
                         ,command ',(slime-stepper--visible-layers))
       #'ignore
