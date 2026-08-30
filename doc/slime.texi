@@ -3321,6 +3321,23 @@ rest of SLIME's debugging tools.  Leaving SLDB comes back to the
 stepper.  The frames above the stepped one are the stepper's own.
 @end table
 
+@subsubheading Editing instrumented code
+
+What runs is the code as it was instrumented, not the text on the
+screen.  While the stepper is stopped in a definition, that definition
+is held read-only, so the two cannot drift apart under you; the rest of
+the buffer stays editable.  (Showing a macro expansion hands the buffer
+to @code{macrostep}, which holds all of it read-only until the expansion
+is put away.)
+
+Between sessions the definition is editable, and editing it is noticed:
+the underline turns into a wavy one, and the next time the stepper stops
+there it says so.  Stepping still works -- it steps the old code, and
+highlights it against the old text -- so treat the warning as a reminder
+to instrument it again with @kbd{C-c M-s}.  Recompiling a definition by
+any other means, @kbd{C-c C-c} included, leaves the instrumented
+version behind and is worth following with @kbd{C-c M-s} too.
+
 @code{M-x slime-stepper-uninstrument-all} puts every instrumented
 definition back the way it was.  Instrumented code runs several times
 slower than the original even when nothing is stepping, so it is worth

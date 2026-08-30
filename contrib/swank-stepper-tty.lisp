@@ -141,6 +141,9 @@ be NIL when the form does not begin or end on this line."
         (format stream "~&  => non-local exit~%")
         (format stream "~&  => ~{~S~^, ~}~%" (or values '(#:|no values|))))))
 
+(defmethod report-finished ((frontend tty-frontend))
+  (format (tty-stream frontend) "~&  -- finished --~%"))
+
 (defmethod report-message ((frontend tty-frontend) control &rest arguments)
   (format (tty-stream frontend) "~&~?~%" control arguments))
 

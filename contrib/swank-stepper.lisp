@@ -39,6 +39,7 @@
                 #:report-hit
                 #:read-command
                 #:report-return
+                #:report-finished
                 #:report-message
                 #:node-id
                 #:node-kind
@@ -209,6 +210,9 @@ not collapse the first: instrumenting again has to be told about both.")
              (format nil "~{~A~^, ~}"
                      (or (mapcar #'to-string values) '("no values")))))))
 
+(defmethod report-finished ((frontend emacs-frontend))
+  (send-to-emacs (list :stepper-finished)))
+
 (defmethod report-message ((frontend emacs-frontend) control &rest arguments)
   (send-to-emacs (list :stepper-message (apply #'format nil control arguments))))
 
@@ -235,7 +239,8 @@ not collapse the first: instrumenting again has to be told about both.")
 ;;; *EVENT-HOOK* runs first, so that is where an event of our own goes.
 
 (defparameter *events*
-  '(:stepper-hit :stepper-done :stepper-return :stepper-message)
+  '(:stepper-hit :stepper-done :stepper-return :stepper-message
+    :stepper-finished)
   "The events this contrib sends to Emacs.")
 
 (defun forward-event (connection event)
