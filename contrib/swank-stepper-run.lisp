@@ -79,6 +79,7 @@
    #:report-hit
    #:read-command
    #:report-return
+   #:report-finished
    #:report-message
    ;; Lexical contexts handed to a frontend
    #:context
@@ -296,6 +297,12 @@ VALUES is :NON-LOCAL-EXIT if it did not return normally.")
   (:method ((frontend t) node values)
     (declare (ignore node values))))
 
+(defgeneric report-finished (frontend)
+  (:documentation "Tell the user the call being stepped has finished.
+Sent when a session that stopped at least once unwinds, so that a
+frontend knows when to hand the buffer back.")
+  (:method ((frontend t))))
+
 (defgeneric report-message (frontend control &rest arguments)
   (:documentation "Show the user a message.")
   (:method ((frontend t) control &rest arguments)
@@ -339,6 +346,10 @@ form being stepped over are evaluated in the same frame it is.")
 
 (defvar *stop-form-depth* 0
   "The form depth at which the last :NEXT command was given.")
+
+(defvar *stopped* nil
+  "Whether this session has stopped anywhere yet.
+A session that never stopped has nothing to tell anyone when it ends.")
 
 (defun steppingp ()
   "True if step points in this thread would report to anyone."
@@ -397,6 +408,7 @@ definition's while it is not."
 
 (defun stop-at (node context)
   "Hand NODE to the frontend and act on what it says."
+  (setf *stopped* t)
   (restart-case
       (progn (report-hit *frontend* node context)
              (apply-command (read-command *frontend* node context)))
@@ -509,9 +521,15 @@ stepping through."
              (*depth* 1)
              (*form-depth* 0)
              (*stop-depth* 0)
-             (*stop-form-depth* 0))
-         (catch 'abort-stepping
-           ,@body))))
+             (*stop-form-depth* 0)
+             (*stopped* nil))
+         (unwind-protect
+              (catch 'abort-stepping
+                ,@body)
+           ;; The call being stepped is over; say so, so that a frontend
+           ;; can hand the buffer back.
+           (when (and *frontend* *stopped*)
+             (report-finished *frontend*))))))
 
 (defun call-with-stepping (thunk frontend mode)
   (let ((*frontend* (or frontend *frontend*))
@@ -521,9 +539,13 @@ stepping through."
         (*depth* 0)
         (*form-depth* 0)
         (*stop-depth* 0)
-        (*stop-form-depth* 0))
-    (catch 'abort-stepping
-      (funcall thunk))))
+        (*stop-form-depth* 0)
+        (*stopped* nil))
+    (unwind-protect
+         (catch 'abort-stepping
+           (funcall thunk))
+      (when (and *frontend* *stopped*)
+        (report-finished *frontend*)))))
 
 (defmacro with-stepping ((&key frontend (mode :into)) &body body)
   "Evaluate BODY with stepping active, reporting to FRONTEND.
