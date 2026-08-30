@@ -14,6 +14,7 @@
                        slime-fuzzy
                        slime-mdot-fu
                        slime-macrostep
+                       slime-stepper
                        slime-presentations
                        slime-scratch
                        slime-references

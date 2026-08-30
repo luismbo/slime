@@ -1,7 +1,7 @@
 * SLIME News                                -*- mode: outline; coding: utf-8 -*-
 * Not yet released
 ** New contrib slime-stepper: an Edebug-style stepper in the source buffer
-   C-c C-s instruments the definition at point; the next call to it
+   C-c M-s instruments the definition at point; the next call to it
    stops in the buffer with the form about to be evaluated highlighted.
    SPC steps in, n over, o out, c to the next breakpoint, e evaluates a
    form in the lexical scope of the step point, and d opens SLDB there.
