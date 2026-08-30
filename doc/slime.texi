@@ -3260,7 +3260,7 @@ buffer's readtable reads is one step point covering exactly the
 characters it consumed, since there is no way to tell which parts of it
 were subforms.
 
-Type @kbd{C-c C-s} on a definition to instrument it.  The next call to
+Type @kbd{C-c M-s} on a definition to instrument it.  The next call to
 it stops at its first form, which is highlighted in the buffer with
 point on it.  With a prefix argument the definition is instrumented but
 does not stop on entry, so that it steps only where you set a
