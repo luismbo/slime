@@ -3334,9 +3334,19 @@ Between sessions the definition is editable, and editing it is noticed:
 the underline turns into a wavy one, and the next time the stepper stops
 there it says so.  Stepping still works -- it steps the old code, and
 highlights it against the old text -- so treat the warning as a reminder
-to instrument it again with @kbd{C-c M-s}.  Recompiling a definition by
-any other means, @kbd{C-c C-c} included, leaves the instrumented
-version behind and is worth following with @kbd{C-c M-s} too.
+to instrument it again with @kbd{C-c M-s}.
+
+Redefining it is a different matter, and is handled for you.
+Instrumented code is ordinary code: recompiling the definition with
+@kbd{C-c C-c}, evaluating it with @kbd{C-M-x}, compiling or loading the
+file, or typing a @code{defun} at the REPL all replace it and take the
+instrumentation with it.  The stepper does not try to recognise those
+commands one by one -- there is no end to that list, and a definition
+can be replaced by code that Emacs never sees.  Instead it asks the
+question that covers all of them: is the function it installed still the
+one bound to the name?  When it is not, the definition is dropped and
+the underline goes away, so what the buffer shows is never a promise the
+stepper cannot keep.  Instrument it again to go on stepping it.
 
 @code{M-x slime-stepper-uninstrument-all} puts every instrumented
 definition back the way it was.  Instrumented code runs several times
