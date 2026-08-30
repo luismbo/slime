@@ -166,6 +166,11 @@ not collapse the first: instrumenting again has to be told about both.")
           :layer (let ((layer (node-layer node)))
                    (if layer (layer-id layer) 0))
           :text (or (node-text node) "")
+          ;; A variable stop happens after the read; its value is what
+          ;; there is to show.
+          :value (when swank/stepper:*value*
+                   (handler-case (to-string (first swank/stepper:*value*))
+                     (error () "<error printing value>")))
           :locals (locals-description context node))))
 
 (defun locals-description (context &optional node)

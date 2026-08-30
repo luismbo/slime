@@ -82,7 +82,9 @@
    #:visible-variables
    ;; Called by instrumented code
    #:%step
-   #:%frame))
+   #:%step-value
+   #:%frame
+   #:*value*))
 
 (in-package swank/stepper)
 
@@ -402,6 +404,30 @@ form being stepped over are evaluated in the same frame it is.")
                         (multiple-value-list ,form))))
          (%exit ,id ,values)
          (values-list ,values)))))
+
+(defvar *value* nil
+  "The value a variable reference just produced, while stopped on it.
+NIL at every other stop, which is what tells a frontend there is nothing
+to show.")
+
+(defun %after (id context value)
+  "Stop after reading a variable, with its value to show."
+  (when *frontend*
+    (let ((node (find-node id)))
+      (when (and node (stop-here-p node))
+        (let ((*value* (list value)))
+          (stop-at node context)))))
+  value)
+
+(defmacro %step-value (id context form)
+  "Wrap FORM, a variable reference, as a step point that stops after it.
+Nothing happens before reading a variable; its value is the whole of
+what there is to see."
+  (let ((value (gensym "VALUE")))
+    `(let ((,value ,form))
+       (when *frontend*
+         (%after ,id ,context ,value))
+       ,value)))
 
 (defmacro %frame (&body body)
   "Mark BODY as the body of an instrumented function.

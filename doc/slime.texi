@@ -3242,9 +3242,15 @@ call: given
       when (plusp x) do (incf total x))
 @end lisp
 
-it stops on the @code{loop} itself, then on @code{(plusp x)} and
-@code{(incf total x)} each time round, because a macro passes on the
-subforms it was given and those are still the ones you wrote.  What it
+it stops on the @code{loop} itself, then on @code{(plusp x)},
+@code{x} and @code{(incf total x)} each time round, because a macro
+passes on the subforms it was given and those are still the ones you
+wrote.
+
+A variable reference is a step point too, but the stepper stops after
+reading it rather than before -- there is nothing to see beforehand, and
+its value is the whole of what there is to see.  Constants are not step
+points at all.  What it
 cannot show you without being asked is the machinery the macro built
 around them; for that, expand the call (@kbd{m} below).
 

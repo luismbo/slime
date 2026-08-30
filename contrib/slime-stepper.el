@@ -327,8 +327,12 @@ macro call."
   (overlay-put slime-stepper--overlay 'priority 100))
 
 (defun slime-stepper--echo (hit)
-  (let ((locals (cl-getf hit :locals)))
-    (message "%s  [SPC step, n next, o out, c continue, ? help]"
+  (let ((locals (cl-getf hit :locals))
+        (value (cl-getf hit :value)))
+    (message "%s%s  [SPC step, n next, o out, c continue, ? help]"
+             ;; A variable stop happens after the read, so lead with what
+             ;; it produced.
+             (if value (format "=> %s   " value) "")
              (if locals
                  (mapconcat (lambda (local)
                               (format "%s = %s" (car local) (cadr local)))

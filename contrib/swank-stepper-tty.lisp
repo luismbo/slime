@@ -91,6 +91,10 @@ be NIL when the form does not begin or end on this line."
       (when start (insert start "»")))
     result))
 
+(defun to-display (object)
+  (handler-case (prin1-to-string object)
+    (error () "<error printing value>")))
+
 (defun print-locals (stream context &optional node)
   (let ((alist (when context
                  (loop for name in (visible-variables context node)
@@ -111,13 +115,17 @@ be NIL when the form does not begin or end on this line."
         (if (and source (node-start node))
             (line-and-column source (node-start node))
             (values nil nil))
-      (format stream "~&~%~@[~A~]~@[:~D~]~@[:~D~]  ~A~%"
+      (format stream "~&~%~@[~A~]~@[:~D~]~@[:~D~]  ~A~@[ => ~A~]~%"
               (and definition (definition-name definition))
               line column
               (case (node-kind node)
                 (:macro "macro call")
                 (:call "call")
-                (t "form"))))
+                (:variable "variable")
+                (t "form"))
+              ;; A variable stop happens after the read, so its value is
+              ;; the whole of what there is to say about it.
+              (when *value* (to-display (first *value*)))))
     (print-source-excerpt stream node)
     (print-locals stream context node)))
 

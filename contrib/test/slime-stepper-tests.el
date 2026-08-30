@@ -74,7 +74,8 @@ comparing it with what Lisp printed has to ignore that."
       (slime-check "its name came back from Lisp"
         (equal "STEPPER-TEST-FIB" (slime-stepper-definition-name definition)))
       (slime-check "it has the step points the walker found"
-        (= 7 (length (slime-stepper-definition-nodes definition))))
+        ;; Seven forms, and the four variable references among them.
+        (= 11 (length (slime-stepper-definition-nodes definition))))
       (slime-check "and the buffer shows it is instrumented"
         (cl-find-if (lambda (overlay) (overlay-get overlay 'slime-stepper))
                     (overlays-in (point-min) (point-max)))))))
@@ -228,7 +229,7 @@ comparing it with what Lisp printed has to ignore that."
           (slime-stepper--macrostep-hook)
           (let ((definition (cdr (car slime-stepper--definitions))))
             (slime-check "the macro call and the form inside it are step points"
-              (equal '("(stepper-test-outer (* n 10))" "(* n 10)")
+              (equal '("(stepper-test-outer (* n 10))" "(* n 10)" "n")
                      (mapcar (lambda (node)
                                (buffer-substring-no-properties
                                 (slime-stepper--position

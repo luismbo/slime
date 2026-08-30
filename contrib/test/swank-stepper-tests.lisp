@@ -268,16 +268,20 @@
            t
            (every (lambda (node) (stringp (swank/stepper:node-text node)))
                   (swank/stepper:definition-nodes definition)))
-    (check "step points are the evaluated subforms"
+    (check "step points are the evaluated subforms and the variables read"
            '("(if (< n 2)
       n
       (+ (points-fib (- n 1)) (points-fib (- n 2))))"
              "(< n 2)"
+             "n"                        ; the one in (< n 2)
+             "n"                        ; the whole of the then branch
              "(+ (points-fib (- n 1)) (points-fib (- n 2)))"
              "(points-fib (- n 1))"
              "(- n 1)"
+             "n"
              "(points-fib (- n 2))"
-             "(- n 2)")
+             "(- n 2)"
+             "n")
            (map 'list #'swank/stepper:node-text
                 (swank/stepper:definition-nodes definition)))
     (check "a node's range points back at the source"
@@ -315,12 +319,15 @@
     (swank/stepper:instrument-source
      "(defun step-inner (y) (* y 2))" :package package)
     (check "step into visits every form in evaluation order"
+           ;; :AFTER is a constant, so there is nothing to stop for.
            '("(list (step-inner (+ x 1)) (identity :after))"
              "(step-inner (+ x 1))"
              "(+ x 1)"
+             "x"
              "(* y 2)"
+             "y"
              "(identity :after)")
-           (trace-of '(step-outer 1) :into :into :into :into :into))
+           (trace-of '(step-outer 1) :into :into :into :into :into :into :into))
     (check "step over skips the subforms and the callee"
            '("(list (step-inner (+ x 1)) (identity :after))"
              "(step-inner (+ x 1))"
@@ -330,9 +337,10 @@
            '("(list (step-inner (+ x 1)) (identity :after))"
              "(step-inner (+ x 1))"
              "(+ x 1)"
+             "x"
              "(* y 2)"
              "(identity :after)")
-           (trace-of '(step-outer 1) :into :into :into :out :into))
+           (trace-of '(step-outer 1) :into :into :into :into :out :into))
     (check "continue with no breakpoints runs to the end"
            '("(list (step-inner (+ x 1)) (identity :after))")
            (trace-of '(step-outer 1) :continue))
@@ -374,7 +382,7 @@
            (progn
              (swank/stepper:arm frontend)
              (check "a plain call stops at a breakpoint, with no session around it"
-                    '("(* n 2)")
+                    '("(* n 2)" "n")
                     (progn (funcall (find-symbol "ARMED-TWICE"
                                                  '#:swank/stepper-tests)
                                     3)
@@ -449,14 +457,15 @@
     (let ((definition (handler-bind ((warning #'muffle-warning))
                         (swank/stepper:instrument-source source :package package))))
       (check "the forms the user wrote inside a LOOP are step points"
-             '("(let ((total 0))" "(loop for x in items" "(plusp x)" "(incf total x)")
+             '("(let ((total 0))" "(loop for x in items" "(plusp x)" "x"
+               "(incf total x)" "total")
              (map 'list (lambda (node)
                           (let ((text (swank/stepper:node-text node)))
                             (subseq text 0 (or (position #\Newline text)
                                                (length text)))))
                   (swank/stepper:definition-nodes definition)))
       (check "and they are in the definition's own text, not an expansion"
-             '(0 0 0 0)
+             '(0 0 0 0 0 0)
              (map 'list (lambda (node)
                           (swank/stepper:layer-id (swank/stepper:node-layer node)))
                   (swank/stepper:definition-nodes definition)))
@@ -598,7 +607,7 @@
     (let ((definition (handler-bind ((warning #'muffle-warning))
                         (swank/stepper:instrument-source source :package package))))
       (check "a macro call keeps its own step point, plus the user's forms"
-             '("(corpus-twice (note n))" "(note n)")
+             '("(corpus-twice (note n))" "(note n)" "n")
              (map 'list #'swank/stepper:node-text
                   (swank/stepper:definition-nodes definition)))
       (check "and there is only the one layer"

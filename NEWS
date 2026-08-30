@@ -10,7 +10,9 @@
    of them.  Code using custom reader macros can be instrumented: what
    the buffer's readtable reads is a single step point.  Stepping goes
    through the forms you wrote inside a macro call -- (plusp x) inside a
-   LOOP -- without stopping on the machinery around them.  A macro call can
+   LOOP -- without stopping on the machinery around them.  Reading a
+   variable is a step point as well, stopping after the read to show its
+   value, as Edebug does.  A macro call can
    be expanded in place with m: the expansion is compiled into the
    definition and shown the way slime-macrostep shows one, and stepping
    goes through it.
