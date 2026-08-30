@@ -17,6 +17,8 @@
    stepping: expansions are instrumented along with the definition, so
    showing one -- the way slime-macrostep shows it -- is what makes the
    stepper step through it, and collapsing it stops that again.
+   Stepping ends on the form that produced the definition's value, with
+   the value shown.
 ** Eclector and Concrete-Syntax-Tree are vendored under contrib/eclector/
    The stepper reads code with them to get exact source locations for
    every subform.  Package names are prefixed, so a copy you load

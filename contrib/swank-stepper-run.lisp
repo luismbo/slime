@@ -90,6 +90,7 @@
    ;; Called by instrumented code
    #:%step
    #:%step-value
+   #:%step-result
    #:%frame
    #:*value*))
 
@@ -465,6 +466,25 @@ to show.")
         (let ((*value* (list value)))
           (stop-at node context)))))
   value)
+
+(defun %after-values (id context values)
+  "Stop after FORM produced VALUES, with them to show."
+  (when *frontend*
+    (let ((node (find-node id)))
+      (when (and node (stop-here-p node))
+        (let ((*value* values))
+          (stop-at node context)))))
+  (values-list values))
+
+(defmacro %step-result (id context &body body)
+  "Wrap BODY as a step point that stops after it, showing what it gave.
+Used for the body of a definition, which otherwise finishes with nothing
+to show: there is no later stop for its value to be reported at."
+  (let ((values (gensym "VALUES")))
+    `(let ((,values (multiple-value-list (progn ,@body))))
+       (when *frontend*
+         (%after-values ,id ,context ,values))
+       (values-list ,values))))
 
 (defmacro %step-value (id context form)
   "Wrap FORM, a variable reference, as a step point that stops after it.

@@ -375,6 +375,91 @@ comparing it with what Lisp printed has to ignore that."
       (slime-stepper--hide)
       (kill-buffer buffer))))
 
+(def-slime-test (slime-stepper-holds-only-the-definition)
+    ()
+    "Stepping holds the definition still and leaves the rest of the buffer alone."
+  '(())
+  (slime-check-top-level)
+  (let ((file (make-temp-file "slime-stepper" nil ".lisp")))
+    (unwind-protect
+        (let ((buffer (find-file-noselect file)))
+          (unwind-protect
+              (with-current-buffer buffer
+                (setq slime-buffer-package "COMMON-LISP-USER")
+                (insert ";; a comment before\n"
+                        "(defun held-demo (n) (* n 2))\n"
+                        ";; a comment after\n")
+                (save-buffer)
+                (goto-char (point-min))
+                (search-forward "(defun")
+                (goto-char (match-beginning 0))
+                (slime-stepper-instrument-defun)
+                (slime-sync-to-top-level 10)
+                (slime-eval-async
+                 '(cl:funcall (cl:read-from-string "held-demo") 3))
+                (slime-stepper-tests--wait-for-hit)
+                (slime-check "the definition is held still"
+                  (get-text-property (overlay-start slime-stepper--overlay)
+                                     'read-only))
+                (slime-check "and the rest of the buffer is not"
+                  (and (not (get-text-property (point-min) 'read-only))
+                       (not (get-text-property (1- (point-max)) 'read-only))
+                       (not buffer-read-only)))
+                (slime-stepper-finish)
+                (slime-sync-to-top-level 10)
+                (slime-check "and it is given back when the stepper is done"
+                  (not (text-property-any (point-min) (point-max)
+                                          'read-only 'slime-stepper))))
+            (kill-buffer buffer)))
+      (delete-file file))))
+
+(def-slime-test (slime-stepper-survives-reopening)
+    ()
+    "Killing the buffer and visiting the file again keeps the definition."
+  '(())
+  (slime-check-top-level)
+  (let ((file (make-temp-file "slime-stepper" nil ".lisp")))
+    (unwind-protect
+        (progn
+          (let ((buffer (find-file-noselect file)))
+            (with-current-buffer buffer
+              (setq slime-buffer-package "COMMON-LISP-USER")
+              (insert "(defun reopen-demo (n)\n  (* n 2))\n")
+              (save-buffer)
+              (goto-char (point-min))
+              (slime-stepper-instrument-defun)
+              (slime-sync-to-top-level 10))
+            (kill-buffer buffer))
+          ;; Visiting it afresh: the marker died with the old buffer.
+          (let ((buffer (find-file-noselect file)))
+            (unwind-protect
+                (with-current-buffer buffer
+                  (setq slime-buffer-package "COMMON-LISP-USER")
+                  (let ((definition (cdr (car slime-stepper--definitions))))
+                    (slime-check "the definition finds its way back"
+                      (eq buffer (slime-stepper--buffer definition)))
+                    (slime-check "and says so in the buffer again"
+                      (cl-find-if (lambda (overlay)
+                                    (overlay-get overlay 'slime-stepper))
+                                  (overlays-in (point-min) (point-max)))))
+                  ;; And stepping still works.
+                  (slime-eval-async
+                   '(cl:funcall (cl:read-from-string "reopen-demo") 4))
+                  (slime-stepper-tests--wait-for-hit)
+                  (slime-check "stepping stops in the reopened buffer"
+                    (and (eq (current-buffer)
+                             (overlay-buffer slime-stepper--overlay))
+                         (equal "(* n 2)"
+                                (slime-stepper-tests--current-text))))
+                  (slime-stepper-finish)
+                  (slime-sync-to-top-level 10))
+              (slime-stepper-tests--release)
+              (ignore-errors (slime-eval '(swank-stepper:uninstrument-all)))
+              (setq slime-stepper--definitions '())
+              (slime-stepper--hide)
+              (kill-buffer buffer))))
+      (delete-file file))))
+
 (provide 'slime-stepper-tests)
 
 ;;; slime-stepper-tests.el ends here

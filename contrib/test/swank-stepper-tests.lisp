@@ -55,7 +55,10 @@
 (defmethod swank/stepper:report-hit ((frontend scripted-frontend) node context)
   (push (swank/stepper:node-display-text node) (visited frontend))
   (push node (visited-nodes frontend))
-  (push context (contexts frontend)))
+  (push context (contexts frontend))
+  ;; What a variable read or a body gave back, when that is why we stopped.
+  (when swank/stepper:*value*
+    (push swank/stepper:*value* (values-seen frontend))))
 
 (defmethod swank/stepper:read-command ((frontend scripted-frontend) node context)
   (declare (ignore node context))
@@ -319,28 +322,35 @@
     (swank/stepper:instrument-source
      "(defun step-inner (y) (* y 2))" :package package)
     (check "step into visits every form in evaluation order"
-           ;; :AFTER is a constant, so there is nothing to stop for.
+           ;; :AFTER is a constant, so there is nothing to stop for.  The
+           ;; repeats at the end of each function are the stops that show
+           ;; what its body gave back.
            '("(list (step-inner (+ x 1)) (identity :after))"
              "(step-inner (+ x 1))"
              "(+ x 1)"
              "x"
              "(* y 2)"
              "y"
-             "(identity :after)")
-           (trace-of '(step-outer 1) :into :into :into :into :into :into :into))
+             "(* y 2)"                  ; what STEP-INNER returned
+             "(identity :after)"
+             "(list (step-inner (+ x 1)) (identity :after))")
+           (trace-of '(step-outer 1)
+                     :into :into :into :into :into :into :into :into :into))
     (check "step over skips the subforms and the callee"
            '("(list (step-inner (+ x 1)) (identity :after))"
              "(step-inner (+ x 1))"
-             "(identity :after)")
-           (trace-of '(step-outer 1) :into :next :into))
+             "(identity :after)"
+             "(list (step-inner (+ x 1)) (identity :after))")
+           (trace-of '(step-outer 1) :into :next :into :into))
     (check "step out returns to the caller"
            '("(list (step-inner (+ x 1)) (identity :after))"
              "(step-inner (+ x 1))"
              "(+ x 1)"
              "x"
              "(* y 2)"
-             "(identity :after)")
-           (trace-of '(step-outer 1) :into :into :into :into :out :into))
+             "(identity :after)"
+             "(list (step-inner (+ x 1)) (identity :after))")
+           (trace-of '(step-outer 1) :into :into :into :into :out :into :into))
     (check "continue with no breakpoints runs to the end"
            '("(list (step-inner (+ x 1)) (identity :after))")
            (trace-of '(step-outer 1) :continue))
@@ -366,6 +376,34 @@
     (check "and leaves nothing instrumented"
            '()
            (swank/stepper:instrumented-definitions))))
+
+
+;;;; The value a definition gives back
+
+(defun test-result-stop ()
+  (let ((package (find-package '#:swank/stepper-tests)))
+    (swank/stepper:instrument-source
+     "(defun result-demo (n) (list n) (* n 3))" :package package)
+    (let* ((frontend (make-instance 'scripted-frontend
+                                    :commands '(:into :into :into :into :into)))
+           (visited (progn (swank/stepper:step-form '(result-demo 4)
+                                                    :frontend frontend)
+                           (reverse (visited frontend)))))
+      (check "stepping ends on the form that produced the value"
+             "(* n 3)"
+             (car (last visited)))
+      (check "and that stop carries the value"
+             '((12))
+             (last (reverse (values-seen frontend)))))
+    ;; The stop must not flatten multiple values on the way out.
+    (swank/stepper:instrument-source
+     "(defun result-values (n) (values n (* n 2)))" :package package)
+    (check "a definition returning several values still returns them all"
+           '(3 6)
+           (multiple-value-list
+            (funcall (find-symbol "RESULT-VALUES" '#:swank/stepper-tests) 3)))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
 
 
 ;;;; Arming: a call to an instrumented function steps on its own
@@ -780,6 +818,7 @@ real code uses -- named-readtables, cl-interpol, and the like."
     (test-expansion-layers)
     (test-nested-expansion)
     (test-reader-macros)
+    (test-result-stop)
     (test-arming)
     (test-locals)
     (test-tty)

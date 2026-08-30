@@ -53,7 +53,11 @@ screen."
   (let ((nodes '()))
     (dolist (layer (definition-layers definition))
       (dolist (node (layer-nodes layer))
-        (when (node-source-start node)
+        (when (and (node-source-start node)
+                   ;; The stop that shows what a body gave back covers
+                   ;; the same characters as the form that gave it, and
+                   ;; would only be in the way here.
+                   (not (eq (node-kind node) :result)))
           (push node nodes))))
     (coerce (sort nodes (lambda (a b)
                           (or (< (node-source-start a) (node-source-start b))
@@ -353,7 +357,30 @@ PREFIX-CSTS are its declarations and docstring, kept as they are."
                        :ignored (declared-ignored prefix-csts)))
          (forms (walk-body body-csts env)))
     (append (mapcar #'raw prefix-csts)
-            (if framep `((%frame ,@forms)) forms))))
+            (if framep
+                `((%frame ,@(result-step forms (car (last body-csts)))))
+                forms))))
+
+(defun result-step (forms last-cst)
+  "FORMS, with a step point that stops after them to show what they gave.
+Stepping through a definition otherwise ends with its value unseen:
+there is no later stop to report it at.  The stop points at the last
+form, which is the one that produced the value."
+  (if (null forms)
+      forms
+    (multiple-value-bind (start end)
+        (if last-cst (source-range last-cst) (values nil nil))
+      (let ((node (register-node :result start end
+                                 (when (and *source* start end)
+                                   (subseq *source* start end)))))
+        (setf (node-layer node) *layer*
+              (node-object node) (and last-cst (raw last-cst))
+              (node-source-start node) start
+              (node-source-end node) end
+              (node-source-text node) (node-text node))
+        (push node (layer-nodes *layer*))
+        (push node *walked-nodes*)
+        `((%step-result ,(node-id node) ,*context-var* ,@forms))))))
 
 (defun walk-function-body (body-csts env variables &key (framep t))
   (multiple-value-bind (prefix body) (split-body body-csts :docstring t)

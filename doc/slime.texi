@@ -3266,8 +3266,9 @@ point on it.  With a prefix argument the definition is instrumented but
 does not stop on entry, so that it steps only where you set a
 breakpoint with @kbd{b}.
 
-While the stepper is stopped, the source buffer is read-only and these
-keys are in effect:
+While the stepper is stopped, the definition it is in is held still --
+editing it would only put the highlight in the wrong place -- and the
+rest of the buffer is yours as usual.  These keys are in effect:
 
 @table @kbd
 @kbditem{SPC, slime-stepper-step}
@@ -3287,6 +3288,10 @@ Finish the computation without stepping again.
 
 @kbditem{q, slime-stepper-quit}
 Abandon the computation.
+
+@noindent
+Stepping through a definition ends on the form that produced its value,
+with the value shown, so nothing is finished without being seen.
 
 @kbditem{e, slime-stepper-eval}
 Evaluate a form with the local variables of this step point in scope.

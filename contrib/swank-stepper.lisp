@@ -140,6 +140,9 @@ not collapse the first: instrumenting again has to be told about both.")
 (defun definition-description (definition)
   (list :id (definition-id definition)
         :name (to-string (definition-name definition))
+        ;; So Emacs can find the definition again if its buffer is
+        ;; killed and the file visited afresh.
+        :source (definition-source definition)
         :layers (mapcar #'layer-description (definition-layers definition))
         ;; The outermost layer's step points, where they always were.
         :nodes (map 'list #'node-description (definition-nodes definition))))
@@ -376,7 +379,7 @@ cannot reach a call already running."
 VISIBLE is a list of (DEFINITION-ID LAYER-ID).  Showing an expansion and
 stepping through it are the same act, so this is what decides whether
 the stepper stops inside one."
-  (when visible
+  (progn
     (dolist (definition (swank/stepper:instrumented-definitions))
       (let ((id (gethash definition *definition-ids*)))
         (dolist (layer (definition-layers definition))
@@ -387,7 +390,7 @@ the stepper stops inside one."
                                  :test #'equal)
                          t))))))))
 
-(defslimefun stepper-command (command &optional visible)
+(defslimefun stepper-command (command &optional (visible nil visiblep))
   "Answer the stopped thread's READ-COMMAND with COMMAND.
 Posting the answer as an event rather than throwing lets this RPC return
 normally, so Emacs still gets its reply.
@@ -395,7 +398,10 @@ normally, so Emacs still gets its reply.
 VISIBLE carries which expansions are on screen at the moment the command
 was given, so that expanding or collapsing one while stopped decides
 where the very next step stops."
-  (set-visible-layers visible)
+  ;; An empty list means nothing is on screen, which is different from
+  ;; not being told; only the second leaves things as they were.
+  (when visiblep
+    (set-visible-layers visible))
   (setf *command* command)
   (send-event (current-thread) `(:stepper-answer ,*level*))
   t)
