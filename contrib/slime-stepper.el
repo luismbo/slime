@@ -7,7 +7,7 @@
 ;;; Description:
 
 ;; A stepper that works the way Edebug does: instrument a definition
-;; with `C-c C-s' and the next call to it stops in the source buffer,
+;; with `C-c M-s' and the next call to it stops in the source buffer,
 ;; with the form about to be evaluated highlighted and point on it.
 ;; Then
 
@@ -48,14 +48,17 @@
    (add-hook 'find-file-hook 'slime-stepper--reattach-buffer)
    ;; After macrostep's own hook, which sets the same variables.
    (add-hook 'slime-mode-hook 'slime-stepper--macrostep-hook t)
-   (define-key slime-mode-map (kbd "C-c C-s") 'slime-stepper-instrument-defun)
+   ;; Not C-c C-s: slime-c-p-c has that for `slime-complete-form'.
+   (define-key slime-mode-map (kbd "C-c M-s") 'slime-stepper-instrument-defun)
    (easy-menu-add-item slime-mode-map '(menu-bar SLIME Debugging)
                        ["Instrument definition for stepping"
                         slime-stepper-instrument-defun (slime-connected-p)]
                        "Create Trace Buffer"))
   (:on-unload
    (remove-hook 'slime-event-hooks 'slime-stepper-event-hook)
-   (remove-hook 'find-file-hook 'slime-stepper--reattach-buffer)))
+   (remove-hook 'find-file-hook 'slime-stepper--reattach-buffer)
+   (remove-hook 'slime-mode-hook 'slime-stepper--macrostep-hook)
+   (define-key slime-mode-map (kbd "C-c M-s") nil)))
 
 
 ;;;; Faces
