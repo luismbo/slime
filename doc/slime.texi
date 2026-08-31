@@ -3260,7 +3260,10 @@ buffer's readtable reads is one step point covering exactly the
 characters it consumed, since there is no way to tell which parts of it
 were subforms.
 
-Type @kbd{C-c M-s} on a definition to instrument it.  The next call to
+Type @kbd{C-u C-M-x} on a definition to instrument it -- the same key
+that instruments one in Edebug and in CIDER, with @kbd{C-c M-s} as an
+alternative.  Plain @kbd{C-M-x} evaluates as it always did, which is
+also how you take the instrumentation off again.  The next call to
 it stops at its first form, which is highlighted in the buffer with
 point on it.  With a prefix argument the definition is instrumented but
 does not stop on entry, so that it steps only where you set a
@@ -3290,14 +3293,44 @@ Finish the computation without stepping again.
 Abandon the computation.
 
 @noindent
-Stepping through a definition ends on the form that produced its value,
-with the value shown, so nothing is finished without being seen.
+Every stop is @emph{after} its form, with the value that form produced
+shown beside it.  Edebug stops on both sides of a form; the stepper only
+stops after, as CIDER's debugger does, because the buffer already says
+what is about to run and the value is the part that cannot be read off
+the screen.  So the first stop in a definition is its innermost first
+subform -- that is what finishes first -- and stepping works outwards,
+each form reporting what it gave back.  Stepping through a definition
+ends on the form that produced its value, so nothing finishes unseen.
+
+One consequence is worth knowing: a macro call you are stopped
+@emph{after} has already run, so expanding it then is too late to step
+through it.  Expand it before it runs, which is the usual order anyway.
+
+@subsubheading What a stop looks like
+
+The form is highlighted, with an arrow in the fringe, and the value
+appears at the end of the line.  The stepper's keys are listed above the
+definition.  Both can be turned off or moved to the minibuffer with
+@code{slime-stepper-use-overlays} and @code{slime-stepper-prompt}.
+
+An instrumented definition is marked by a box around its name, rather
+than by underlining the whole of it: it is a definition you are reading,
+and the mark only has to say that the stepper knows about it.
 
 @kbditem{e, slime-stepper-eval}
 Evaluate a form with the local variables of this step point in scope.
 
+@kbditem{p, slime-stepper-inspect}
+Open the inspector on the value being shown.  With a prefix argument, on
+the value of a form you type, evaluated in the same scope.
+
 @kbditem{l, slime-stepper-locals}
 Show the local variables.
+
+@kbditem{L, slime-stepper-toggle-locals}
+Show them at every stop, or stop doing so.  Off to begin with: most
+stops are about one value, and a list of locals crowds it out.  See
+@code{slime-stepper-display-locals}.
 
 @kbditem{b, slime-stepper-toggle-breakpoint}
 Set or clear a breakpoint on the innermost form at point.
@@ -3331,10 +3364,12 @@ to @code{macrostep}, which holds all of it read-only until the expansion
 is put away.)
 
 Between sessions the definition is editable, and editing it is noticed:
-the underline turns into a wavy one, and the next time the stepper stops
-there it says so.  Stepping still works -- it steps the old code, and
-highlights it against the old text -- so treat the warning as a reminder
-to instrument it again with @kbd{C-c M-s}.
+the box around its name changes colour, and the next time the stepper
+stops there it steps in a buffer of its own holding the definition as it
+read when it was instrumented.  That is not a consolation prize: what
+runs is still that code, and its text is the only one the stepper's
+positions fit.  Instrument the definition again to go back to stepping
+in the file.
 
 Redefining it is a different matter, and is handled for you.
 Instrumented code is ordinary code: recompiling the definition with

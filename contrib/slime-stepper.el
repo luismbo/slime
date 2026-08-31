@@ -50,6 +50,10 @@
    (add-hook 'slime-mode-hook 'slime-stepper--macrostep-hook t)
    ;; Not C-c C-s: slime-c-p-c has that for `slime-complete-form'.
    (define-key slime-mode-map (kbd "C-c M-s") 'slime-stepper-instrument-defun)
+   ;; C-u C-M-x instruments, as it does in Edebug and in CIDER.  Plain
+   ;; C-M-x goes on evaluating, and that is also how you take the
+   ;; instrumentation off again.
+   (setq slime-eval-defun-prefix-function 'slime-stepper-instrument-defun)
    (easy-menu-add-item slime-mode-map '(menu-bar SLIME Debugging)
                        ["Instrument definition for stepping"
                         slime-stepper-instrument-defun (slime-connected-p)]
@@ -58,7 +62,10 @@
    (remove-hook 'slime-event-hooks 'slime-stepper-event-hook)
    (remove-hook 'find-file-hook 'slime-stepper--reattach-buffer)
    (remove-hook 'slime-mode-hook 'slime-stepper--macrostep-hook)
-   (define-key slime-mode-map (kbd "C-c M-s") nil)))
+   (define-key slime-mode-map (kbd "C-c M-s") nil)
+   (when (eq slime-eval-defun-prefix-function
+             'slime-stepper-instrument-defun)
+     (setq slime-eval-defun-prefix-function nil))))
 
 
 ;;;; Faces
@@ -75,15 +82,59 @@
   :group 'slime-stepper)
 
 (defface slime-stepper-instrumented-face
-  '((t :underline (:style wave :color "grey60")))
-  "Face for a definition that has been instrumented."
+  '((((type graphic)) :box (:color "#c00" :line-width -1))
+    (t :underline t :background "#800"))
+  "Face for the name of a definition that has been instrumented.
+Only the name: underlining the whole definition says the same thing far
+more loudly, and an instrumented definition is one you are reading."
   :group 'slime-stepper)
 
 (defface slime-stepper-stale-face
-  '((t :underline (:style wave :color "orange3")))
-  "Face for an instrumented definition whose text has changed since.
+  '((((type graphic)) :box (:color "orange3" :line-width -1))
+    (t :underline t :background "#630"))
+  "Face for the name of an instrumented definition whose text has changed.
 What runs is still the code as it was instrumented, and the stepper's
 idea of where things are is the old text's."
+  :group 'slime-stepper)
+
+(defface slime-stepper-value-face
+  '((((background light)) :background "grey90" :box (:line-width -1 :color "grey70"))
+    (((background dark)) :background "grey20" :box (:line-width -1 :color "grey40")))
+  "Face for the value shown beside the form the stepper stopped after."
+  :group 'slime-stepper)
+
+(defface slime-stepper-prompt-face
+  '((t :underline t :inherit font-lock-builtin-face))
+  "Face for the key of each command in the prompt above the definition."
+  :group 'slime-stepper)
+
+(defface slime-stepper-local-name-face
+  '((t :inherit font-lock-variable-name-face))
+  "Face for the name of a local variable the stepper shows."
+  :group 'slime-stepper)
+
+(defcustom slime-stepper-display-locals nil
+  "Whether to show local variables at every stop.
+Off, because most stops are about one value and the locals crowd it out.
+Toggle it while stepping with \\[slime-stepper-toggle-locals], or ask for
+them once with \\[slime-stepper-locals]."
+  :type 'boolean
+  :group 'slime-stepper)
+
+(defcustom slime-stepper-prompt 'overlay
+  "Where to list the stepper\='s keys while it is stopped.
+`overlay\=' puts them above the definition, `minibuffer\=' beside the
+value, t does both, and nil lists them nowhere."
+  :type '(choice (const :tag "Above the definition" overlay)
+                 (const :tag "In the minibuffer" minibuffer)
+                 (const :tag "Both" t)
+                 (const :tag "Nowhere" nil))
+  :group 'slime-stepper)
+
+(defcustom slime-stepper-use-overlays t
+  "Whether to show the value beside the form that produced it.
+When nil the value only goes to the minibuffer."
+  :type 'boolean
   :group 'slime-stepper)
 
 (defface slime-stepper-breakpoint-face
@@ -108,7 +159,12 @@ idea of where things are is the old text's."
   file position source
   ;; True once the text has been edited: what runs is no longer what is
   ;; on the screen, and the offsets are the old text's.
-  stale)
+  stale
+  ;; The overlay on the name, which is the visible half of OVERLAY.
+  name-overlay
+  ;; A buffer holding the definition as it was instrumented, made when
+  ;; the file has been edited since.  See SLIME-STEPPER--SOURCE-BUFFER.
+  source-buffer)
 
 (cl-defstruct (slime-stepper-layer
                (:constructor slime-stepper-make-layer)
@@ -134,10 +190,57 @@ definition as written, or a macro expansion spliced into it."
   (cl-find id (slime-stepper-definition-layers definition)
            :key #'slime-stepper-layer-id))
 
-(defun slime-stepper--buffer (definition)
-  "The buffer DEFINITION lives in, reopening the marker if need be."
+(defun slime-stepper--home-buffer (definition)
+  "The buffer DEFINITION was instrumented from, reopening it if need be."
   (or (marker-buffer (slime-stepper-definition-marker definition))
       (slime-stepper--reattach definition)))
+
+(defun slime-stepper--buffer (definition)
+  "Where DEFINITION is to be stepped.
+Its own buffer, unless the text there has been edited since it was
+instrumented -- then a buffer holding the text that was."
+  (let ((source (slime-stepper-definition-source-buffer definition)))
+    (if (buffer-live-p source)
+        source
+      (slime-stepper--home-buffer definition))))
+
+(defun slime-stepper--source-buffer (definition)
+  "A buffer holding DEFINITION as it read when it was instrumented.
+
+The file has been edited since, so the offsets Lisp reports are the old
+text\='s and the highlight would land on whatever now occupies those
+characters.  What runs is still the old code, so showing the old code is
+not a consolation prize -- it is the only text the stepper\='s positions
+mean anything in.  CIDER does the same.
+
+Instrument the definition again to go back to stepping in the file."
+  (let ((existing (slime-stepper-definition-source-buffer definition))
+        (source (slime-stepper-definition-source definition)))
+    (cond ((buffer-live-p existing) existing)
+          ((null source) nil)
+          (t
+           (let ((package (let ((home (slime-stepper--home-buffer definition)))
+                            (and (buffer-live-p home)
+                                 (buffer-local-value 'slime-buffer-package
+                                                     home))))
+                 (buffer (generate-new-buffer
+                          (format "*slime-stepper %s*"
+                                  (slime-stepper-definition-name definition)))))
+             (with-current-buffer buffer
+               (delay-mode-hooks (lisp-mode))
+               (when package (setq slime-buffer-package package))
+               (insert source)
+               (font-lock-ensure)
+               (goto-char (point-min))
+               (setq buffer-undo-list t))
+             (setf (slime-stepper-definition-source-buffer definition) buffer)
+             buffer)))))
+
+(defun slime-stepper--drop-source-buffer (definition)
+  "Let go of DEFINITION's stand-in buffer, if it has one."
+  (let ((buffer (slime-stepper-definition-source-buffer definition)))
+    (setf (slime-stepper-definition-source-buffer definition) nil)
+    (when (buffer-live-p buffer) (kill-buffer buffer))))
 
 (defun slime-stepper--reattach (definition)
   "Find DEFINITION again after its buffer was killed and visited afresh.
@@ -271,11 +374,19 @@ definition's while it is not."
             (cl-getf node :source-start) (cl-getf node :source-end)))
      (t nil))))
 
+(defun slime-stepper--base (definition)
+  "Where DEFINITION's text starts in the buffer it is being stepped in.
+A stand-in buffer holds the definition and nothing else, so its text
+starts at the beginning."
+  (if (buffer-live-p (slime-stepper-definition-source-buffer definition))
+      1
+    (marker-position (slime-stepper-definition-marker definition))))
+
 (defun slime-stepper--position (definition layer offset)
   "The buffer position OFFSET characters into LAYER's text.
 Returns nil if the layer is not on screen."
   (let ((base (if (zerop (slime-stepper-layer-id layer))
-                  (marker-position (slime-stepper-definition-marker definition))
+                  (slime-stepper--base definition)
                 (and (slime-stepper--layer-displayed-p layer)
                      (overlay-start (slime-stepper-layer-overlay layer)))))
         ;; Spliced text is indented to the column it was spliced at, so
@@ -378,8 +489,11 @@ macro call."
          (end (if ends
                   (slime-stepper--position definition layer (apply #'max ends))
                 start))
-         (overlay (make-overlay start end (slime-stepper--buffer definition))))
-    (overlay-put overlay 'face 'slime-stepper-instrumented-face)
+         (overlay (make-overlay start end
+                                (slime-stepper--home-buffer definition))))
+    ;; The extent overlay carries no face: it is what holds the text
+    ;; still while stepping and what notices an edit.  What the user
+    ;; sees is the name, below.
     (overlay-put overlay 'slime-stepper t)
     (overlay-put overlay 'slime-stepper-definition definition)
     (overlay-put overlay 'modification-hooks
@@ -388,8 +502,42 @@ macro call."
                  (format "%s is instrumented for stepping"
                          (slime-stepper-definition-name definition)))
     (setf (slime-stepper-definition-overlay definition) overlay)
+    (slime-stepper--mark-name definition 'slime-stepper-instrumented-face)
     ;; Marking it afresh is the point at which it matches again.
     (setf (slime-stepper-definition-stale definition) nil)))
+
+(defun slime-stepper--name-range (definition)
+  "Where DEFINITION's name is in the buffer, as (START . END).
+The second thing in the form: the name of a DEFUN, DEFMACRO or
+DEFMETHOD, including a (SETF ...) name, which FORWARD-SEXP reads whole."
+  (let* ((overlay (slime-stepper-definition-overlay definition))
+         (start (and (overlayp overlay) (overlay-start overlay))))
+    (when start
+      (ignore-errors
+        (save-excursion
+          (goto-char start)
+          (skip-chars-forward " \t\n")
+          (when (eq (char-after) ?\()
+            (forward-char 1)
+            (forward-sexp 2)            ; the operator, then the name
+            (let ((end (point)))
+              (forward-sexp -1)
+              (and (< (point) end) (cons (point) end)))))))))
+
+(defun slime-stepper--mark-name (definition face)
+  "Put FACE on DEFINITION's name, so its state shows without shouting."
+  (let ((old (slime-stepper-definition-name-overlay definition))
+        (range (slime-stepper--name-range definition)))
+    (when (overlayp old) (delete-overlay old))
+    (when range
+      (let ((overlay (make-overlay (car range) (cdr range)
+                                   (slime-stepper--home-buffer definition))))
+        (overlay-put overlay 'face face)
+        (overlay-put overlay 'slime-stepper t)
+        (overlay-put overlay 'help-echo
+                     (format "%s is instrumented for stepping"
+                             (slime-stepper-definition-name definition)))
+        (setf (slime-stepper-definition-name-overlay definition) overlay)))))
 
 (defun slime-stepper--note-edit (overlay after-p _beg _end &optional _len)
   "Notice that an instrumented definition has been edited.
@@ -403,16 +551,18 @@ modifications, so neither of them lands here."
   "Say that DEFINITION no longer matches the code that was instrumented."
   (unless (slime-stepper-definition-stale definition)
     (setf (slime-stepper-definition-stale definition) t)
-    (let ((overlay (slime-stepper-definition-overlay definition)))
+    (slime-stepper--mark-name definition 'slime-stepper-stale-face)
+    (let ((overlay (slime-stepper-definition-name-overlay definition)))
       (when (overlayp overlay)
-        (overlay-put overlay 'face 'slime-stepper-stale-face)
         (overlay-put overlay 'help-echo
                      (format "%s was instrumented before this edit -- %s"
                              (slime-stepper-definition-name definition)
                              "instrument it again with C-c M-s"))))))
 
 (defun slime-stepper--unmark (definition)
-  (let ((overlay (slime-stepper-definition-overlay definition)))
+  (slime-stepper--drop-source-buffer definition)
+  (dolist (overlay (list (slime-stepper-definition-overlay definition)
+                         (slime-stepper-definition-name-overlay definition)))
     (when (overlayp overlay) (delete-overlay overlay))))
 
 (defun slime-stepper--forget (definition)
@@ -466,6 +616,11 @@ happen."
 (defun slime-stepper--show (hit)
   "Highlight where Lisp stopped and hand the buffer to the stepper."
   (let* ((definition (slime-stepper--definition (cl-getf hit :definition)))
+         ;; Edited since it was instrumented: step the text that was
+         ;; instrumented, which is the only one the offsets fit.
+         (_ (when (and definition
+                       (slime-stepper-definition-stale definition))
+              (slime-stepper--source-buffer definition)))
          (buffer (and definition (slime-stepper--buffer definition)))
          (layer (and definition
                      (slime-stepper--layer definition (or (cl-getf hit :layer) 0)))))
@@ -495,33 +650,151 @@ happen."
           (slime-stepper--move-overlay buffer start end)
           (slime-stepper--protect definition)
           (slime-stepper-mode 1)
+          (slime-stepper--show-value (cl-getf hit :value))
+          (slime-stepper--show-prompt definition)
           (if (slime-stepper-definition-stale definition)
-              ;; The offsets are the old text's, so the highlight is a
-              ;; guess and what is running is not what is on the screen.
               (message "%s has changed since it was instrumented: %s"
                        (slime-stepper-definition-name definition)
-                       "stepping the old code; C-c M-s to instrument again")
+                       "stepping the code that was; C-u C-M-x to instrument again")
             (slime-stepper--echo hit))))))))
+
+(defconst slime-stepper--fringe-arrow
+  #(" " 0 1 (display (left-fringe right-triangle)))
+  "Put in the fringe beside the form the stepper stopped after.")
 
 (defun slime-stepper--move-overlay (buffer start end)
   (unless (overlayp slime-stepper--overlay)
     (setq slime-stepper--overlay (make-overlay 1 1)))
   (move-overlay slime-stepper--overlay start end buffer)
   (overlay-put slime-stepper--overlay 'face 'slime-stepper-current-face)
+  (overlay-put slime-stepper--overlay 'before-string
+               slime-stepper--fringe-arrow)
   (overlay-put slime-stepper--overlay 'priority 100))
 
+
+;;;; What the stop looks like
+;;;
+;;; Three overlays, following CIDER: the form itself, the value beside
+;;; it, and the keys above the definition.  The value is the reason to
+;;; stop at all, so it goes where the eye already is rather than in the
+;;; minibuffer, which the next message would take away.
+
+(defvar slime-stepper--value-overlay nil
+  "Overlay showing the value of the form the stepper stopped after.")
+
+(defvar slime-stepper--prompt-overlay nil
+  "Overlay listing the stepper's keys above the definition.")
+
+(defvar slime-stepper--prompt-commands
+  '((?\s . "step") (?n . "next") (?o . "out") (?c . "continue")
+    (?e . "eval") (?p . "inspect") (?l . "locals") (?m . "expand")
+    (?f . "finish") (?q . "quit"))
+  "The commands the prompt lists, in the order it lists them.
+Each is a key and the word standing for it; the key is underlined in
+that word where it occurs, as CIDER does it, so the list reads as words
+rather than as a table of bindings.")
+
+(defun slime-stepper--prompt ()
+  "The keys, as one line of text."
+  (mapconcat
+   (lambda (entry)
+     (let* ((key (car entry))
+            (word (copy-sequence (cdr entry)))
+            (at (cl-position key word)))
+       (when at
+         (put-text-property at (1+ at) 'face 'slime-stepper-prompt-face word))
+       word))
+   slime-stepper--prompt-commands " "))
+
+(defun slime-stepper--show-prompt (definition)
+  "Put the keys above DEFINITION, where the eye is."
+  (slime-stepper--clear-prompt)
+  (when (memq slime-stepper-prompt '(t overlay))
+    (let* ((overlay (slime-stepper-definition-overlay definition))
+           (start (and (overlayp overlay) (overlay-start overlay))))
+      (when start
+        (with-current-buffer (overlay-buffer overlay)
+          (setq slime-stepper--prompt-overlay
+                (make-overlay (save-excursion (goto-char start)
+                                              (line-beginning-position))
+                              start))
+          (overlay-put slime-stepper--prompt-overlay 'before-string
+                       ;; `default', or the prompt inherits the face of
+                       ;; the code it sits above.
+                       (concat (propertize (slime-stepper--prompt)
+                                           'face 'default)
+                               "\n")))))))
+
+(defun slime-stepper--clear-prompt ()
+  (when (overlayp slime-stepper--prompt-overlay)
+    (delete-overlay slime-stepper--prompt-overlay))
+  (setq slime-stepper--prompt-overlay nil))
+
+(defun slime-stepper--show-value (value)
+  "Show VALUE at the end of the line the stepper stopped on."
+  (slime-stepper--clear-value)
+  (when (and value slime-stepper-use-overlays
+             (overlayp slime-stepper--overlay)
+             (overlay-buffer slime-stepper--overlay))
+    (with-current-buffer (overlay-buffer slime-stepper--overlay)
+      (save-excursion
+        (goto-char (overlay-end slime-stepper--overlay))
+        (let* ((text (concat " => " (slime-stepper--fontify-value value) " "))
+               (end (line-end-position)))
+          (font-lock-prepend-text-property 0 (length text) 'face
+                                           'slime-stepper-value-face text)
+          ;; So point does not appear to sit inside the overlay text.
+          (put-text-property 0 1 'cursor 0 text)
+          (setq slime-stepper--value-overlay (make-overlay end end))
+          (overlay-put slime-stepper--value-overlay 'after-string text)
+          (overlay-put slime-stepper--value-overlay 'priority 100))))))
+
+(defun slime-stepper--clear-value ()
+  (when (overlayp slime-stepper--value-overlay)
+    (delete-overlay slime-stepper--value-overlay))
+  (setq slime-stepper--value-overlay nil))
+
+(defun slime-stepper--fontify-value (value)
+  "VALUE, coloured as Lisp would be."
+  (or (ignore-errors (slime-font-lock-as-lisp value))
+      value))
+
+(defun slime-font-lock-as-lisp (string)
+  "STRING with Lisp syntax highlighting applied."
+  (with-temp-buffer
+    (delay-mode-hooks (lisp-mode))
+    (insert string)
+    (font-lock-ensure)
+    (buffer-string)))
+
+(defun slime-stepper--format-locals (locals)
+  "LOCALS as lines, names right-aligned and coloured."
+  (if (null locals)
+      "no locals"
+    (let ((width (apply #'max (mapcar (lambda (l) (string-width (car l)))
+                                      locals))))
+      (mapconcat
+       (lambda (local)
+         (format (format "%%%ds = %%s" width)
+                 (propertize (car local) 'face 'slime-stepper-local-name-face)
+                 (slime-stepper--fontify-value (cadr local))))
+       locals "\n"))))
+
 (defun slime-stepper--echo (hit)
-  (let ((locals (cl-getf hit :locals))
-        (value (cl-getf hit :value)))
-    (message "%s%s  [SPC step, n next, o out, c continue, ? help]"
-             ;; A variable stop happens after the read, so lead with what
-             ;; it produced.
-             (if value (format "=> %s   " value) "")
-             (if locals
-                 (mapconcat (lambda (local)
-                              (format "%s = %s" (car local) (cadr local)))
-                            locals "  ")
-               "no locals"))))
+  (let* ((locals (cl-getf hit :locals))
+         (value (cl-getf hit :value))
+         (parts (delq nil
+                      (list (when slime-stepper-display-locals
+                              (slime-stepper--format-locals locals))
+                            (when (memq slime-stepper-prompt '(t minibuffer))
+                              (slime-stepper--prompt))
+                            ;; The value is beside the form already
+                            ;; unless overlays are off.
+                            (when (and value (not slime-stepper-use-overlays))
+                              (concat "=> " value))))))
+    (if parts
+        (message "%s" (mapconcat #'identity parts "\n"))
+      (message "%s" (if value (concat "=> " value) "")))))
 
 (defun slime-stepper--protect (definition)
   "Hold DEFINITION's text still while the stepper is stopped in it.
@@ -550,6 +823,8 @@ rest of the buffer is none of the stepper's business."
   "Take the highlight down, but stay in charge of the buffer.
 Between one stop and the next the stepper is still running: its keys
 have to keep working, and the definition stays held still."
+  (slime-stepper--clear-value)
+  (slime-stepper--clear-prompt)
   (when (overlayp slime-stepper--overlay)
     (delete-overlay slime-stepper--overlay))
   (setq slime-stepper--hit nil))
@@ -771,6 +1046,29 @@ to stopping only at the forms you wrote."
     nil
     (cl-getf slime-stepper--hit :thread)))
 
+(defun slime-stepper-inspect (&optional prompt)
+  "Open the inspector on the value the stepper is showing.
+With a prefix argument, on the value of a form you type, evaluated in
+the scope of the step point."
+  (interactive "P")
+  (unless slime-stepper--hit
+    (user-error "The stepper is not stopped anywhere"))
+  (let ((form (when prompt
+                (slime-read-from-minibuffer "Inspect in this scope: "))))
+    (slime-eval-async `(swank-stepper:stepper-inspect ,form)
+      #'ignore
+      nil
+      (cl-getf slime-stepper--hit :thread))))
+
+(defun slime-stepper-toggle-locals ()
+  "Show or stop showing the local variables at every stop."
+  (interactive)
+  (setq slime-stepper-display-locals (not slime-stepper-display-locals))
+  (if slime-stepper--hit
+      (slime-stepper--echo slime-stepper--hit)
+    (message "Locals will %sbe shown at each stop."
+             (if slime-stepper-display-locals "" "not "))))
+
 (defun slime-stepper-locals ()
   "Show the local variables at the step point in a buffer."
   (interactive)
@@ -837,8 +1135,9 @@ macro expansion counts."
   "Describe the stepper's keys."
   (interactive)
   (message
-   (concat "SPC step into  n step over  o out  c continue  f finish  q quit  "
-           "e eval  l locals  b breakpoint  m/M expand/collapse macro  d SLDB")))
+   (concat "SPC step into  n step over  o out  c continue  f finish  q quit\n"
+           "e eval  p inspect  l locals  L toggle locals  b breakpoint\n"
+           "m/M expand/collapse macro  d SLDB")))
 
 
 ;;;; The minor mode
@@ -860,6 +1159,8 @@ macro expansion counts."
     (define-key map (kbd "q") 'slime-stepper-quit)
     (define-key map (kbd "e") 'slime-stepper-eval)
     (define-key map (kbd "l") 'slime-stepper-locals)
+    (define-key map (kbd "L") 'slime-stepper-toggle-locals)
+    (define-key map (kbd "p") 'slime-stepper-inspect)
     (define-key map (kbd "b") 'slime-stepper-toggle-breakpoint)
     (define-key map (kbd "d") 'slime-stepper-debugger)
     (define-key map (kbd "m") 'slime-stepper-expand-macro)

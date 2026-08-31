@@ -4164,17 +4164,27 @@ inserted in the current buffer."
   (interactive)
   (slime-interactive-eval (slime-last-expression)))
 
-(defun slime-eval-defun ()
+(defvar slime-eval-defun-prefix-function nil
+  "What \\[universal-argument] \\[slime-eval-defun] does, if anything.
+A function of no arguments, called instead of evaluating the toplevel
+form.  slime-stepper sets it, so that C-u C-M-x instruments the
+definition the way C-u C-M-x instruments one in Edebug and CIDER.")
+
+(defun slime-eval-defun (&optional prefix)
   "Evaluate the current toplevel form.
-Use `slime-re-evaluate-defvar' if the from starts with '(defvar'"
-  (interactive)
-  (let ((form (slime-defun-at-point)))
-    (cond ((or (string-prefix-p "(defvar " form t)
-               (string-prefix-p "(defglobal " form t)
-               (string-prefix-p "(sb-ext:defglobal " form t))
-           (slime-re-evaluate-defvar form))
-          (t
-           (slime-interactive-eval form)))))
+Use `slime-re-evaluate-defvar' if the from starts with \='(defvar\='.
+With a PREFIX argument, call `slime-eval-defun-prefix-function' instead,
+if something has set it."
+  (interactive "P")
+  (if (and prefix slime-eval-defun-prefix-function)
+      (funcall slime-eval-defun-prefix-function)
+    (let ((form (slime-defun-at-point)))
+      (cond ((or (string-prefix-p "(defvar " form t)
+                 (string-prefix-p "(defglobal " form t)
+                 (string-prefix-p "(sb-ext:defglobal " form t))
+             (slime-re-evaluate-defvar form))
+            (t
+             (slime-interactive-eval form))))))
 
 (defun slime-eval-region (start end)
   "Evaluate region."
