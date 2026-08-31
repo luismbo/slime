@@ -91,7 +91,13 @@ into a test."
         (= 11 (length (slime-stepper-definition-nodes definition))))
       (slime-check "and the buffer shows it is instrumented"
         (cl-find-if (lambda (overlay) (overlay-get overlay 'slime-stepper))
-                    (overlays-in (point-min) (point-max)))))))
+                    (overlays-in (point-min) (point-max))))
+      (slime-check "with the mark on the name, not the whole definition"
+        (let ((overlay (slime-stepper-definition-name-overlay definition)))
+          (and (overlayp overlay)
+               (equal "stepper-test-fib"
+                      (buffer-substring-no-properties
+                       (overlay-start overlay) (overlay-end overlay)))))))))
 
 (def-slime-test (slime-stepper-stops-in-the-buffer)
     ()
@@ -522,10 +528,28 @@ into a test."
             (replace-match "* n 3")
             (slime-check "editing it is noticed"
               (slime-stepper-definition-stale definition))
-            (slime-check "and the buffer says so"
+            (slime-check "and the buffer says so, on the name"
               (eq 'slime-stepper-stale-face
-                  (overlay-get (slime-stepper-definition-overlay definition)
-                               'face)))
+                  (overlay-get
+                   (slime-stepper-definition-name-overlay definition)
+                   'face)))
+            ;; Stepping it now happens in a buffer holding the text
+            ;; that was instrumented, not the edited one.
+            (slime-eval-async
+             '(cl:funcall (cl:read-from-string "stale-demo") 4))
+            (slime-stepper-tests--wait-for-hit)
+            (let ((shown (overlay-buffer slime-stepper--overlay)))
+              (slime-check "stepping moved to a stand-in buffer"
+                (and (buffer-live-p shown) (not (eq shown buffer))))
+              (slime-check "holding the code as it was instrumented"
+                (equal "(defun stale-demo (n) (* n 2))"
+                       (with-current-buffer shown
+                         (buffer-substring-no-properties (point-min)
+                                                         (point-max)))))
+              (slime-check "and the highlight is inside it"
+                (equal "n" (slime-stepper-tests--current-text))))
+            (slime-stepper-finish)
+            (slime-sync-to-top-level 10)
             ;; Instrumenting again makes it current, and it is the new
             ;; code that runs.
             (goto-char (point-min))
@@ -533,7 +557,10 @@ into a test."
             (slime-sync-to-top-level 10)
             (let ((fresh (cdr (car slime-stepper--definitions))))
               (slime-check "instrumenting again clears it"
-                (not (slime-stepper-definition-stale fresh))))))
+                (not (slime-stepper-definition-stale fresh)))
+              (slime-check "and retires the stand-in"
+                (not (buffer-live-p
+                      (slime-stepper-definition-source-buffer fresh)))))))
       (slime-stepper-tests--release)
       (ignore-errors (slime-eval '(swank-stepper:uninstrument-all)))
       (setq slime-stepper--definitions '())
