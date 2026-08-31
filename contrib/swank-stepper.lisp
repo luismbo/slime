@@ -85,6 +85,7 @@
            #:toggle-breakpoint
            #:stepper-command
            #:stepper-eval
+           #:stepper-inspect
            #:stepper-locals
            #:stepper-debugger))
 
@@ -483,6 +484,16 @@ where the very next step stops."
     (handler-case
         (to-string (context-eval *context* (read-from-string string)))
       (error (condition) (princ-to-string condition)))))
+
+(defslimefun stepper-inspect (&optional string)
+  "Open the inspector on the value the step point produced.
+With STRING, on the value of that form in the step point's scope.  Has
+to run on the stopped thread: the value lives in its dynamic extent."
+  (with-buffer-syntax ()
+    (let ((object (if string
+                      (context-eval *context* (read-from-string string))
+                      (first swank/stepper:*value*))))
+      (swank::inspect-in-emacs object))))
 
 (defslimefun stepper-locals ()
   "The lexical variables visible at the step point."
