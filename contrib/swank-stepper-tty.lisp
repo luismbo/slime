@@ -151,7 +151,9 @@ be NIL when the form does not begin or end on this line."
     (#\c :continue "run to the next breakpoint")
     (#\f :off "finish without stepping")
     (#\q :quit "abandon the computation")
+    (#\t :trace "run on, printing each form and its value")
     (#\e :eval "evaluate a form here")
+    (#\j :inject "replace this value with a form's")
     (#\l :locals "show the local variables")
     (#\b :breakpoint "set a breakpoint here")
     (#\? :help "show this list")))
@@ -190,6 +192,11 @@ be NIL when the form does not begin or end on this line."
                  (format stream "~&  => ~S~%"
                          (handler-case (context-eval context form)
                            (error (condition) condition))))))
+          (:inject
+           (let ((text (string-trim " " (subseq trimmed 1))))
+             (if (zerop (length text))
+                 (format stream "~&  usage: j <form>~%")
+                 (return (list :inject text)))))
           (t (return (second entry))))))))
 
 

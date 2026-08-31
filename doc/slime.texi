@@ -3317,8 +3317,23 @@ An instrumented definition is marked by a box around its name, rather
 than by underlining the whole of it: it is a definition you are reading,
 and the mark only has to say that the stepper knows about it.
 
+@kbditem{h, slime-stepper-here}
+Run on to the form at point, skipping the stops in between.  Put point
+where you want to be next rather than stepping there.
+
+@kbditem{t, slime-stepper-trace}
+Run on without stopping again, printing each form and the value it
+produced to the REPL.  A transcript instead of a queue of prompts.
+
+@kbditem{j, slime-stepper-inject}
+Replace the value being shown with the value of a form you type,
+evaluated in this scope.  The rest of the computation sees yours
+instead, and the stepper stops again so you can see what you gave it.
+
 @kbditem{e, slime-stepper-eval}
 Evaluate a form with the local variables of this step point in scope.
+While the stepper is stopped, @kbd{C-x C-e} and @kbd{C-c :} evaluate in
+that scope too, so the usual keys keep working and see the locals.
 
 @kbditem{p, slime-stepper-inspect}
 Open the inspector on the value being shown.  With a prefix argument, on
@@ -3347,6 +3362,11 @@ which can be expanded in turn.
 Put the expansion away again.  What is not on screen is not stepped
 through, so the stepper goes back to stopping only at the forms you
 wrote.
+
+@kbditem{?, slime-stepper-help}
+List the commands.  As a @code{transient} menu where transient is
+available -- it ships with Emacs 28 -- and otherwise as a description of
+the keymap.
 
 @kbditem{d, slime-stepper-debugger}
 Open the SLDB debugger here, for a backtrace, the inspector, and the

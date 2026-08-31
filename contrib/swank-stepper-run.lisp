@@ -83,6 +83,7 @@
    #:step-in-tty
    #:report-hit
    #:read-command
+   #:report-trace
    #:report-finished
    #:report-message
    ;; Lexical contexts handed to a frontend
@@ -295,6 +296,15 @@ Assignments to those variables do not propagate back."
     (declare (ignore node context))
     :continue))
 
+(defgeneric report-trace (frontend node values)
+  (:documentation "Say that NODE produced VALUES, without stopping.
+What :TRACE does at every step point: a run leaves a transcript instead
+of a queue of prompts.  The default writes to *TRACE-OUTPUT*, which
+Swank routes to the REPL, which is where a transcript belongs.")
+  (:method ((frontend t) node values)
+    (format *trace-output* "~&~@[~A ~]=> ~{~S~^, ~}~%"
+            (node-display-text node) values)))
+
 (defgeneric report-finished (frontend)
   (:documentation "Tell the user the call being stepped has finished.
 Sent when a session that stopped at least once unwinds, so that a
@@ -344,6 +354,22 @@ form being stepped over are evaluated in the same frame it is.")
 
 (defvar *stop-form-depth* 0
   "The form depth at which the last :NEXT command was given.")
+
+(defvar *stop-node* nil
+  "The step point :HERE is running to.")
+
+(defvar *value* nil
+  "The values the form just stopped after produced, as a list.
+Every stop is after a form, so there is always something to show.")
+
+(defun inject-value (context string)
+  "The values of STRING, read and evaluated in CONTEXT.
+What a form produced is replaced by these on its way out."
+  (handler-case (multiple-value-list
+                 (context-eval context (read-from-string string)))
+    (error (condition)
+      (report-message *frontend* "Cannot inject: ~A" condition)
+      *value*)))
 
 (defvar *stopped* nil
   "Whether this session has stopped anywhere yet.
@@ -400,32 +426,55 @@ while the expansion on screen is the printer's rendering of it."
 (defun stop-for-mode-p (node)
   (ecase *mode*
     (:into t)
+    ;; Trace: stop everywhere, but report instead of waiting.
+    (:trace t)
     ;; Step over: anything nested inside the form we stepped over is
     ;; deeper than it, whether or not it is in another frame.
     (:over (<= *form-depth* *stop-form-depth*))
     ;; Step out: back in a caller of the frame we were in.
     (:out (< *depth* *stop-depth*))
+    ;; Run to one particular form, wherever it turns up.
+    (:here (eql (node-id node) *stop-node*))
     (:run (and (node-breakpoint node) t))
     (:off nil)))
 
 (defun apply-command (command)
-  "Set the session mode from a frontend's answer."
-  (ecase command
-    (:into (setf *mode* :into))
-    (:next (setf *mode* :over *stop-form-depth* *form-depth*))
-    (:out (setf *mode* :out *stop-depth* *depth*))
-    (:continue (setf *mode* :run))
-    (:off (setf *mode* :off))
-    (:quit (setf *mode* :off)
-           (throw 'abort-stepping :quit)))
+  "Set the session mode from a frontend's answer.
+
+A command is a keyword, or a list of one and its argument: (:HERE id)
+names the step point to run to, (:INJECT string) the form whose value
+replaces the one on its way out."
+  (let ((name (if (consp command) (first command) command))
+        (argument (when (consp command) (second command))))
+    (ecase name
+      (:into (setf *mode* :into))
+      (:next (setf *mode* :over *stop-form-depth* *form-depth*))
+      (:out (setf *mode* :out *stop-depth* *depth*))
+      (:here (setf *mode* :here *stop-node* argument))
+      (:trace (setf *mode* :trace))
+      (:continue (setf *mode* :run))
+      (:off (setf *mode* :off))
+      (:quit (setf *mode* :off)
+             (throw 'abort-stepping :quit))))
   command)
 
 (defun stop-at (node context)
   "Hand NODE to the frontend and act on what it says."
   (setf *stopped* t)
   (restart-case
-      (progn (report-hit *frontend* node context)
-             (apply-command (read-command *frontend* node context)))
+      (if (eq *mode* :trace)
+          ;; Tracing: say what happened and carry on, so that a run
+          ;; leaves a transcript rather than a queue of prompts.
+          (report-trace *frontend* node *value*)
+          (loop
+            (report-hit *frontend* node context)
+            (let ((command (read-command *frontend* node context)))
+              ;; Injecting replaces the values on their way out and
+              ;; stops again, so the new one can be seen before
+              ;; deciding what to do with it.
+              (if (and (consp command) (eq (first command) :inject))
+                  (setf *value* (inject-value context (second command)))
+                  (return (apply-command command))))))
     (step-into ()
       :report "Step into the next form."
       (apply-command :into))
@@ -468,30 +517,32 @@ The stop comes after FORM, with the values it produced."
     `(let ((,values (let ((*form-depth* (1+ *form-depth*)))
                       (multiple-value-list ,form))))
        (when *frontend*
-         (%after-values ,id ,context ,values))
+         (setf ,values (%after-values ,id ,context ,values)))
        (values-list ,values))))
 
-(defvar *value* nil
-  "The values the form just stopped after produced, as a list.
-Every stop is after a form, so there is always something to show.")
-
 (defun %after (id context value)
-  "Stop after reading a variable, with its value to show."
+  "Stop after reading a variable, with its value to show.
+Returns what the variable is to have produced, which is what was read
+unless the stop injected something else."
   (when *frontend*
     (let ((node (find-node id)))
       (when (and node (stop-here-p node))
         (let ((*value* (list value)))
-          (stop-at node context)))))
+          (stop-at node context)
+          (setf value (first *value*))))))
   value)
 
 (defun %after-values (id context values)
-  "Stop after FORM produced VALUES, with them to show."
+  "Stop after a form produced VALUES, with them to show.
+Returns the values the form is to have produced, as a list: the ones it
+did, unless the stop injected others."
   (when *frontend*
     (let ((node (find-node id)))
       (when (and node (stop-here-p node))
         (let ((*value* values))
-          (stop-at node context)))))
-  (values-list values))
+          (stop-at node context)
+          (setf values *value*)))))
+  values)
 
 (defmacro %step-result (id context &body body)
   "Wrap BODY as a step point that stops after it, showing what it gave.
@@ -500,7 +551,7 @@ to show: there is no later stop for its value to be reported at."
   (let ((values (gensym "VALUES")))
     `(let ((,values (multiple-value-list (progn ,@body))))
        (when *frontend*
-         (%after-values ,id ,context ,values))
+         (setf ,values (%after-values ,id ,context ,values)))
        (values-list ,values))))
 
 (defmacro %step-value (id context form)
@@ -510,7 +561,7 @@ what there is to see."
   (let ((value (gensym "VALUE")))
     `(let ((,value ,form))
        (when *frontend*
-         (%after ,id ,context ,value))
+         (setf ,value (%after ,id ,context ,value)))
        ,value)))
 
 (defmacro %frame (entry &body body)
@@ -547,6 +598,7 @@ no stop before a form any more for one to hang on."
              (*form-depth* 0)
              (*stop-depth* 0)
              (*stop-form-depth* 0)
+             (*stop-node* nil)
              (*stopped* nil))
          (unwind-protect
               (catch 'abort-stepping

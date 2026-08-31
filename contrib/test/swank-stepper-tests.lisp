@@ -821,6 +821,64 @@ real code uses -- named-readtables, cl-interpol, and the like."
 
 ;;;; Running everything
 
+(defun test-here-inject-and-trace ()
+  "Running to one form, replacing a value, and tracing instead of stopping."
+  (let ((package (find-package '#:swank/stepper-tests)))
+    (swank/stepper:instrument-source
+     "(defun hit-demo (a b)
+        (if (plusp a) (list (+ a 1) (* b 2)) (list :negative b)))"
+     :package package)
+    (flet ((node-named (text)
+             (find text (coerce (swank/stepper:definition-nodes
+                                 (swank/stepper:find-definition 'hit-demo))
+                                'list)
+                   :key #'swank/stepper:node-text :test #'equal)))
+      ;; The first stop of a session comes before any command could have
+      ;; been given, so it is in every trace here.
+      (check "running to one form skips the stops between"
+             '("a" "(* b 2)")
+             (trace-of '(hit-demo 1 2)
+                       (list :here (swank/stepper:node-id (node-named "(* b 2)")))
+                       :off))
+      (check "and a form the run never reaches stops nowhere"
+             '("a")
+             (trace-of '(hit-demo 1 2)
+                       (list :here (swank/stepper:node-id
+                                    (node-named "(list :negative b)")))
+                       :off)))
+    (check "injecting replaces the value the rest of the computation sees"
+           ;; The third stop is the read of A inside (+ A 1); 99 goes in
+           ;; its place, so the addition sees 99 and gives 100.
+           '(100 4)
+           (let ((frontend (make-instance
+                            'scripted-frontend
+                            :commands '(:into :into (:inject "99") :off))))
+             (swank/stepper:step-form '(hit-demo 1 2) :frontend frontend)))
+    (check "and the stop it makes afterwards shows what was injected"
+           '(99)
+           (let ((frontend (make-instance
+                            'scripted-frontend
+                            :commands '(:into :into (:inject "99") :off))))
+             (swank/stepper:step-form '(hit-demo 1 2) :frontend frontend)
+             (first (last (reverse (values-seen frontend))))))
+    (let* ((frontend (make-instance 'scripted-frontend :commands '(:trace)))
+           (result nil)
+           (text (with-output-to-string (*trace-output*)
+                   (setf result (swank/stepper:step-form
+                                 '(hit-demo 1 2) :frontend frontend)))))
+      (check "tracing runs to the end without ever asking"
+             '(2 4)
+             result)
+      (check "and writes a line for each form it went past"
+             t
+             (and (search "=> 2" text)
+                  (search "(* b 2)" text)
+                  ;; It never blocked, so it never used a command.
+                  (null (commands frontend))
+                  t)))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
 (defun test-redefinition ()
   "Noticing that somebody else has replaced an instrumented definition."
   (let* ((package (find-package '#:swank/stepper-tests))
@@ -885,6 +943,7 @@ real code uses -- named-readtables, cl-interpol, and the like."
     (test-result-stop)
     (test-arming)
     (test-locals)
+    (test-here-inject-and-trace)
     (test-redefinition)
     (test-tty)
     (format t "~&~%~D check~:P, ~D failure~:P~%" *checks* *failures*)

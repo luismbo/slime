@@ -605,6 +605,59 @@ into a test."
       (slime-stepper--hide)
       (kill-buffer buffer))))
 
+(defun slime-stepper-tests--go-to-recursive-branch ()
+  "Run on to the addition in STEPPER-TEST-FIB, without stepping there."
+  (goto-char (point-min))
+  (search-forward "(+ (stepper-test-fib")
+  (goto-char (match-beginning 0))
+  (slime-stepper-here)
+  (slime-stepper-tests--wait-for-hit))
+
+(def-slime-test (slime-stepper-here)
+    ()
+    "Running on to the form at point, skipping the stops in between."
+  '(())
+  (slime-check-top-level)
+  (slime-stepper-tests--with-instrumented
+    (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-fib") 3))
+    (slime-stepper-tests--wait-for-hit)
+    (slime-check "the first stop is not the form we are after"
+      (equal "n" (slime-stepper-tests--current-text)))
+    (slime-stepper-tests--go-to-recursive-branch)
+    (slime-check "the stepper ran on to the form at point"
+      (string-prefix-p "(+ (stepper-test-fib"
+                       (slime-stepper-tests--current-text)))
+    (slime-stepper-finish)
+    (slime-sync-to-top-level 10)))
+
+(def-slime-test (slime-stepper-inject)
+    ()
+    "Replacing the value a form produced with one of your own."
+  '(())
+  (slime-check-top-level)
+  (slime-stepper-tests--with-instrumented
+    (let ((result nil))
+      (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-fib") 3)
+        (lambda (value) (setq result value)))
+      (slime-stepper-tests--wait-for-hit)
+      (slime-stepper-tests--go-to-recursive-branch)
+      (slime-stepper-inject "42")
+      ;; Injecting stops again where it was, so the new value can be
+      ;; seen before deciding what to do with it.
+      (slime-wait-condition "the injected value to be shown"
+                            (lambda ()
+                              (equal "42"
+                                     (cl-getf slime-stepper--hit :value)))
+                            10)
+      (slime-check "the injected value is what is shown now"
+        (equal "42" (cl-getf slime-stepper--hit :value)))
+      (slime-stepper-finish)
+      (slime-wait-condition "the call to come back" (lambda () result) 10)
+      ;; The first frame to finish an addition is the inner (fib 2), so
+      ;; that call returns 42 and the outer one adds (fib 1) to it.
+      (slime-check "and the rest of the computation used it"
+        (equal 43 result)))))
+
 (provide 'slime-stepper-tests)
 
 ;;; slime-stepper-tests.el ends here
