@@ -135,12 +135,6 @@ be NIL when the form does not begin or end on this line."
     (print-source-excerpt stream node)
     (print-locals stream context node)))
 
-(defmethod report-return ((frontend tty-frontend) node values)
-  (let ((stream (tty-stream frontend)))
-    (if (eq values :non-local-exit)
-        (format stream "~&  => non-local exit~%")
-        (format stream "~&  => ~{~S~^, ~}~%" (or values '(#:|no values|))))))
-
 (defmethod report-finished ((frontend tty-frontend))
   (format (tty-stream frontend) "~&  -- finished --~%"))
 

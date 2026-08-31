@@ -38,7 +38,6 @@
                 #:frontend
                 #:report-hit
                 #:read-command
-                #:report-return
                 #:report-finished
                 #:report-message
                 #:node-id
@@ -60,6 +59,7 @@
                 #:redefined-definitions
                 #:forget-definition
                 #:definition-nodes
+                #:definition-entry
                 #:definition-source
                 #:definition-layers
                 #:node-layer
@@ -205,14 +205,6 @@ not collapse the first: instrumenting again has to be told about both.")
   ;; hear about it from inside the loop that will handle its reply.
   (declare (ignore node context)))
 
-(defmethod report-return ((frontend emacs-frontend) node values)
-  (send-to-emacs
-   (list :stepper-return (node-id node)
-         (if (eq values :non-local-exit)
-             "non-local exit"
-             (format nil "~{~A~^, ~}"
-                     (or (mapcar #'to-string values) '("no values")))))))
-
 (defmethod report-finished ((frontend emacs-frontend))
   (send-to-emacs (list :stepper-finished)))
 
@@ -242,7 +234,7 @@ not collapse the first: instrumenting again has to be told about both.")
 ;;; *EVENT-HOOK* runs first, so that is where an event of our own goes.
 
 (defparameter *events*
-  '(:stepper-hit :stepper-done :stepper-return :stepper-message
+  '(:stepper-hit :stepper-done :stepper-message
     :stepper-finished :stepper-lost)
   "The events this contrib sends to Emacs.")
 
@@ -330,6 +322,9 @@ down with it, and no bug in the stepper is worth that."
 Instrumenting again makes new nodes with new ids, but a step point is
 still the same one if it covers the same characters of the same layer --
 naming the layer by its chain, since layer numbers shift."
+  (when (and old (definition-entry old) (definition-entry new))
+    (set-breakpoint (definition-entry new)
+                    (node-breakpoint (definition-entry old))))
   (when old
     (let ((wanted '()))
       (dolist (layer (definition-layers old))
@@ -361,8 +356,8 @@ naming the layer by its chain, since layer numbers shift."
                                                          :initial-value 0)))))
     (setf (gethash definition *expanded*) expanded)
     (carry-breakpoints previous definition)
-    (when (and break-on-entry (plusp (length (definition-nodes definition))))
-      (set-breakpoint (aref (definition-nodes definition) 0)))
+    (when (and break-on-entry (definition-entry definition))
+      (set-breakpoint (definition-entry definition)))
     (swank/stepper:arm *frontend*)
     (definition-description definition)))
 
