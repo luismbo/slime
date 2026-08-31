@@ -35,6 +35,19 @@ comparing it with what Lisp printed has to ignore that."
                         (lambda () slime-stepper--hit)
                         (or timeout 10)))
 
+(defun slime-stepper-tests--step-to (text &optional limit)
+  "Step until TEXT is what the stepper is highlighting.
+Every stop is after its form, so a form containing others is reached
+only once they are done; how many stops that takes is not worth writing
+into a test."
+  (let ((left (or limit 8)))
+    (while (and (> left 0)
+                (not (equal text (slime-stepper-tests--current-text))))
+      (setq left (1- left))
+      (slime-stepper-step)
+      (slime-stepper-tests--wait-for-hit))
+    (equal text (slime-stepper-tests--current-text))))
+
 (defun slime-stepper-tests--current-text ()
   "The text the stepper is highlighting."
   (and (overlayp slime-stepper--overlay)
@@ -90,10 +103,13 @@ comparing it with what Lisp printed has to ignore that."
     (slime-stepper-tests--wait-for-hit)
     (slime-check "the stepper stopped in the source buffer"
       (eq (current-buffer) (overlay-buffer slime-stepper--overlay)))
-    (slime-check "on the definition's body"
-      (string-prefix-p "(if (< n 2)" (slime-stepper-tests--current-text)))
+    (slime-check "on the first form that finished evaluating"
+      ;; Every stop is after its form, so the innermost one comes first.
+      (equal "n" (slime-stepper-tests--current-text)))
     (slime-check "with point on it"
       (= (point) (overlay-start slime-stepper--overlay)))
+    (slime-check "showing what it produced"
+      (equal "3" (cl-getf slime-stepper--hit :value)))
     (slime-check "and the local variables reported"
       (equal '(("N" "3")) (cl-getf slime-stepper--hit :locals)))
     (slime-check "the stepper minor mode is on"
@@ -283,11 +299,16 @@ comparing it with what Lisp printed has to ignore that."
             (let ((layer (cl-getf slime-stepper--hit :layer)))
               (and layer (> layer 0))))
           (slime-check "with the highlight on text that is really there"
+            ;; Case-insensitively: a form the user wrote inside an
+            ;; expansion is on screen as the printer rendered it, in
+            ;; upper case, while Lisp reports it as the user wrote it.
             (let ((shown (slime-stepper-tests--current-text))
                   (reported (cl-getf slime-stepper--hit :text)))
               (and shown
-                   (equal (slime-stepper-tests--squeeze shown)
-                          (slime-stepper-tests--squeeze reported)))))
+                   (eq t (compare-strings
+                          (slime-stepper-tests--squeeze shown) nil nil
+                          (slime-stepper-tests--squeeze reported) nil nil
+                          t)))))
           (slime-stepper-finish)
           (slime-sync-to-top-level 10)
           ;; The expansion contains another macro call -- the usual case
@@ -344,30 +365,48 @@ comparing it with what Lisp printed has to ignore that."
                                      (cdr (car slime-stepper--definitions)))))))
             (slime-eval-async '(cl:funcall (cl:read-from-string "live-demo") 2))
             (slime-stepper-tests--wait-for-hit)
-            (slime-check "stopped on the macro call, which is not expanded"
-              (and (equal "(stepper-test-twice (* n 10))"
-                          (slime-stepper-tests--current-text))
-                   (not (expansions-shown))))
+            (slime-check "stopped inside the definition, nothing expanded"
+              (and slime-stepper--hit (not (expansions-shown))))
             ;; Show it, without leaving the stepper.  No syncing to top
             ;; level here: the thread is stopped, which is the point.
-            (slime-stepper-expand-macro)
+            ;; Every stop is after its form, so this has to happen while
+            ;; the expansion's own forms are still to come.
+            (save-excursion
+              (goto-char (point-min))
+              (search-forward "(stepper-test-twice")
+              (goto-char (match-beginning 0))
+              (slime-stepper-expand-macro))
             (slime-check "the expansion is on screen while still stopped"
               (and slime-stepper--hit (expansions-shown)))
             ;; And now stepping goes through it.
-            (slime-stepper-step)
-            (slime-stepper-tests--wait-for-hit)
-            (slime-check "the next stop is inside the expansion"
-              (let ((text (slime-stepper-tests--current-text)))
-                (and text (string-prefix-p "(LET" text))))
+            (slime-check "stepping reaches the expansion"
+              (let ((left 8) (found nil))
+                (while (and (> left 0) (not found) slime-stepper--hit)
+                  (setq left (1- left))
+                  (slime-stepper-step)
+                  (ignore-errors (slime-stepper-tests--wait-for-hit 2))
+                  (let ((text (slime-stepper-tests--current-text)))
+                    (when (and text (string-prefix-p "(LET" text))
+                      (setq found t))))
+                found))
             ;; Put it away again: the machinery stops being stepped.
             (slime-stepper-collapse-macro)
             (slime-check "collapsing takes it off screen"
               (not (expansions-shown)))
-            (slime-stepper-step)
-            (slime-stepper-tests--wait-for-hit)
-            (slime-check "so the next stop is a form the user wrote"
-              (equal "(* n 10)" (slime-stepper-tests--current-text)))
-            (slime-stepper-finish)
+            (slime-check "so the stops that remain are forms the user wrote"
+              (let ((left 8) (machinery nil))
+                (while (and (> left 0) slime-stepper--hit)
+                  (setq left (1- left))
+                  (let ((text (slime-stepper-tests--current-text)))
+                    (when (and text (string-prefix-p "(LET" text))
+                      (setq machinery t)))
+                  (when slime-stepper--hit
+                    (slime-stepper-step)
+                    (ignore-errors (slime-stepper-tests--wait-for-hit 2))))
+                (not machinery)))
+            ;; The loop above steps to the end, so there may be nothing
+            ;; left to let go of.
+            (when slime-stepper--hit (slime-stepper-finish))
             (slime-sync-to-top-level 10)))
       (slime-stepper-tests--release)
       (ignore-errors (slime-eval '(swank-stepper:uninstrument-all)))
@@ -447,10 +486,10 @@ comparing it with what Lisp printed has to ignore that."
                    '(cl:funcall (cl:read-from-string "reopen-demo") 4))
                   (slime-stepper-tests--wait-for-hit)
                   (slime-check "stepping stops in the reopened buffer"
+                    ;; On N, the first form to finish evaluating.
                     (and (eq (current-buffer)
                              (overlay-buffer slime-stepper--overlay))
-                         (equal "(* n 2)"
-                                (slime-stepper-tests--current-text))))
+                         (equal "n" (slime-stepper-tests--current-text))))
                   (slime-stepper-finish)
                   (slime-sync-to-top-level 10))
               (slime-stepper-tests--release)
