@@ -685,45 +685,64 @@ happen."
 (defvar slime-stepper--prompt-overlay nil
   "Overlay listing the stepper's keys above the definition.")
 
-(defvar slime-stepper--prompt-commands
-  '((?\s . "step") (?n . "next") (?o . "out") (?c . "continue")
-    (?e . "eval") (?p . "inspect") (?l . "locals") (?m . "expand")
-    (?f . "finish") (?q . "quit"))
+(defcustom slime-stepper-prompt-commands
+  '((?s . "step") (?n . "next") (?o . "out") (?h . "here")
+    (?c . "continue") (?e . "eval") (?j . "inject") (?p . "inspect")
+    (?l . "locals") (?m . "macroexpand") (?f . "finish") (?q . "quit"))
   "The commands the prompt lists, in the order it lists them.
-Each is a key and the word standing for it; the key is underlined in
-that word where it occurs, as CIDER does it, so the list reads as words
-rather than as a table of bindings.")
+
+Each is a key and the word standing for it, and the key is coloured
+where it occurs in that word, so the list reads as words rather than as
+a table of bindings.  A word that does not contain its own key is listed
+without anything coloured, which tells the reader nothing -- pick a word
+that has the letter in it.
+
+Not every command is here.  The list sits above the definition and is
+worth keeping to one line; \\[slime-stepper-help] has the rest."
+  :type '(alist :key-type character :value-type (string :tag "word"))
+  :group 'slime-stepper)
 
 (defun slime-stepper--prompt ()
-  "The keys, as one line of text."
+  "The keys, as one line of text, each key coloured in its word.
+
+The whole line is given the `default\=' face first, because an overlay
+string with no face of its own inherits the face of the text it sits
+against -- here, the code below it.  The key\='s own face goes on after
+that, one character at a time, so it wins where it applies.  Doing it
+the other way round, which is the obvious way, paints over every key."
   (mapconcat
    (lambda (entry)
      (let* ((key (car entry))
-            (word (copy-sequence (cdr entry)))
+            (word (propertize (copy-sequence (cdr entry)) 'face 'default))
             (at (cl-position key word)))
        (when at
          (put-text-property at (1+ at) 'face 'slime-stepper-prompt-face word))
        word))
-   slime-stepper--prompt-commands " "))
+   slime-stepper-prompt-commands (propertize " " 'face 'default)))
 
 (defun slime-stepper--show-prompt (definition)
-  "Put the keys above DEFINITION, where the eye is."
-  (slime-stepper--clear-prompt)
-  (when (memq slime-stepper-prompt '(t overlay))
+  "Put the keys above DEFINITION, where the eye is.
+
+The overlay is moved rather than replaced.  Deleting it between one stop
+and the next and making a new one leaves the line empty for as long as
+the round trip takes, which reads as a flicker on every keystroke."
+  (if (not (memq slime-stepper-prompt '(t overlay)))
+      (slime-stepper--clear-prompt)
     (let* ((overlay (slime-stepper-definition-overlay definition))
            (start (and (overlayp overlay) (overlay-start overlay))))
       (when start
         (with-current-buffer (overlay-buffer overlay)
-          (setq slime-stepper--prompt-overlay
-                (make-overlay (save-excursion (goto-char start)
-                                              (line-beginning-position))
-                              start))
+          (let ((line (save-excursion (goto-char start)
+                                      (line-beginning-position))))
+            (if (and (overlayp slime-stepper--prompt-overlay)
+                     (overlay-buffer slime-stepper--prompt-overlay))
+                (move-overlay slime-stepper--prompt-overlay line start
+                              (current-buffer))
+              (setq slime-stepper--prompt-overlay
+                    (make-overlay line start))))
           (overlay-put slime-stepper--prompt-overlay 'before-string
-                       ;; `default', or the prompt inherits the face of
-                       ;; the code it sits above.
-                       (concat (propertize (slime-stepper--prompt)
-                                           'face 'default)
-                               "\n")))))))
+                       (concat (slime-stepper--prompt)
+                               (propertize "\n" 'face 'default))))))))
 
 (defun slime-stepper--clear-prompt ()
   (when (overlayp slime-stepper--prompt-overlay)
@@ -820,17 +839,29 @@ rest of the buffer is none of the stepper's business."
                                     '(read-only nil))))))))
 
 (defun slime-stepper--unhighlight ()
-  "Take the highlight down, but stay in charge of the buffer.
+  "Forget where we were stopped, but stay in charge of the buffer.
 Between one stop and the next the stepper is still running: its keys
-have to keep working, and the definition stays held still."
+have to keep working, and the definition stays held still.
+
+The marks are deliberately left where they are.  Taking them down here
+and putting them back at the next stop leaves the buffer bare for as
+long as the round trip takes, which reads as a flicker on every
+keystroke; the next stop moves them, and the end of the session takes
+them away.  Until then, showing where the stepper last was is better
+than showing nothing.  CIDER arrives at the same rule from the other
+direction, removing its overlays only after redisplaying the new ones."
+  (setq slime-stepper--hit nil))
+
+(defun slime-stepper--clear-marks ()
+  "Take down everything the stepper drew."
   (slime-stepper--clear-value)
   (slime-stepper--clear-prompt)
   (when (overlayp slime-stepper--overlay)
-    (delete-overlay slime-stepper--overlay))
-  (setq slime-stepper--hit nil))
+    (delete-overlay slime-stepper--overlay)))
 
 (defun slime-stepper--hide ()
   "Hand the buffer back: the call being stepped is over."
+  (slime-stepper--clear-marks)
   (slime-stepper--unhighlight)
   (slime-stepper--unprotect)
   (dolist (buffer (buffer-list))
@@ -1015,7 +1046,7 @@ to stopping only at the forms you wrote."
         (slime-stepper--hide)
       (slime-stepper--unhighlight))
     (slime-eval-async `(swank-stepper:stepper-command
-                        ,command ',(slime-stepper--visible-layers))
+                        ',command ',(slime-stepper--visible-layers))
       #'ignore
       nil
       thread)))
@@ -1045,6 +1076,23 @@ to stopping only at the forms you wrote."
     (lambda (result) (message "=> %s" result))
     nil
     (cl-getf slime-stepper--hit :thread)))
+
+(defun slime-stepper-eval-last-expression ()
+  "Evaluate the form before point, in the scope of the step point.
+Falls back to `slime-eval-last-expression\=' between stops, when there is
+no scope to evaluate in."
+  (interactive)
+  (if slime-stepper--hit
+      (slime-stepper-eval (slime-last-expression))
+    (call-interactively 'slime-eval-last-expression)))
+
+(defun slime-stepper-interactive-eval (string)
+  "Evaluate STRING in the scope of the step point.
+Falls back to `slime-interactive-eval\=' between stops."
+  (interactive (list (slime-read-from-minibuffer "Eval in this scope: ")))
+  (if slime-stepper--hit
+      (slime-stepper-eval string)
+    (slime-interactive-eval string)))
 
 (defun slime-stepper-inspect (&optional prompt)
   "Open the inspector on the value the stepper is showing.
@@ -1093,6 +1141,36 @@ debugger.  Quitting SLDB comes back here."
     nil
     (cl-getf slime-stepper--hit :thread)))
 
+(defun slime-stepper-here ()
+  "Run on until the form at point, skipping the stops in between.
+CIDER\='s @kbd{h}: put point where you want to be next and press this,
+instead of stepping there.  It costs nothing here that the stepper does
+not already do -- point already resolves to a step point, which is the
+hard half of it."
+  (interactive)
+  (unless slime-stepper--hit
+    (user-error "The stepper is not stopped anywhere"))
+  (let ((node (slime-stepper--node-at-point)))
+    (unless node
+      (user-error "No instrumented form here"))
+    (slime-stepper--send (list :here (cl-getf node :id)))))
+
+(defun slime-stepper-inject (form)
+  "Replace the value the stepper is showing with the value of FORM.
+The form is evaluated in the scope of the step point, and what the
+stepped form produced is thrown away: the rest of the computation sees
+what you typed instead."
+  (interactive
+   (list (slime-read-from-minibuffer "Value to inject: ")))
+  (unless slime-stepper--hit
+    (user-error "The stepper is not stopped anywhere"))
+  (slime-stepper--send (list :inject form)))
+
+(defun slime-stepper-trace ()
+  "Run on without stopping, printing each form and its value to the REPL."
+  (interactive)
+  (slime-stepper--send :trace))
+
 (defun slime-stepper-toggle-breakpoint ()
   "Set or clear a breakpoint on the innermost step point at point."
   (interactive)
@@ -1131,13 +1209,60 @@ macro expansion counts."
                     (setq best (cons node (- end start))))))))))))
     (car best)))
 
+;;; The `?' menu
+;;;
+;;; transient ships with Emacs 28, but SLIME supports older ones and has
+;;; no business acquiring a dependency for one keystroke.  So the menu
+;;; is defined only if transient is there, and `slime-stepper-help'
+;;; picks whichever exists.  EVAL keeps `transient-define-prefix' out of
+;;; the byte-compiler's way on an Emacs that does not have it.
+
+(require 'transient nil t)
+
+(when (fboundp 'transient-define-prefix)
+  (eval
+   '(transient-define-prefix slime-stepper-menu ()
+      "The stepper's commands."
+      [:description
+       (lambda ()
+         (format "Stepping %s"
+                 (or (cl-getf slime-stepper--hit :name) "")))
+       ["Step"
+        ("SPC" "into" slime-stepper-step)
+        ("n" "over" slime-stepper-next)
+        ("o" "out" slime-stepper-out)
+        ("h" "to point" slime-stepper-here)]
+       ["Run"
+        ("c" "to next breakpoint" slime-stepper-continue)
+        ("t" "on, tracing" slime-stepper-trace)
+        ("f" "to the end" slime-stepper-finish)
+        ("q" "no further" slime-stepper-quit)]
+       ["Look"
+        ("e" "eval here" slime-stepper-eval)
+        ("p" "inspect the value" slime-stepper-inspect)
+        ("l" "show locals" slime-stepper-locals)
+        ("L" "locals at every stop" slime-stepper-toggle-locals)
+        ("d" "open SLDB" slime-stepper-debugger)]
+       ["Change"
+        ("j" "inject a value" slime-stepper-inject)
+        ("b" "breakpoint here" slime-stepper-toggle-breakpoint)
+        ("m" "expand macro" slime-stepper-expand-macro)
+        ("M" "collapse macro" slime-stepper-collapse-macro)]])
+   t))
+
 (defun slime-stepper-help ()
-  "Describe the stepper's keys."
+  "Show the stepper's commands.
+As a `transient\=' menu where transient is available -- it ships with
+Emacs 28 -- and otherwise as a description of the keymap, which says the
+same thing in the shape Emacs already uses for it."
   (interactive)
-  (message
-   (concat "SPC step into  n step over  o out  c continue  f finish  q quit\n"
-           "e eval  p inspect  l locals  L toggle locals  b breakpoint\n"
-           "m/M expand/collapse macro  d SLDB")))
+  (cond ((fboundp 'slime-stepper-menu) (call-interactively 'slime-stepper-menu))
+        ((fboundp 'describe-keymap) (describe-keymap 'slime-stepper-mode-map))
+        (t
+         (message
+          (concat "SPC step  n next  o out  h here  c continue  f finish  q quit\n"
+                  "e eval  j inject  p inspect  l locals  L toggle locals\n"
+                  "t trace  b breakpoint  m/M expand/collapse macro  d SLDB")))))
 
 
 ;;;; The minor mode
@@ -1161,12 +1286,19 @@ macro expansion counts."
     (define-key map (kbd "l") 'slime-stepper-locals)
     (define-key map (kbd "L") 'slime-stepper-toggle-locals)
     (define-key map (kbd "p") 'slime-stepper-inspect)
+    (define-key map (kbd "h") 'slime-stepper-here)
+    (define-key map (kbd "j") 'slime-stepper-inject)
+    (define-key map (kbd "t") 'slime-stepper-trace)
+    ;; The usual evaluation keys, scoped to the step point while it is
+    ;; stopped.  CIDER does this with an override variable; a keymap
+    ;; that is only active here does as well and leaves SLIME alone.
+    (define-key map (kbd "C-x C-e") 'slime-stepper-eval-last-expression)
+    (define-key map (kbd "C-c :") 'slime-stepper-interactive-eval)
     (define-key map (kbd "b") 'slime-stepper-toggle-breakpoint)
     (define-key map (kbd "d") 'slime-stepper-debugger)
     (define-key map (kbd "m") 'slime-stepper-expand-macro)
     (define-key map (kbd "M") 'slime-stepper-collapse-macro)
     (define-key map (kbd "?") 'slime-stepper-help)
-    (define-key map (kbd "h") 'slime-stepper-help)
     map)
   "Keymap in effect while the stepper is stopped in this buffer.")
 

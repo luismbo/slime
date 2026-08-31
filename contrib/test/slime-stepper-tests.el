@@ -605,6 +605,103 @@ into a test."
       (slime-stepper--hide)
       (kill-buffer buffer))))
 
+(defun slime-stepper-tests--go-to-recursive-branch ()
+  "Run on to the addition in STEPPER-TEST-FIB, without stepping there."
+  (goto-char (point-min))
+  (search-forward "(+ (stepper-test-fib")
+  (goto-char (match-beginning 0))
+  (slime-stepper-here)
+  (slime-stepper-tests--wait-for-hit))
+
+(def-slime-test (slime-stepper-here)
+    ()
+    "Running on to the form at point, skipping the stops in between."
+  '(())
+  (slime-check-top-level)
+  (slime-stepper-tests--with-instrumented
+    (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-fib") 3))
+    (slime-stepper-tests--wait-for-hit)
+    (slime-check "the first stop is not the form we are after"
+      (equal "n" (slime-stepper-tests--current-text)))
+    (slime-stepper-tests--go-to-recursive-branch)
+    (slime-check "the stepper ran on to the form at point"
+      (string-prefix-p "(+ (stepper-test-fib"
+                       (slime-stepper-tests--current-text)))
+    (slime-stepper-finish)
+    (slime-sync-to-top-level 10)))
+
+(def-slime-test (slime-stepper-inject)
+    ()
+    "Replacing the value a form produced with one of your own."
+  '(())
+  (slime-check-top-level)
+  (slime-stepper-tests--with-instrumented
+    (let ((result nil))
+      (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-fib") 3)
+        (lambda (value) (setq result value)))
+      (slime-stepper-tests--wait-for-hit)
+      (slime-stepper-tests--go-to-recursive-branch)
+      (slime-stepper-inject "42")
+      ;; Injecting stops again where it was, so the new value can be
+      ;; seen before deciding what to do with it.
+      (slime-wait-condition "the injected value to be shown"
+                            (lambda ()
+                              (equal "42"
+                                     (cl-getf slime-stepper--hit :value)))
+                            10)
+      (slime-check "the injected value is what is shown now"
+        (equal "42" (cl-getf slime-stepper--hit :value)))
+      (slime-stepper-finish)
+      (slime-wait-condition "the call to come back" (lambda () result) 10)
+      ;; The first frame to finish an addition is the inner (fib 2), so
+      ;; that call returns 42 and the outer one adds (fib 1) to it.
+      (slime-check "and the rest of the computation used it"
+        (equal 43 result)))))
+
+(def-slime-test (slime-stepper-prompt)
+    ()
+    "The keys above the definition: coloured, and steady between stops."
+  '(())
+  (slime-check-top-level)
+  (slime-check "every key is coloured where it occurs in its word"
+    (let ((prompt (slime-stepper--prompt)))
+      (cl-every
+       (lambda (entry)
+         (let* ((word (cdr entry))
+                (at (cl-search word prompt))
+                (in (cl-position (car entry) word)))
+           (and at in
+                (eq 'slime-stepper-prompt-face
+                    (get-text-property (+ at in) 'face prompt)))))
+       slime-stepper-prompt-commands)))
+  (slime-check "and the rest of the line carries a face of its own"
+    ;; Or it would inherit the face of the code it sits above.
+    (let ((prompt (slime-stepper--prompt)))
+      (cl-loop for i below (length prompt)
+               always (get-text-property i 'face prompt))))
+  (slime-stepper-tests--with-instrumented
+    (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-fib") 3))
+    (slime-stepper-tests--wait-for-hit)
+    (let ((overlay slime-stepper--prompt-overlay))
+      (slime-check "the keys are listed above the definition"
+        (and (overlayp overlay) (overlay-buffer overlay)))
+      (slime-stepper-step)
+      ;; The command has gone but the answer has not come back.  Taking
+      ;; the line down here and putting it back at the next stop is what
+      ;; reads as a flicker.
+      (slime-check "and stay put while the next stop is on its way"
+        (and (eq overlay slime-stepper--prompt-overlay)
+             (overlay-buffer overlay)))
+      (slime-stepper-tests--wait-for-hit)
+      (slime-check "the next stop moves that same overlay"
+        (and (eq overlay slime-stepper--prompt-overlay)
+             (overlay-buffer overlay)))
+      (slime-stepper-finish)
+      (slime-sync-to-top-level 10)
+      (slime-check "and the end of the session takes it away"
+        (not (and (overlayp slime-stepper--prompt-overlay)
+                  (overlay-buffer slime-stepper--prompt-overlay)))))))
+
 (provide 'slime-stepper-tests)
 
 ;;; slime-stepper-tests.el ends here

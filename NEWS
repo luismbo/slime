@@ -7,7 +7,10 @@
    is after a form, never before one, so the value is always there to
    see.  SPC steps in, n over, o out, c to the next breakpoint, e
    evaluates a form in the lexical scope of the step point, p inspects
-   the value, L shows the locals, and d opens SLDB there.
+   the value, L shows the locals, and d opens SLDB there.  h runs on to
+   the form at point, j replaces the value being shown with one of your
+   own, and t runs on printing each form and its value to the REPL.  ?
+   lists the commands, as a transient menu where transient is there.
    It works by recompiling the definition with breakpoints woven in, so
    it needs nothing from the implementation and behaves the same on all
    of them.  Code using custom reader macros can be instrumented: what
