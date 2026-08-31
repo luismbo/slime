@@ -34,6 +34,7 @@
    #:definition-package
    #:definition-source
    #:definition-nodes
+   #:definition-entry
    ;; Nodes
    #:node
    #:node-id
@@ -82,7 +83,6 @@
    #:step-in-tty
    #:report-hit
    #:read-command
-   #:report-return
    #:report-finished
    #:report-message
    ;; Lexical contexts handed to a frontend
@@ -295,12 +295,6 @@ Assignments to those variables do not propagate back."
     (declare (ignore node context))
     :continue))
 
-(defgeneric report-return (frontend node values)
-  (:documentation "Tell the user NODE returned VALUES.
-VALUES is :NON-LOCAL-EXIT if it did not return normally.")
-  (:method ((frontend t) node values)
-    (declare (ignore node values))))
-
 (defgeneric report-finished (frontend)
   (:documentation "Tell the user the call being stepped has finished.
 Sent when a session that stopped at least once unwinds, so that a
@@ -379,10 +373,26 @@ definition's while it is not."
       (values (node-source-start node) (node-source-end node))))
 
 (defun node-display-text (node)
-  "The text of NODE as it is on screen."
-  (if (and (node-layer node) (layer-visible (node-layer node)))
-      (node-text node)
-      (node-source-text node)))
+  "The text of NODE as it is on screen.
+
+Taken from the layer rather than from NODE-TEXT, so that it always says
+what NODE-DISPLAY-RANGE points at.  A form the user wrote that a macro
+passed into its expansion has both: NODE-TEXT is how the user wrote it,
+while the expansion on screen is the printer's rendering of it."
+  (let ((layer (node-layer node)))
+    (if (and layer (layer-visible layer))
+        (let ((text (layer-text layer))
+              (start (node-start node))
+              (end (node-end node)))
+          (if (and text start end (<= 0 start end (length text)))
+              (subseq text start end)
+              (node-text node)))
+        (node-source-text node))))
+
+(defun entry-armed-p (id)
+  "Whether the frame ID names is to be stepped from its first form."
+  (let ((node (and *frontend* (find-node id))))
+    (and node (node-breakpoint node) t)))
 
 (defun stop-here-p (node)
   (and (node-located-p node) (stop-for-mode-p node)))
@@ -432,47 +442,38 @@ definition's while it is not."
       :report "Finish without stepping."
       (apply-command :off))))
 
-;;; %ENTER and %EXIT are what instrumented code calls.  They are two
-;;; functions rather than one wrapper around the subform so that %STEP
-;;; can expand without mentioning the subform twice: duplicating it
-;;; would square the size of the code at every level of nesting.
-
-(defun %enter (id context)
-  (when *frontend*
-    (let ((node (find-node id)))
-      (when (and node (stop-here-p node))
-        (stop-at node context))))
-  nil)
-
-(defun %exit (id values)
-  (when (and *frontend* (eq *mode* :into))
-    (let ((node (find-node id)))
-      (when node
-        (report-return *frontend* node values))))
-  values)
+;;; The stops
+;;;
+;;; Every step point stops *after* its form, with the value to show.
+;;; Stopping before it as well would double the stops and say only what
+;;; the buffer already says; the value is the part that cannot be read
+;;; off the screen.  Edebug stops on both sides, CIDER only after, and
+;;; after is the one worth copying.
+;;;
+;;; Before a call is still the natural place for a breakpoint that arms
+;;; itself on entry, and reinstating that is a matter of emitting a call
+;;; here for the nodes that ask for one.  Nothing asks yet, so nothing
+;;; is emitted, and a wrapper costs one call instead of two.
 
 (defmacro %step (id context form)
-  "Wrap FORM as the step point ID, with CONTEXT as its lexical scope."
+  "Wrap FORM as the step point ID, with CONTEXT as its lexical scope.
+The stop comes after FORM, with the values it produced."
   (let ((values (gensym "VALUES")))
     ;; FORM appears once: writing this as (if *frontend* <instrumented>
     ;; <plain>) would double the code at every level of nesting, which
     ;; is exponential in the depth of the definition.  The price is that
     ;; an instrumented definition pays for the value list and the depth
-    ;; binding even when no session is running -- measured at about nine
-    ;; times the runtime of the original on SBCL, or six with
-    ;; *CAPTURE-LOCALS* off.  Instrumentation is opt-in and reversible,
-    ;; so that is the right side of the trade.
-    `(progn
-       (%enter ,id ,context)
-       (let ((,values (let ((*form-depth* (1+ *form-depth*)))
-                        (multiple-value-list ,form))))
-         (%exit ,id ,values)
-         (values-list ,values)))))
+    ;; binding even when no session is running.  Instrumentation is
+    ;; opt-in and reversible, so that is the right side of the trade.
+    `(let ((,values (let ((*form-depth* (1+ *form-depth*)))
+                      (multiple-value-list ,form))))
+       (when *frontend*
+         (%after-values ,id ,context ,values))
+       (values-list ,values))))
 
 (defvar *value* nil
-  "The value a variable reference just produced, while stopped on it.
-NIL at every other stop, which is what tells a frontend there is nothing
-to show.")
+  "The values the form just stopped after produced, as a list.
+Every stop is after a form, so there is always something to show.")
 
 (defun %after (id context value)
   "Stop after reading a variable, with its value to show."
@@ -512,16 +513,36 @@ what there is to see."
          (%after ,id ,context ,value))
        ,value)))
 
-(defmacro %frame (&body body)
+(defmacro %frame (entry &body body)
   "Mark BODY as the body of an instrumented function.
 The outermost such frame in a thread starts a session, so that a mode
 chosen while stepping lasts exactly as long as the call the user is
-stepping through."
+stepping through.
+
+ENTRY names a node that stands for the frame itself rather than for any
+form in it.  A breakpoint on it means \"start stepping when this is
+called\": entry is a property of the call, not of a form, and there is
+no stop before a form any more for one to hang on."
   `(if *session*
-       (let ((*depth* (1+ *depth*)))
+       ;; A callee's body runs inside the form that called it, so it is
+       ;; deeper by both measures: *DEPTH* for stepping out of the
+       ;; frame, *FORM-DEPTH* so that stepping over a call does not
+       ;; wander into it.  Every stop is after its form now, and reports
+       ;; the depth its form sat at, so without this a callee's body
+       ;; would look like a sibling of the call.
+       (let ((*depth* (1+ *depth*))
+             (*form-depth* (1+ *form-depth*)))
+         ;; Entered while running to breakpoints: this is the call it
+         ;; was waiting for.  Only then -- an armed entry is a
+         ;; breakpoint, and a user who has said "finish" or "step over"
+         ;; is not asking to be stopped by one.
+         (when (and (eq *mode* :run) (entry-armed-p ,entry))
+           (setf *mode* :into))
          ,@body)
        (let ((*session* t)
-             (*mode* *initial-mode*)
+             (*mode* (if (and (eq *initial-mode* :run) (entry-armed-p ,entry))
+                         :into
+                         *initial-mode*))
              (*depth* 1)
              (*form-depth* 0)
              (*stop-depth* 0)

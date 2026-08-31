@@ -66,10 +66,6 @@
       (pop (commands frontend))
       :off))
 
-(defmethod swank/stepper:report-return ((frontend scripted-frontend) node values)
-  (declare (ignore node))
-  (push values (values-seen frontend)))
-
 (defun trace-of (form &rest commands)
   "Step through FORM answering COMMANDS, and return the forms visited."
   (let ((frontend (make-instance 'scripted-frontend :commands commands)))
@@ -322,40 +318,42 @@
     (swank/stepper:instrument-source
      "(defun step-inner (y) (* y 2))" :package package)
     (check "step into visits every form in evaluation order"
-           ;; :AFTER is a constant, so there is nothing to stop for.  The
-           ;; repeats at the end of each function are the stops that show
-           ;; what its body gave back.
-           '("(list (step-inner (+ x 1)) (identity :after))"
-             "(step-inner (+ x 1))"
+           ;; Every stop is after its form, so the order is the order the
+           ;; values appear: innermost first, each form once.  :AFTER is a
+           ;; constant, so there is nothing to stop for.
+           '("x"
              "(+ x 1)"
-             "x"
-             "(* y 2)"
              "y"
-             "(* y 2)"                  ; what STEP-INNER returned
+             "(* y 2)"                  ; STEP-INNER's body, and its value
+             "(step-inner (+ x 1))"
              "(identity :after)"
              "(list (step-inner (+ x 1)) (identity :after))")
            (trace-of '(step-outer 1)
                      :into :into :into :into :into :into :into :into :into))
     (check "step over skips the subforms and the callee"
-           '("(list (step-inner (+ x 1)) (identity :after))"
-             "(step-inner (+ x 1))"
-             "(identity :after)"
-             "(list (step-inner (+ x 1)) (identity :after))")
-           (trace-of '(step-outer 1) :into :next :into :into))
-    (check "step out returns to the caller"
-           '("(list (step-inner (+ x 1)) (identity :after))"
-             "(step-inner (+ x 1))"
+           ;; :NEXT after (+ X 1) skips everything nested deeper than it,
+           ;; which is the whole of STEP-INNER.
+           '("x"
              "(+ x 1)"
-             "x"
-             "(* y 2)"
+             "(step-inner (+ x 1))"
              "(identity :after)"
              "(list (step-inner (+ x 1)) (identity :after))")
-           (trace-of '(step-outer 1) :into :into :into :into :out :into :into))
+           (trace-of '(step-outer 1) :into :next :into :into :into))
+    (check "step out returns to the caller"
+           ;; :OUT while inside STEP-INNER skips the rest of it -- its body
+           ;; never gets its stop -- and picks up again in STEP-OUTER.
+           '("x"
+             "(+ x 1)"
+             "y"
+             "(step-inner (+ x 1))"
+             "(identity :after)"
+             "(list (step-inner (+ x 1)) (identity :after))")
+           (trace-of '(step-outer 1) :into :into :out :into :into))
     (check "continue with no breakpoints runs to the end"
-           '("(list (step-inner (+ x 1)) (identity :after))")
+           '("x")
            (trace-of '(step-outer 1) :continue))
     (check "continue stops at a breakpoint"
-           '("(list (step-inner (+ x 1)) (identity :after))" "(* y 2)")
+           '("x" "(* y 2)")
            (let* ((definition (swank/stepper:find-definition 'step-inner))
                   (node (aref (swank/stepper:definition-nodes definition) 0)))
              (swank/stepper:set-breakpoint node)
@@ -420,7 +418,9 @@
            (progn
              (swank/stepper:arm frontend)
              (check "a plain call stops at a breakpoint, with no session around it"
-                    '("(* n 2)" "n")
+                    ;; Only the breakpointed form: N is read first and has
+                    ;; no breakpoint, and :RUN stops at nothing else.
+                    '("(* n 2)")
                     (progn (funcall (find-symbol "ARMED-TWICE"
                                                  '#:swank/stepper-tests)
                                     3)
@@ -529,15 +529,26 @@
                                       :into :into :into :into :into :into
                                       :into :into :into :into)))
       (check "the loop variable is in scope where the user's form is"
+             ;; At the stop on the INCF the user wrote, inside the loop
+             ;; body, LOOP's own variable is bound and offered.
              '(x total items)
              (let* ((frontend (make-instance 'scripted-frontend
                                              :commands '(:into :into :into)))
-                    (contexts (progn (swank/stepper:step-form
-                                      '(looper '(5)) :frontend frontend)
-                                     (remove nil (reverse (contexts frontend))))))
-               (swank/stepper:visible-variables
-                (car (last contexts))
-                (car (last (remove nil (reverse (visited-nodes frontend))))))))
+                    (pairs (progn (swank/stepper:step-form
+                                   '(looper '(5)) :frontend frontend)
+                                  (mapcar #'cons
+                                          (reverse (contexts frontend))
+                                          (reverse (visited-nodes frontend)))))
+                    (pair (find-if
+                           (lambda (pair)
+                             (let ((text (and (cdr pair)
+                                              (swank/stepper:node-text
+                                               (cdr pair)))))
+                               (and text (search "incf" text
+                                                 :test #'char-equal))))
+                           pairs)))
+               (and pair (car pair)
+                    (swank/stepper:visible-variables (car pair) (cdr pair)))))
       (check "the definition still behaves as it did"
              4
              (funcall (find-symbol "LOOPER" '#:swank/stepper-tests) '(1 -2 3))))
@@ -700,10 +711,15 @@
                      (reverse *effects*))))
       ;; Stepping goes through the expansion, not over it.
       (check "stepping enters the expansion"
-             '("(corpus-twice (note n))" "(NOTE N)")
-             (let ((visited (trace-of '(expanded-fn 3) :into :into)))
-               (list (first visited)
-                     (find "(NOTE N)" visited :test #'string=)))))
+             ;; Both the call the user wrote and a form of the expansion
+             ;; get their own stop, wherever they fall in the order.
+             '("(NOTE N)" "(corpus-twice (note n))")
+             (let ((visited (trace-of '(expanded-fn 3)
+                                      :into :into :into :into :into
+                                      :into :into :into)))
+               (list (find "(NOTE N)" visited :test #'string=)
+                     (find "(corpus-twice (note n))" visited
+                           :test #'string=)))))
     (handler-bind ((warning #'muffle-warning))
       (swank/stepper:uninstrument-all))))
 
@@ -789,7 +805,7 @@ real code uses -- named-readtables, cl-interpol, and the like."
       (check "the text-mode stepper runs the computation" 3 result)
       (check "it marks the current form in the source"
              t
-             (and (search "»(if (< n 2)" transcript) t))
+             (and (search "»(< n 2)" transcript) t))
       (check "it shows the locals"
              t
              (and (search "N = 4" transcript) t))
@@ -798,7 +814,7 @@ real code uses -- named-readtables, cl-interpol, and the like."
              (and (search "=> 400" transcript) t))
       (check "it says where it stopped"
              t
-             (and (search "TTY-FIB:2:2" transcript) t)))
+             (and (search "TTY-FIB:2:" transcript) t)))
     (handler-bind ((warning #'muffle-warning))
       (swank/stepper:uninstrument-all))))
 

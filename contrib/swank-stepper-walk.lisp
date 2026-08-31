@@ -42,6 +42,9 @@
   layers
   ;; The instrumented form, for debugging the stepper itself.
   form
+  ;; The node standing for the definition's own frame.  A breakpoint on
+  ;; it means "stop the next time this is called".
+  entry
   ;; What EVALing FORM installed -- the function, the macro function, or
   ;; the method object.  NIL when there is no way to tell.  See
   ;; DEFINITION-LIVE-P.
@@ -420,15 +423,51 @@ PREFIX-CSTS are its declarations and docstring, kept as they are."
          (forms (walk-body body-csts env)))
     (append (mapcar #'raw prefix-csts)
             (if framep
-                `((%frame ,@(result-step forms (car (last body-csts)))))
+                `((%frame ,(node-id (register-entry-node))
+                          ,@(result-step forms (car (last body-csts)))))
                 forms))))
+
+(defvar *entry-nodes* '()
+  "The entry nodes of this walk, innermost first.
+A body is walked before its frame is wrapped around it, so the
+definition's own frame is the last one registered and the first here.")
+
+(defun register-entry-node ()
+  "A node standing for a frame, for a breakpoint that means \"on entry\".
+It is not a step point: it has no place in the source, so nothing stops
+at it and DEFINITION-NODES leaves it out."
+  (let ((node (register-node :entry nil nil nil)))
+    (setf (node-layer node) *layer*)
+    (push node *entry-nodes*)
+    (push node *walked-nodes*)
+    node))
+
+(defun value-form (form)
+  "The form whose value FORM's value is.
+Looks through the LET that binds a scope's context, which the walker put
+there and which returns what its body returns."
+  (if (and (consp form) (eq (first form) 'let))
+      (value-form (car (last form)))
+      form))
+
+(defun stepped-p (form)
+  "Whether FORM already ends in a step point, so its value gets shown."
+  (let ((tail (value-form form)))
+    (and (consp tail)
+         (member (first tail) '(%step %step-value %step-result))
+         t)))
 
 (defun result-step (forms last-cst)
   "FORMS, with a step point that stops after them to show what they gave.
-Stepping through a definition otherwise ends with its value unseen:
-there is no later stop to report it at.  The stop points at the last
-form, which is the one that produced the value."
-  (if (null forms)
+Stepping through a definition otherwise ends with its value unseen.  The
+stop points at the last form, which is the one that produced the value.
+
+Usually that form is a step point already -- every stop is after its
+form now, so the last one stops with exactly this value -- and then this
+would be a second stop saying the same thing in the same place.  Only a
+body ending in something that is not a step point, a literal say, needs
+one of its own."
+  (if (or (null forms) (stepped-p (car (last forms))))
       forms
     (multiple-value-bind (start end)
         (if last-cst (source-range last-cst) (values nil nil))
@@ -952,6 +991,7 @@ bounds how far that nesting goes."
              (*expansion-depth* expansion-depth)
              (*expand* expand)
              (*walked-nodes* '())
+             (*entry-nodes* '())
              (*context-var* nil)
              (outermost (let ((layer (make-layer 0 nil nil '())))
                           ;; Set before the walk: expanding everything
@@ -973,6 +1013,7 @@ bounds how far that nesting goes."
              (name (or name (definition-name-from-form (raw cst))))
              (layers *layers*)
              (definition (make-definition name string package layers form)))
+        (setf (definition-entry definition) (first *entry-nodes*))
         (setf (layer-text outermost) string
               (layer-visible outermost) t)
         (dolist (layer layers)
@@ -1005,6 +1046,8 @@ Finding it needs *SOURCE-LOCATOR*, which the Swank layer provides."
       (dolist (layer (definition-layers definition))
         (dolist (node (layer-nodes layer))
           (setf (node-breakpoint node) nil)))
+      (when (definition-entry definition)
+        (setf (node-breakpoint (definition-entry definition)) nil))
       (remhash name *definitions*)
       t)))
 
