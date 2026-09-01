@@ -686,8 +686,8 @@ happen."
   "Overlay listing the stepper's keys above the definition.")
 
 (defcustom slime-stepper-prompt-commands
-  '((?s . "step") (?n . "next") (?o . "out") (?h . "here")
-    (?c . "continue") (?e . "eval") (?j . "inject") (?p . "inspect")
+  '((?s . "step") (?n . "next") (?u . "up") (?i . "in") (?o . "out")
+    (?h . "here") (?c . "continue") (?e . "eval") (?p . "inspect")
     (?l . "locals") (?m . "macroexpand") (?f . "finish") (?q . "quit"))
   "The commands the prompt lists, in the order it lists them.
 
@@ -1057,6 +1057,13 @@ to stopping only at the forms you wrote."
 (defun slime-stepper-next () "Step over the current form."
   (interactive) (slime-stepper--send :next))
 
+(defun slime-stepper-up () "Run until the form we are in is done."
+  (interactive) (slime-stepper--send :up))
+
+(defun slime-stepper-in () "Run until the next instrumented function is entered.
+Behaves like `slime-stepper-next\=' if nothing instrumented is called."
+  (interactive) (slime-stepper--send :in))
+
 (defun slime-stepper-out () "Run until the current function returns."
   (interactive) (slime-stepper--send :out))
 
@@ -1227,11 +1234,14 @@ macro expansion counts."
        (lambda ()
          (format "Stepping %s"
                  (or (cl-getf slime-stepper--hit :name) "")))
-       ["Step"
-        ("SPC" "into" slime-stepper-step)
-        ("n" "over" slime-stepper-next)
-        ("o" "out" slime-stepper-out)
+       ["Step by form"
+        ("SPC" "on to the next stop" slime-stepper-step)
+        ("n" "over this level" slime-stepper-next)
+        ("u" "up out of this form" slime-stepper-up)
         ("h" "to point" slime-stepper-here)]
+       ["Step by frame"
+        ("i" "in to the next call" slime-stepper-in)
+        ("o" "out of this function" slime-stepper-out)]
        ["Run"
         ("c" "to next breakpoint" slime-stepper-continue)
         ("t" "on, tracing" slime-stepper-trace)
@@ -1260,9 +1270,11 @@ same thing in the shape Emacs already uses for it."
         ((fboundp 'describe-keymap) (describe-keymap 'slime-stepper-mode-map))
         (t
          (message
-          (concat "SPC step  n next  o out  h here  c continue  f finish  q quit\n"
-                  "e eval  j inject  p inspect  l locals  L toggle locals\n"
-                  "t trace  b breakpoint  m/M expand/collapse macro  d SLDB")))))
+          (concat "forms: SPC step  n next  u up  h here\n"
+                  "frames: i in  o out\n"
+                  "run: c continue  t trace  f finish  q quit\n"
+                  "look: e eval  j inject  p inspect  l locals  L toggle locals\n"
+                  "and: b breakpoint  m/M expand/collapse macro  d SLDB")))))
 
 
 ;;;; The minor mode
@@ -1277,6 +1289,8 @@ same thing in the shape Emacs already uses for it."
     (define-key map (kbd "SPC") 'slime-stepper-step)
     (define-key map (kbd "s") 'slime-stepper-step)
     (define-key map (kbd "n") 'slime-stepper-next)
+    (define-key map (kbd "u") 'slime-stepper-up)
+    (define-key map (kbd "i") 'slime-stepper-in)
     (define-key map (kbd "o") 'slime-stepper-out)
     (define-key map (kbd "c") 'slime-stepper-continue)
     (define-key map (kbd "g") 'slime-stepper-continue)
