@@ -3302,9 +3302,12 @@ subform -- that is what finishes first -- and stepping works outwards,
 each form reporting what it gave back.  Stepping through a definition
 ends on the form that produced its value, so nothing finishes unseen.
 
-One consequence is worth knowing: a macro call you are stopped
-@emph{after} has already run, so expanding it then is too late to step
-through it.  Expand it before it runs, which is the usual order anyway.
+A macro call is the exception, and stops on both sides.  Before it runs
+is the only moment at which showing its expansion still changes what
+gets stepped -- afterwards the expansion has already run -- so that stop
+is your chance to press @kbd{m} and step through what comes out.  For
+anything else the buffer already says what is about to run, and only the
+value is worth stopping for.
 
 @subsubheading What a stop looks like
 

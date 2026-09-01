@@ -50,12 +50,16 @@
    (visited :accessor visited :initform '())
    (visited-nodes :accessor visited-nodes :initform '())
    (values-seen :accessor values-seen :initform '())
+   ;; (BEFORE-P . VALUES) for each stop, in reverse order.
+   (stops :accessor stops :initform '())
    (contexts :accessor contexts :initform '())))
 
 (defmethod swank/stepper:report-hit ((frontend scripted-frontend) node context)
   (push (swank/stepper:node-display-text node) (visited frontend))
   (push node (visited-nodes frontend))
   (push context (contexts frontend))
+  (push (cons swank/stepper:*before-p* swank/stepper:*value*)
+        (stops frontend))
   ;; What a variable read or a body gave back, when that is why we stopped.
   (when swank/stepper:*value*
     (push swank/stepper:*value* (values-seen frontend))))
@@ -521,7 +525,12 @@
                                        (swank/stepper:node-source-end node))))
                     (swank/stepper:definition-nodes definition)))
       (check "stepping stops on them, once per iteration"
-             '("(plusp x)" "(incf total x)" "(plusp x)" "(plusp x)" "(incf total x)")
+             ;; INCF is a macro, so it stops on both sides: before, where
+             ;; the expansion could still be shown, and after, with what
+             ;; it gave.  PLUSP is a function and stops only after.
+             '("(plusp x)" "(incf total x)" "(incf total x)"
+               "(plusp x)"
+               "(plusp x)" "(incf total x)" "(incf total x)")
              (remove-if-not (lambda (text)
                               (member text '("(plusp x)" "(incf total x)")
                                       :test #'string=))
@@ -541,11 +550,13 @@
                                           (reverse (visited-nodes frontend)))))
                     (pair (find-if
                            (lambda (pair)
+                             ;; The INCF itself, not the LOOP whose text
+                             ;; contains it.
                              (let ((text (and (cdr pair)
                                               (swank/stepper:node-text
                                                (cdr pair)))))
-                               (and text (search "incf" text
-                                                 :test #'char-equal))))
+                               (and text (>= (length text) 5)
+                                    (string-equal "(incf" text :end2 5))))
                            pairs)))
                (and pair (car pair)
                     (swank/stepper:visible-variables (car pair) (cdr pair)))))
@@ -821,6 +832,73 @@ real code uses -- named-readtables, cl-interpol, and the like."
 
 ;;;; Running everything
 
+(defun test-expansion-keeps-step-points ()
+  "Showing an expansion must not take step points away.
+
+The tracking printer marks conses, never atoms, so a variable the user
+wrote inside a macro call has no place of its own in the printed
+expansion.  It is still on screen, inside the form that holds it, and
+dropping it when the expansion is shown would mean asking to see more
+and being shown less."
+  (let* ((package (find-package '#:swank/stepper-tests))
+         (definition (handler-bind ((warning #'muffle-warning))
+                       (swank/stepper:instrument-source
+                        "(defun keeps-demo (x) (loop repeat 2 do (note x)))"
+                        :package package))))
+    (flet ((kinds ()
+             (let ((frontend (make-instance
+                              'scripted-frontend
+                              :commands (make-list 30 :initial-element :into))))
+               (let ((*effects* '()))
+                 (swank/stepper:step-form '(keeps-demo 7) :frontend frontend))
+               (remove-duplicates
+                (mapcar #'swank/stepper:node-kind
+                        (remove nil (visited-nodes frontend)))))))
+      (check "the variable inside the macro call is a step point"
+             t
+             (and (member :variable (kinds)) t))
+      (setf (swank/stepper:layer-visible
+             (second (swank/stepper:definition-layers definition)))
+            t)
+      (check "and still is once the expansion is on screen"
+             t
+             (and (member :variable (kinds)) t))
+      (check "where it borrows the place of the form that holds it"
+             "(NOTE X)"
+             (let ((node (find :variable
+                               (coerce (swank/stepper:definition-nodes
+                                        definition)
+                                       'list)
+                               :key #'swank/stepper:node-kind)))
+               (swank/stepper:node-display-text node))))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
+(defun test-macro-stops-on-both-sides ()
+  "A macro call stops before as well as after."
+  (let ((package (find-package '#:swank/stepper-tests)))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:instrument-source
+       "(defun both-demo (n) (corpus-macro n))" :package package))
+    (let ((frontend (make-instance
+                     'scripted-frontend
+                     :commands (make-list 20 :initial-element :into))))
+      (swank/stepper:step-form '(both-demo 3) :frontend frontend)
+      (check "the macro call is stopped at twice"
+             2
+             (count "(corpus-macro n)" (visited frontend) :test #'equal))
+      ;; Before it runs there is nothing to show; after, its value.
+      (check "with nothing to show the first time and a value the second"
+             '((t . nil) (nil . ((:expanded 3))))
+             (let ((node-and-stop (mapcar #'cons
+                                          (reverse (visited frontend))
+                                          (reverse (stops frontend)))))
+               (mapcar #'cdr
+                       (remove "(corpus-macro n)" node-and-stop
+                               :key #'car :test-not #'equal)))))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
 (defun test-here-inject-and-trace ()
   "Running to one form, replacing a value, and tracing instead of stopping."
   (let ((package (find-package '#:swank/stepper-tests)))
@@ -943,6 +1021,8 @@ real code uses -- named-readtables, cl-interpol, and the like."
     (test-result-stop)
     (test-arming)
     (test-locals)
+    (test-expansion-keeps-step-points)
+    (test-macro-stops-on-both-sides)
     (test-here-inject-and-trace)
     (test-redefinition)
     (test-tty)

@@ -96,6 +96,8 @@
    ;; Called by instrumented code
    #:%step
    #:%step-value
+   #:%step-macro
+   #:*before-p*
    #:%step-result
    #:%frame
    #:*value*))
@@ -136,7 +138,10 @@
   (layer nil)
   ;; The form this node was made from.  Only interesting for expansions,
   ;; where the printer has to be told which objects to locate.
-  (object nil))
+  (object nil)
+  ;; The smallest form around this one that the printer *could* place in
+  ;; the layer, for a node it could not.  See NODE-DISPLAY-RANGE.
+  (host nil))
 
 (defun print-node (node stream)
   (print-unreadable-object (node stream :type t)
@@ -385,34 +390,40 @@ A node of a macro expansion has a place in the expansion's text, and --
 if the macro passed the form on rather than building it -- a place in
 the definition the user wrote.  Which one counts depends on which text
 is on screen."
-  (let ((layer (node-layer node)))
-    (if (and layer (layer-visible layer))
-        (and (node-start node) t)
-        (and (node-source-start node) t))))
+  (multiple-value-bind (start end) (node-display-range node)
+    (and start end t)))
 
 (defun node-display-range (node)
   "Where NODE is, in the text that is on screen for it.
 The expansion's own coordinates while the expansion is showing, the
-definition's while it is not."
+definition's while it is not.
+
+The tracking printer can only mark conses, so a variable the user wrote
+inside a macro call has no place of its own in the printed expansion.
+Showing the expansion must not make it stop being a step point -- asking
+to see more should not show less -- so it borrows the place of the
+smallest form around it that the printer did mark."
   (if (and (node-layer node) (layer-visible (node-layer node)))
-      (values (node-start node) (node-end node))
+      (let ((host (if (node-start node) node (node-host node))))
+        (if host
+            (values (node-start host) (node-end host))
+            (values nil nil)))
       (values (node-source-start node) (node-source-end node))))
 
 (defun node-display-text (node)
   "The text of NODE as it is on screen.
 
-Taken from the layer rather than from NODE-TEXT, so that it always says
-what NODE-DISPLAY-RANGE points at.  A form the user wrote that a macro
-passed into its expansion has both: NODE-TEXT is how the user wrote it,
-while the expansion on screen is the printer's rendering of it."
+Taken from the layer through NODE-DISPLAY-RANGE, so that it always says
+what that range points at.  A form the user wrote that a macro passed
+into its expansion has both: NODE-TEXT is how the user wrote it, while
+the expansion on screen is the printer's rendering of it."
   (let ((layer (node-layer node)))
     (if (and layer (layer-visible layer))
-        (let ((text (layer-text layer))
-              (start (node-start node))
-              (end (node-end node)))
-          (if (and text start end (<= 0 start end (length text)))
-              (subseq text start end)
-              (node-text node)))
+        (multiple-value-bind (start end) (node-display-range node)
+          (let ((text (layer-text layer)))
+            (if (and text start end (<= 0 start end (length text)))
+                (subseq text start end)
+                (or (node-text node) (node-source-text node)))))
         (node-source-text node))))
 
 (defun entry-armed-p (id)
@@ -421,7 +432,10 @@ while the expansion on screen is the printer's rendering of it."
     (and node (node-breakpoint node) t)))
 
 (defun stop-here-p (node)
-  (and (node-located-p node) (stop-for-mode-p node)))
+  ;; The mode test first: it is a comparison, while finding out where a
+  ;; node is can walk a layer.  Most step points a run goes past are
+  ;; ruled out by the mode.
+  (and (stop-for-mode-p node) (node-located-p node)))
 
 (defun stop-for-mode-p (node)
   (ecase *mode*
@@ -519,6 +533,38 @@ The stop comes after FORM, with the values it produced."
        (when *frontend*
          (setf ,values (%after-values ,id ,context ,values)))
        (values-list ,values))))
+
+(defvar *before-p* nil
+  "True at the one kind of stop that comes before its form.
+A macro call stops on both sides: before, because that is the only
+moment at which showing the expansion still changes what gets stepped,
+and after, for its value like any other form.")
+
+(defun %before (id context)
+  "Stop before a macro call, with nothing to show yet."
+  (when *frontend*
+    (let ((node (find-node id)))
+      (when (and node (stop-here-p node))
+        (let ((*value* nil)
+              (*before-p* t))
+          (stop-at node context)))))
+  nil)
+
+(defmacro %step-macro (id context form)
+  "Wrap FORM, a macro call the user wrote, as a step point on both sides.
+
+Only a macro call gets a stop before it.  For anything else the buffer
+already says what is about to run; for a macro call it does not, and the
+stop is the chance to expand it and step what comes out.  Afterwards the
+expansion has already run, and expanding it then is too late."
+  (let ((values (gensym "VALUES")))
+    `(progn
+       (when *frontend* (%before ,id ,context))
+       (let ((,values (let ((*form-depth* (1+ *form-depth*)))
+                        (multiple-value-list ,form))))
+         (when *frontend*
+           (setf ,values (%after-values ,id ,context ,values)))
+         (values-list ,values)))))
 
 (defun %after (id context value)
   "Stop after reading a variable, with its value to show.
