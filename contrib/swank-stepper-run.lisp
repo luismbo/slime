@@ -458,13 +458,27 @@ and depth governs again."
     (:into t)
     ;; Trace: stop everywhere, but report instead of waiting.
     (:trace t)
-    ;; Step over: anything nested inside the form we stepped over is
-    ;; deeper than it, whether or not it is in another frame.  Except
-    ;; the forms the user wrote inside a macro call, which are what
-    ;; stepping a macro call is for.
+    ;; Two axes, and they are not the same question.  Forms nest inside
+    ;; forms; frames nest inside frames; a form's subforms are evaluated
+    ;; in the frame it is in, so a frame test cannot skip them and a
+    ;; form test cannot leave a function.
+
+    ;; Next: no deeper than the form we are at, so its siblings and its
+    ;; parents stop and its innards do not.  Except the forms the user
+    ;; wrote inside a macro call, which are what stepping one is for.
     (:over (or (<= *form-depth* *stop-form-depth*)
                (user-form-in-hidden-expansion-p node)))
-    ;; Step out: back in a caller of the frame we were in.
+    ;; Up: shallower than the form we are at -- out of it altogether.
+    ;; No exception here: "leave this form" means what it says, and
+    ;; needs no view about which level we are on.
+    (:up (< *form-depth* *stop-form-depth*))
+    ;; In: the next stop in a frame deeper than this one.  If nothing
+    ;; instrumented is called, this is NEXT, so that asking to step into
+    ;; something that turns out not to be a call is not a way to lose
+    ;; the rest of the session.
+    (:in (or (> *depth* *stop-depth*)
+             (<= *form-depth* *stop-form-depth*)))
+    ;; Out: back in a caller of the frame we were in.
     (:out (< *depth* *stop-depth*))
     ;; Run to one particular form, wherever it turns up.
     (:here (eql (node-id node) *stop-node*))
@@ -482,6 +496,10 @@ replaces the one on its way out."
     (ecase name
       (:into (setf *mode* :into))
       (:next (setf *mode* :over *stop-form-depth* *form-depth*))
+      (:up (setf *mode* :up *stop-form-depth* *form-depth*))
+      (:in (setf *mode* :in
+                 *stop-depth* *depth*
+                 *stop-form-depth* *form-depth*))
       (:out (setf *mode* :out *stop-depth* *depth*))
       (:here (setf *mode* :here *stop-node* argument))
       (:trace (setf *mode* :trace))
@@ -514,6 +532,12 @@ replaces the one on its way out."
     (step-next ()
       :report "Step over the next form."
       (apply-command :next))
+    (step-up ()
+      :report "Run until this form is done."
+      (apply-command :up))
+    (step-in ()
+      :report "Step into the next function called."
+      (apply-command :in))
     (step-out ()
       :report "Step out of this function."
       (apply-command :out))
