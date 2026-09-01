@@ -183,6 +183,10 @@ not collapse the first: instrumenting again has to be told about both.")
           :source-start (node-source-start node)
           :source-end (node-source-end node)
           :kind (node-kind node)
+          ;; A macro call stops on both sides; this is the one before,
+          ;; where there is no value yet and expanding still changes
+          ;; what gets stepped.
+          :before (and swank/stepper:*before-p* t)
           :layer (let ((layer (node-layer node)))
                    (if layer (layer-id layer) 0))
           :text (or (node-display-text node) "")

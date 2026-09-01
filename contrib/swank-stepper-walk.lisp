@@ -454,7 +454,7 @@ there and which returns what its body returns."
   "Whether FORM already ends in a step point, so its value gets shown."
   (let ((tail (value-form form)))
     (and (consp tail)
-         (member (first tail) '(%step %step-value %step-result))
+         (member (first tail) '(%step %step-value %step-result %step-macro))
          t)))
 
 (defun result-step (forms last-cst)
@@ -582,17 +582,46 @@ the expansion has no source to take them from."
               for range across ranges
               ;; The layer's own coordinates.  Where the printer could
               ;; not place a node -- an atom, which it does not locate --
-              ;; the node keeps only the place the user wrote it, and
-              ;; stops only while the expansion is not on screen.
+              ;; the node has no text of its own in this layer.
               do (if range
                      (setf (node-start node) (car range)
                            (node-end node) (cdr range)
                            (node-text node) (subseq text (car range) (cdr range)))
-                     ;; It has no text of its own in this layer either.
                      (setf (node-start node) nil
                            (node-end node) nil
-                           (node-text node) nil))))
+                           (node-text node) nil)))
+        (assign-hosts nodes))
       instrumented)))
+
+(defun assign-hosts (nodes)
+  "Give each unplaceable node the smallest placed one around it.
+
+The printer marks conses, not atoms, so a variable the user wrote inside
+a macro call gets no place in the printed expansion.  It is still on
+screen -- inside the form that holds it -- and still a step point, so it
+borrows that form's place rather than dropping out of the layer while
+the expansion is showing.  Containment is judged in the source, where
+both have coordinates; NODE-DISPLAY-RANGE then reads the host's place in
+the layer."
+  (let ((placed (remove-if-not (lambda (node)
+                                 (and (node-start node)
+                                      (node-source-start node)
+                                      (node-source-end node)))
+                               nodes)))
+    (dolist (node nodes)
+      (unless (node-start node)
+        (let ((start (node-source-start node))
+              (end (node-source-end node))
+              (best nil))
+          (when (and start end)
+            (dolist (other placed)
+              (when (and (<= (node-source-start other) start)
+                         (<= end (node-source-end other))
+                         (or (null best)
+                             (< (- (node-end other) (node-start other))
+                                (- (node-end best) (node-start best)))))
+                (setf best other)))
+            (setf (node-host node) best)))))))
 
 (defun walk-macro-call (source elements env)
   "A macro call the walker has no rule for.
@@ -625,10 +654,10 @@ showing."
                 ;; The call is the step point; the expansion is what it
                 ;; runs.  WRAP is not used here because the node has to
                 ;; exist before the expansion can point back at it.
-                (values `(%step ,(node-id call-node) ,*context-var*
-                                ,(walk-expansion expansion env call-node
-                                                 (call-path source)
-                                                 (requested-p source)))
+                (values `(%step-macro ,(node-id call-node) ,*context-var*
+                                      ,(walk-expansion expansion env call-node
+                                                       (call-path source)
+                                                       (requested-p source)))
                         :no-wrap)))))))
 
 (defvar *special-walkers* (make-hash-table :test #'eq))
