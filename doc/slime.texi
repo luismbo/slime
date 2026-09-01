@@ -3302,7 +3302,16 @@ subform -- that is what finishes first -- and stepping works outwards,
 each form reporting what it gave back.  Stepping through a definition
 ends on the form that produced its value, so nothing finishes unseen.
 
-A macro call is the exception, and stops on both sides.  Before it runs
+Stepping over a form skips what is nested inside it, with one exception:
+the forms you wrote inside a macro call whose expansion is not on
+screen.  The nesting that puts @code{(print x)} five forms deep inside a
+@code{loop} belongs to the expansion, which you cannot see, and stepping
+over the @code{loop} was not a request to skip the one form in it you
+wrote.  Show the expansion and its nesting is real again, so stepping
+over skips the whole of it.
+
+A macro call is the exception to the other rule, and stops on both
+sides.  Before it runs
 is the only moment at which showing its expansion still changes what
 gets stepped -- afterwards the expansion has already run -- so that stop
 is your chance to press @kbd{m} and step through what comes out.  For

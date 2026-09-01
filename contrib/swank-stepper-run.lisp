@@ -431,6 +431,22 @@ the expansion on screen is the printer's rendering of it."
   (let ((node (and *frontend* (find-node id))))
     (and node (node-breakpoint node) t)))
 
+(defun user-form-in-hidden-expansion-p (node)
+  "Whether NODE is a form the user wrote inside an expansion not on screen.
+
+Such a form is nested deep inside the expansion -- (PRINT X) in a LOOP
+sits under a BLOCK, a LET and a TAGBODY -- but none of that nesting is
+on screen, and stepping over the LOOP was not a request to skip the one
+form in it the user actually wrote.  Depth cannot tell the two apart;
+whose form it is can.  Once the expansion is shown its nesting is real,
+and depth governs again."
+  (let ((layer (node-layer node)))
+    (and layer
+         (plusp (layer-id layer))
+         (not (layer-visible layer))
+         (node-source-start node)
+         t)))
+
 (defun stop-here-p (node)
   ;; The mode test first: it is a comparison, while finding out where a
   ;; node is can walk a layer.  Most step points a run goes past are
@@ -443,8 +459,11 @@ the expansion on screen is the printer's rendering of it."
     ;; Trace: stop everywhere, but report instead of waiting.
     (:trace t)
     ;; Step over: anything nested inside the form we stepped over is
-    ;; deeper than it, whether or not it is in another frame.
-    (:over (<= *form-depth* *stop-form-depth*))
+    ;; deeper than it, whether or not it is in another frame.  Except
+    ;; the forms the user wrote inside a macro call, which are what
+    ;; stepping a macro call is for.
+    (:over (or (<= *form-depth* *stop-form-depth*)
+               (user-form-in-hidden-expansion-p node)))
     ;; Step out: back in a caller of the frame we were in.
     (:out (< *depth* *stop-depth*))
     ;; Run to one particular form, wherever it turns up.

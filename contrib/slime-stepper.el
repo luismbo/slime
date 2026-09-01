@@ -802,11 +802,6 @@ the round trip takes, which reads as a flicker on every keystroke."
 (defun slime-stepper--echo (hit)
   (let* ((locals (cl-getf hit :locals))
          (value (cl-getf hit :value))
-         ;; The stop before a macro call, which is the moment to expand
-         ;; it: afterwards the expansion has already run.
-         (before (and (cl-getf hit :before)
-                      (substitute-command-keys
-                       "about to expand -- \\[slime-stepper-expand-macro] to see inside")))
          (parts (delq nil
                       (list (when slime-stepper-display-locals
                               (slime-stepper--format-locals locals))
@@ -815,8 +810,7 @@ the round trip takes, which reads as a flicker on every keystroke."
                             ;; The value is beside the form already
                             ;; unless overlays are off.
                             (when (and value (not slime-stepper-use-overlays))
-                              (concat "=> " value))
-                            before))))
+                              (concat "=> " value))))))
     (if parts
         (message "%s" (mapconcat #'identity parts "\n"))
       (message "%s" (if value (concat "=> " value) "")))))

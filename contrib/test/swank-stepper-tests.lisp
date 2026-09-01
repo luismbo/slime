@@ -874,6 +874,40 @@ and being shown less."
     (handler-bind ((warning #'muffle-warning))
       (swank/stepper:uninstrument-all))))
 
+(defun test-stepping-over-a-macro-call ()
+  "Stepping over a macro call keeps the forms the user wrote inside it.
+
+The nesting that puts (PRINT X) five forms deep belongs to LOOP's
+expansion, which is not on screen.  Stepping over the LOOP was not a
+request to skip the one form in it the user wrote."
+  (let ((package (find-package '#:swank/stepper-tests)))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:instrument-source
+       "(defun over-demo (x) (loop repeat 2 do (note x)) (note :done))"
+       :package package))
+    (let ((*effects* '()))
+      (check "stepping over the macro call still stops at them"
+             '("(loop repeat 2 do (note x))"
+               "x" "(note x)" "x" "(note x)"
+               "(loop repeat 2 do (note x))"
+               "(note :done)")
+             (trace-of '(over-demo 7)
+                       :next :next :next :next :next :next :next)))
+    ;; And once the expansion is on screen its nesting is real again,
+    ;; so stepping over does skip it.
+    (let ((definition (swank/stepper:find-definition 'over-demo))
+          (*effects* '()))
+      (setf (swank/stepper:layer-visible
+             (second (swank/stepper:definition-layers definition)))
+            t)
+      (check "but once it is shown, stepping over skips the whole of it"
+             '("(loop repeat 2 do (note x))"
+               "(loop repeat 2 do (note x))"
+               "(note :done)")
+             (trace-of '(over-demo 7) :next :next :next)))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
 (defun test-macro-stops-on-both-sides ()
   "A macro call stops before as well as after."
   (let ((package (find-package '#:swank/stepper-tests)))
@@ -1023,6 +1057,7 @@ and being shown less."
     (test-locals)
     (test-expansion-keeps-step-points)
     (test-macro-stops-on-both-sides)
+    (test-stepping-over-a-macro-call)
     (test-here-inject-and-trace)
     (test-redefinition)
     (test-tty)
