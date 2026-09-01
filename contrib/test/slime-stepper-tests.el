@@ -658,6 +658,50 @@ into a test."
       (slime-check "and the rest of the computation used it"
         (equal 43 result)))))
 
+(def-slime-test (slime-stepper-prompt)
+    ()
+    "The keys above the definition: coloured, and steady between stops."
+  '(())
+  (slime-check-top-level)
+  (slime-check "every key is coloured where it occurs in its word"
+    (let ((prompt (slime-stepper--prompt)))
+      (cl-every
+       (lambda (entry)
+         (let* ((word (cdr entry))
+                (at (cl-search word prompt))
+                (in (cl-position (car entry) word)))
+           (and at in
+                (eq 'slime-stepper-prompt-face
+                    (get-text-property (+ at in) 'face prompt)))))
+       slime-stepper-prompt-commands)))
+  (slime-check "and the rest of the line carries a face of its own"
+    ;; Or it would inherit the face of the code it sits above.
+    (let ((prompt (slime-stepper--prompt)))
+      (cl-loop for i below (length prompt)
+               always (get-text-property i 'face prompt))))
+  (slime-stepper-tests--with-instrumented
+    (slime-eval-async '(cl:funcall (cl:read-from-string "stepper-test-fib") 3))
+    (slime-stepper-tests--wait-for-hit)
+    (let ((overlay slime-stepper--prompt-overlay))
+      (slime-check "the keys are listed above the definition"
+        (and (overlayp overlay) (overlay-buffer overlay)))
+      (slime-stepper-step)
+      ;; The command has gone but the answer has not come back.  Taking
+      ;; the line down here and putting it back at the next stop is what
+      ;; reads as a flicker.
+      (slime-check "and stay put while the next stop is on its way"
+        (and (eq overlay slime-stepper--prompt-overlay)
+             (overlay-buffer overlay)))
+      (slime-stepper-tests--wait-for-hit)
+      (slime-check "the next stop moves that same overlay"
+        (and (eq overlay slime-stepper--prompt-overlay)
+             (overlay-buffer overlay)))
+      (slime-stepper-finish)
+      (slime-sync-to-top-level 10)
+      (slime-check "and the end of the session takes it away"
+        (not (and (overlayp slime-stepper--prompt-overlay)
+                  (overlay-buffer slime-stepper--prompt-overlay)))))))
+
 (provide 'slime-stepper-tests)
 
 ;;; slime-stepper-tests.el ends here

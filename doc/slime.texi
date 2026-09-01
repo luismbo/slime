@@ -3310,8 +3310,17 @@ through it.  Expand it before it runs, which is the usual order anyway.
 
 The form is highlighted, with an arrow in the fringe, and the value
 appears at the end of the line.  The stepper's keys are listed above the
-definition.  Both can be turned off or moved to the minibuffer with
+definition, each key coloured where it occurs in the word standing for
+it, so the line reads as words rather than as a table of bindings.  What
+the line lists is @code{slime-stepper-prompt-commands}; it is worth
+keeping to one line, and @kbd{?} has the rest.  Both the value and the
+line of keys can be turned off or moved to the minibuffer with
 @code{slime-stepper-use-overlays} and @code{slime-stepper-prompt}.
+
+The marks stay where they are between one stop and the next, and move
+when the next stop arrives.  Taking them down as soon as a key is
+pressed would leave the buffer bare for as long as the round trip takes,
+which reads as a flicker on every keystroke.
 
 An instrumented definition is marked by a box around its name, rather
 than by underlining the whole of it: it is a definition you are reading,

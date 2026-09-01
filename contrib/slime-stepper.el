@@ -685,45 +685,64 @@ happen."
 (defvar slime-stepper--prompt-overlay nil
   "Overlay listing the stepper's keys above the definition.")
 
-(defvar slime-stepper--prompt-commands
-  '((?\s . "step") (?n . "next") (?o . "out") (?c . "continue")
-    (?e . "eval") (?p . "inspect") (?l . "locals") (?m . "expand")
-    (?f . "finish") (?q . "quit"))
+(defcustom slime-stepper-prompt-commands
+  '((?s . "step") (?n . "next") (?o . "out") (?h . "here")
+    (?c . "continue") (?e . "eval") (?j . "inject") (?p . "inspect")
+    (?l . "locals") (?m . "macroexpand") (?f . "finish") (?q . "quit"))
   "The commands the prompt lists, in the order it lists them.
-Each is a key and the word standing for it; the key is underlined in
-that word where it occurs, as CIDER does it, so the list reads as words
-rather than as a table of bindings.")
+
+Each is a key and the word standing for it, and the key is coloured
+where it occurs in that word, so the list reads as words rather than as
+a table of bindings.  A word that does not contain its own key is listed
+without anything coloured, which tells the reader nothing -- pick a word
+that has the letter in it.
+
+Not every command is here.  The list sits above the definition and is
+worth keeping to one line; \\[slime-stepper-help] has the rest."
+  :type '(alist :key-type character :value-type (string :tag "word"))
+  :group 'slime-stepper)
 
 (defun slime-stepper--prompt ()
-  "The keys, as one line of text."
+  "The keys, as one line of text, each key coloured in its word.
+
+The whole line is given the `default\=' face first, because an overlay
+string with no face of its own inherits the face of the text it sits
+against -- here, the code below it.  The key\='s own face goes on after
+that, one character at a time, so it wins where it applies.  Doing it
+the other way round, which is the obvious way, paints over every key."
   (mapconcat
    (lambda (entry)
      (let* ((key (car entry))
-            (word (copy-sequence (cdr entry)))
+            (word (propertize (copy-sequence (cdr entry)) 'face 'default))
             (at (cl-position key word)))
        (when at
          (put-text-property at (1+ at) 'face 'slime-stepper-prompt-face word))
        word))
-   slime-stepper--prompt-commands " "))
+   slime-stepper-prompt-commands (propertize " " 'face 'default)))
 
 (defun slime-stepper--show-prompt (definition)
-  "Put the keys above DEFINITION, where the eye is."
-  (slime-stepper--clear-prompt)
-  (when (memq slime-stepper-prompt '(t overlay))
+  "Put the keys above DEFINITION, where the eye is.
+
+The overlay is moved rather than replaced.  Deleting it between one stop
+and the next and making a new one leaves the line empty for as long as
+the round trip takes, which reads as a flicker on every keystroke."
+  (if (not (memq slime-stepper-prompt '(t overlay)))
+      (slime-stepper--clear-prompt)
     (let* ((overlay (slime-stepper-definition-overlay definition))
            (start (and (overlayp overlay) (overlay-start overlay))))
       (when start
         (with-current-buffer (overlay-buffer overlay)
-          (setq slime-stepper--prompt-overlay
-                (make-overlay (save-excursion (goto-char start)
-                                              (line-beginning-position))
-                              start))
+          (let ((line (save-excursion (goto-char start)
+                                      (line-beginning-position))))
+            (if (and (overlayp slime-stepper--prompt-overlay)
+                     (overlay-buffer slime-stepper--prompt-overlay))
+                (move-overlay slime-stepper--prompt-overlay line start
+                              (current-buffer))
+              (setq slime-stepper--prompt-overlay
+                    (make-overlay line start))))
           (overlay-put slime-stepper--prompt-overlay 'before-string
-                       ;; `default', or the prompt inherits the face of
-                       ;; the code it sits above.
-                       (concat (propertize (slime-stepper--prompt)
-                                           'face 'default)
-                               "\n")))))))
+                       (concat (slime-stepper--prompt)
+                               (propertize "\n" 'face 'default))))))))
 
 (defun slime-stepper--clear-prompt ()
   (when (overlayp slime-stepper--prompt-overlay)
@@ -820,17 +839,29 @@ rest of the buffer is none of the stepper's business."
                                     '(read-only nil))))))))
 
 (defun slime-stepper--unhighlight ()
-  "Take the highlight down, but stay in charge of the buffer.
+  "Forget where we were stopped, but stay in charge of the buffer.
 Between one stop and the next the stepper is still running: its keys
-have to keep working, and the definition stays held still."
+have to keep working, and the definition stays held still.
+
+The marks are deliberately left where they are.  Taking them down here
+and putting them back at the next stop leaves the buffer bare for as
+long as the round trip takes, which reads as a flicker on every
+keystroke; the next stop moves them, and the end of the session takes
+them away.  Until then, showing where the stepper last was is better
+than showing nothing.  CIDER arrives at the same rule from the other
+direction, removing its overlays only after redisplaying the new ones."
+  (setq slime-stepper--hit nil))
+
+(defun slime-stepper--clear-marks ()
+  "Take down everything the stepper drew."
   (slime-stepper--clear-value)
   (slime-stepper--clear-prompt)
   (when (overlayp slime-stepper--overlay)
-    (delete-overlay slime-stepper--overlay))
-  (setq slime-stepper--hit nil))
+    (delete-overlay slime-stepper--overlay)))
 
 (defun slime-stepper--hide ()
   "Hand the buffer back: the call being stepped is over."
+  (slime-stepper--clear-marks)
   (slime-stepper--unhighlight)
   (slime-stepper--unprotect)
   (dolist (buffer (buffer-list))
