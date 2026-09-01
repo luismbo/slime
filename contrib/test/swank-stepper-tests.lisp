@@ -933,6 +933,45 @@ request to skip the one form in it the user wrote."
     (handler-bind ((warning #'muffle-warning))
       (swank/stepper:uninstrument-all))))
 
+(defun test-two-axes ()
+  "Forms nest inside forms, frames inside frames, and the pairs differ.
+
+NEXT and UP move by form, IN and OUT by frame.  A form's subforms are
+evaluated in the frame the form is in, so a frame test cannot skip them;
+a function's body is a whole nest of forms, so a form test cannot leave
+it.  Neither pair can do the other's job."
+  (let ((package (find-package '#:swank/stepper-tests)))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:instrument-source
+       "(defun axes-inner (k) (* k 10))" :package package)
+      (swank/stepper:instrument-source
+       "(defun axes-outer (x) (list (axes-inner (+ x 1)) x))"
+       :package package))
+    (check "stepping goes everywhere, innermost first"
+           '("x" "(+ x 1)" "k" "(* k 10)" "(axes-inner (+ x 1))" "x"
+             "(list (axes-inner (+ x 1)) x)")
+           (trace-of '(axes-outer 3)
+                     :into :into :into :into :into :into :into))
+    ;; The same stop, the same key press apart, and the two axes part
+    ;; company: UP goes out one form and is still inside AXES-INNER,
+    ;; OUT leaves the function altogether.
+    (check "up goes out of the form, and no further"
+           '("x" "(+ x 1)" "k" "(* k 10)")
+           (trace-of '(axes-outer 3) :into :into :up :off))
+    (check "out goes out of the frame, which no form test could"
+           '("x" "(+ x 1)" "k" "(axes-inner (+ x 1))")
+           (trace-of '(axes-outer 3) :into :into :out :off))
+    (check "in stops in the frame the call enters"
+           '("x" "(+ x 1)" "k")
+           (trace-of '(axes-outer 3) :into :in :off))
+    (check "and falls back to next when nothing instrumented is called"
+           ;; Nothing is called between X and (+ X 1), so :IN behaves as
+           ;; :NEXT rather than running the session out.
+           '("x" "(+ x 1)")
+           (trace-of '(axes-outer 3) :in :off))
+    (handler-bind ((warning #'muffle-warning))
+      (swank/stepper:uninstrument-all))))
+
 (defun test-here-inject-and-trace ()
   "Running to one form, replacing a value, and tracing instead of stopping."
   (let ((package (find-package '#:swank/stepper-tests)))
@@ -1058,6 +1097,7 @@ request to skip the one form in it the user wrote."
     (test-expansion-keeps-step-points)
     (test-macro-stops-on-both-sides)
     (test-stepping-over-a-macro-call)
+    (test-two-axes)
     (test-here-inject-and-trace)
     (test-redefinition)
     (test-tty)

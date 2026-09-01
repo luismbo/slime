@@ -3280,6 +3280,15 @@ Step into the current form.
 @kbditem{n, slime-stepper-next}
 Step over the current form, without stopping inside it.
 
+@kbditem{u, slime-stepper-up}
+Run until the form you are in is done, and stop after it.  Where
+@kbd{n} stays at this level, @kbd{u} leaves it.
+
+@kbditem{i, slime-stepper-in}
+Run until the next instrumented function is entered.  If nothing
+instrumented is called, this does what @kbd{n} does, rather than losing
+the rest of the session to a call that never came.
+
 @kbditem{o, slime-stepper-out}
 Run until the current function returns.
 
@@ -3301,6 +3310,18 @@ the screen.  So the first stop in a definition is its innermost first
 subform -- that is what finishes first -- and stepping works outwards,
 each form reporting what it gave back.  Stepping through a definition
 ends on the form that produced its value, so nothing finishes unseen.
+
+There are two ways to be inside something, and a key for each direction
+of both.  Forms nest inside forms: @kbd{n} stays at the level of the
+form you are on and @kbd{u} leaves it.  Frames nest inside frames:
+@kbd{i} steps into the next function called and @kbd{o} leaves the one
+you are in.  Neither pair can do the other\='s work -- a form\='s subforms
+are evaluated in the same frame the form is, so no frame test can skip
+them, and a function\='s body is a whole nest of forms, so no form test
+can leave it.  There is no fourth key for stepping @emph{down} into a
+form, because every stop is after its form: by the time you are told
+about a form it has already run, and @kbd{SPC} takes you to the next
+stop, which is as deep as evaluation itself goes.
 
 Stepping over a form skips what is nested inside it, with one exception:
 the forms you wrote inside a macro call whose expansion is not on
