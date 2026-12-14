@@ -3133,6 +3133,97 @@ Toggle exclusion of swank functions from the report.
 
 @end table
 
+@subsection Call tree, flame graph and sandwich views
+
+These views work from every sampled stack, rather than from the call
+graph above, and mimic the Firefox Profiler and speedscope.  They
+share their state: a thread selection, transform or filter made in one
+applies to all of them.  Called from outside the views, or with a
+prefix argument, they fetch the latest profile from Lisp.
+
+@table @kbd
+@cmditem{slime-sprof-call-tree}
+Show the call tree: for each function, the samples with it on the
+stack (running time) and the samples where it was running (self
+time), nested under its callers.  The heaviest path is expanded.
+
+@cmditem{slime-sprof-flame-graph}
+Show a flame graph.  This needs the @code{flamegraph} package, from
+NonGNU ELPA, which itself needs Emacs 30.1 or later.
+
+@cmditem{slime-sprof-sandwich}
+Show a table of functions, with their self and total samples.
+Selecting a function shows its callers above its callees, all its
+calls merged, as flame graphs if the @code{flamegraph} package is
+available (see @code{slime-sprof-use-flamegraph}) and as trees
+otherwise.
+@end table
+
+The following keys are defined in every view.  In flame graphs, the
+transforms are under the @kbd{x} prefix, as their own keys are taken
+by @code{flamegraph-mode}.
+
+@table @kbd
+@item 1, 2, 3
+Switch to the call tree, flame graph or sandwich view.
+@kbditem{/, slime-sprof-filter}
+Show only the samples whose stack has a function matching a string
+(comma-separated alternatives, case-insensitive).
+@kbditem{s, slime-sprof-search}
+Highlight matching functions: the call tree expands to show them, the
+flame graph greys out other frames and the function table lists only
+them.
+@kbditem{T, slime-sprof-select-thread}
+Show the samples of one thread, or of all of them.
+@kbditem{H, slime-sprof-toggle-swank-frames}
+Hide or show the frames of Swank functions.
+@kbditem{S, slime-sprof-sandwich-function}
+Show the callers and callees of the function at point.
+@item M-., v
+@itemx M-x slime-sprof-view-source
+@findex slime-sprof-view-source
+View the function's source.
+@kbditem{D, slime-sprof-disassemble}
+Disassemble the function.
+@kbditem{w, slime-sprof-copy-function-name}
+Copy the function's name.
+@kbditem{G, slime-sprof-reload}
+Fetch the latest profile from Lisp.
+@end table
+
+Transforms rewrite the sampled stacks, and pile up, as in the Firefox
+Profiler, whose keys they use; the header line lists them.
+
+@table @kbd
+@kbditem{F, slime-sprof-focus-subtree}
+Focus on the call node at point: show only what it calls.
+@kbditem{f, slime-sprof-focus-function}
+Focus on the function at point, merging all its calls.
+@kbditem{m, slime-sprof-merge-function}
+Merge the function into its callers, removing it from every stack.
+@kbditem{M, slime-sprof-merge-call-node}
+Merge just the call node at point into its caller.
+@kbditem{d, slime-sprof-drop-function}
+Drop the samples with the function on their stack.
+@kbditem{c, slime-sprof-collapse-function-subtree}
+Charge whatever the function calls to the function itself.
+@kbditem{r, slime-sprof-collapse-recursion}
+Collapse recursive calls of the function, even through other functions.
+@kbditem{R, slime-sprof-collapse-direct-recursion}
+Collapse direct recursive calls of the function.
+@kbditem{C, slime-sprof-collapse-package}
+Collapse consecutive frames from the function's package into one.
+@kbditem{DEL, slime-sprof-pop-transform}
+Undo the last transform; with a prefix argument, all of them.
+@end table
+
+In the call tree, @kbd{TAB} or @kbd{RET} expands or collapses a node,
+@kbd{*} expands its whole subtree, @kbd{left} and @kbd{right} collapse
+and expand or move to the caller and first callee, @kbd{i} inverts the
+tree, and @kbd{M-n} and @kbd{M-p} move between search matches.  In the
+function table, @kbd{RET} selects a function and @kbd{o} changes the
+sort column.
+
 @node xterm-color
 @section xterm-color
 With a suitably configured Emacs, which is compiled into @code{(>
