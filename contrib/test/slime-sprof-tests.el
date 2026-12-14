@@ -356,6 +356,44 @@ and map their frames back to the profile's functions."
                                   (buffer-string))))
       (kill-buffer buffer))))
 
+(define-slime-ert-test sprof-tree-cycle-global ()
+  "S-TAB cycles the tree: collapsed, hot paths, all, and back."
+  (let ((slime-sprof--state (slime-sprof--make-state
+                             (slime-sprof-tests--profile) nil))
+        (buffer (get-buffer-create " *slime-sprof-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (slime-sprof-tree-mode)
+          (setq slime-sprof--view 'tree)
+          (slime-sprof--tree-refresh)
+          (cl-flet ((cycle ()
+                      (let ((this-command 'slime-sprof-tree-cycle-global))
+                        (slime-sprof-tree-cycle-global)
+                        (setq last-command this-command)))
+                    (lines () (1- (count-lines (point-min) (point-max)))))
+            ;; Point is at the end of the heaviest path, MAIN A B A B.
+            (should (equal (slime-sprof--tree-key-at-point) '(2 1 2 1 0)))
+            (setq last-command nil)
+            (cycle)
+            (should (equal slime-sprof--tree-cycle 'collapsed))
+            (should (= (lines) 1))
+            (should (equal (slime-sprof--tree-key-at-point) '(0)))
+            (cycle)
+            (should (equal slime-sprof--tree-cycle 'hot))
+            (cycle)
+            (should (equal slime-sprof--tree-cycle 'all))
+            ;; MAIN A B A B is the deepest node.
+            (should (gethash '(1 2 1 0) slime-sprof--expanded))
+            (should (= (lines) 8))
+            (cycle)
+            (should (equal slime-sprof--tree-cycle 'collapsed))
+            ;; Another command in between starts over.
+            (cycle)
+            (setq last-command 'next-line)
+            (cycle)
+            (should (equal slime-sprof--tree-cycle 'collapsed))))
+      (kill-buffer buffer))))
+
 (define-slime-ert-test sprof-downcase-names ()
   "Names are downcased on request, but not strings, |symbols| or C names."
   (should (equal (slime-sprof--downcase-name

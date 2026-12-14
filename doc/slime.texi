@@ -3254,7 +3254,10 @@ graph top-down (outermost frame on top, as the Firefox Profiler does) or
 bottom-up (as classic flame graphs do).
 
 In the call tree, @kbd{TAB} or @kbd{RET} expands or collapses a node,
-@kbd{*} expands its whole subtree, @kbd{left} and @kbd{right} collapse
+@kbd{*} expands its whole subtree, @kbd{S-TAB} cycles the whole tree
+as in Org mode (collapsed to the top-level nodes, then the hot paths:
+every node with a callee that has 1% of the samples or more, then
+expanded all), @kbd{left} and @kbd{right} collapse
 and expand or move to the caller and first callee, @kbd{i} inverts the
 tree, and @kbd{M-n} and @kbd{M-p} move between search matches.  Rather
 than scroll horizontally, which would hide the numbers, a deep tree is

@@ -1471,6 +1471,7 @@ its functions are not in a Lisp")))
             :if slime-sprof--menu-tree-p
             ("TAB" "expand or collapse" slime-sprof-tree-toggle)
             ("*" "expand all below" slime-sprof-tree-expand-all)
+            ("<backtab>" "collapse/hot paths/all" slime-sprof-tree-cycle-global)
             ("i" slime-sprof-tree-toggle-inverted
              :description
              (lambda () (if (slime-sprof--menu-inverted-p)
@@ -1680,6 +1681,8 @@ Lines of nodes shallower than the shift begin with `‹'.")
     (define-key map (kbd "RET") 'slime-sprof-tree-toggle)
     (define-key map [mouse-2] 'slime-sprof-tree-mouse-toggle)
     (define-key map "*" 'slime-sprof-tree-expand-all)
+    (define-key map [backtab] 'slime-sprof-tree-cycle-global)
+    (define-key map (kbd "S-TAB") 'slime-sprof-tree-cycle-global)
     (define-key map "+" 'slime-sprof-tree-expand)
     (define-key map "-" 'slime-sprof-tree-collapse)
     (define-key map [right] 'slime-sprof-tree-expand-or-next)
@@ -1977,24 +1980,84 @@ buffer.  See `slime-sprof--tree-shift'."
   (interactive)
   (slime-sprof--tree-set-expanded nil))
 
+(defconst slime-sprof--expand-limit 10000
+  "Most nodes that expanding a whole tree or subtree expands.")
+
+(defun slime-sprof--tree-expand-below (items &optional limit)
+  "Expand the nodes of ITEMS, (NODE . KEY) pairs, and their descendants.
+With LIMIT, a sample count, expand only nodes with a child that has at
+least LIMIT samples.  Expand at most `slime-sprof--expand-limit' nodes,
+saying so if there were more."
+  (let ((todo items) (count 0))
+    (while (and todo (< count slime-sprof--expand-limit))
+      (let* ((item (pop todo)) (node (car item)) (key (cdr item))
+             (children (slime-sprof-node-children node)))
+        (when (and children
+                   (or (null limit)
+                       (cl-some (lambda (child)
+                                  (>= (slime-sprof-node-total child) limit))
+                                children)))
+          (setq count (1+ count))
+          (puthash key t slime-sprof--expanded)
+          (dolist (child children)
+            (push (cons child (cons (slime-sprof-node-func child) key))
+                  todo)))))
+    (when todo
+      (message "Expanded the first %d nodes" count))))
+
 (defun slime-sprof-tree-expand-all ()
   "Expand the node at point and all its descendants."
   (interactive)
-  (let ((node (slime-sprof--tree-node-at-point))
-        (count 0))
+  (let ((node (slime-sprof--tree-node-at-point)))
     (when node
-      (let ((todo (list (cons node (slime-sprof--tree-key-at-point)))))
-        (while (and todo (< count 10000))
-          (let* ((item (pop todo)) (node (car item)) (key (cdr item)))
-            (when (slime-sprof-node-children node)
-              (setq count (1+ count))
-              (puthash key t slime-sprof--expanded)
-              (dolist (child (slime-sprof-node-children node))
-                (push (cons child (cons (slime-sprof-node-func child) key))
-                      todo))))))
-      (when (>= count 10000)
-        (message "Expanded the first 10000 nodes"))
+      (slime-sprof--tree-expand-below
+       (list (cons node (slime-sprof--tree-key-at-point))))
       (slime-sprof--tree-render))))
+
+(defvar-local slime-sprof--tree-cycle nil
+  "The tree's state after the last \\[slime-sprof-tree-cycle-global].
+One of `collapsed', `hot' or `all'.")
+
+(defun slime-sprof-tree-cycle-global ()
+  "Cycle the whole tree's visibility, as \\`S-TAB' does in Org mode.
+Collapse it to the top-level nodes; then show its hot paths, expanding
+every node with a child that has at least 1% of the samples; then
+expand all of it.  Point stays on its node, or else moves to the
+nearest of its callers still shown."
+  (interactive)
+  (let* ((key (slime-sprof--tree-key-at-point))
+         (state (if (eq last-command this-command)
+                    (pcase slime-sprof--tree-cycle
+                      (`collapsed 'hot)
+                      (`hot 'all)
+                      (_ 'collapsed))
+                  'collapsed))
+         (root slime-sprof--root)
+         (top (mapcar (lambda (child)
+                        (cons child (list (slime-sprof-node-func child))))
+                      (slime-sprof-node-children root))))
+    (clrhash slime-sprof--expanded)
+    (pcase state
+      (`hot (slime-sprof--tree-expand-below
+             top (* 0.01 (slime-sprof-node-total root))))
+      (`all (slime-sprof--tree-expand-below top)))
+    (setq slime-sprof--tree-cycle state)
+    ;; Move to the node at point or its nearest shown caller.
+    (when key
+      (let ((shown key))
+        (let ((ancestor (cdr key)))
+          (while ancestor
+            (unless (gethash ancestor slime-sprof--expanded)
+              (setq shown ancestor))
+            (setq ancestor (cdr ancestor))))
+        (slime-sprof--tree-render)
+        (slime-sprof--tree-goto-key shown)))
+    (unless key
+      (slime-sprof--tree-render))
+    (message "%s" (pcase state
+                    (`collapsed "Collapsed")
+                    (`hot "Hot paths (callees with 1% or more)")
+                    (`all "Expanded all")))))
 
 (defun slime-sprof-tree-parent ()
   "Move to the caller of the node at point."
@@ -2691,6 +2754,7 @@ Lisp first."
      :visible (derived-mode-p 'slime-sprof-tree-mode)
      ["Expand or collapse" slime-sprof-tree-toggle]
      ["Expand all below" slime-sprof-tree-expand-all]
+     ["Collapse, hot paths, expand all" slime-sprof-tree-cycle-global]
      ["Go to caller" slime-sprof-tree-parent]
      ["Inverted" slime-sprof-tree-toggle-inverted
       :style toggle
