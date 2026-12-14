@@ -153,8 +153,18 @@
               (find-source-location function))))
         `(:error "No source location available"))))
 
+(defun record-timing-supported-p ()
+  "Whether sb-sprof can record when samples are taken, which
+swank-fancy-sprof uses."
+  (member (find-symbol "RECORD-TIMING" :sb-sprof)
+          (sb-kernel:%fun-lambda-list #'sb-sprof:start-profiling)
+          :key (lambda (parameter)
+                 (if (consp parameter) (first parameter) parameter))))
+
 (defslimefun swank-sprof-start (&key (mode :cpu))
-  (sb-sprof:start-profiling :mode mode))
+  (if (record-timing-supported-p)
+      (sb-sprof:start-profiling :mode mode :record-timing t)
+      (sb-sprof:start-profiling :mode mode)))
 
 (defslimefun swank-sprof-stop ()
   (sb-sprof:stop-profiling))

@@ -9,7 +9,13 @@ LISP=sbcl
 
 LOAD_PATH=-L .
 
-ELFILES := slime.el slime-autoloads.el slime-tests.el $(wildcard lib/*.el)
+# lib/slime-flamegraph.el needs Emacs 30.1 or later; older Emacsen
+# neither compile nor load it.
+EMACS_MAJOR := $(shell $(EMACS) -Q --batch --eval '(princ emacs-major-version)' 2>/dev/null)
+ELFILES := slime.el slime-autoloads.el slime-tests.el			\
+	$(filter-out lib/slime-flamegraph.el,$(wildcard lib/*.el))	\
+	$(if $(shell [ "$(EMACS_MAJOR)" -ge 30 ] 2>/dev/null && echo yes),\
+	     lib/slime-flamegraph.el)
 ELCFILES := $(ELFILES:.el=.elc)
 
 default: compile contrib-compile

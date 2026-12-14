@@ -231,6 +231,7 @@ Contributed Packages
 * Scratch Buffer::
 * SLIME Trace Dialog::
 * slime-sprof::
+* slime-fancy-sprof::
 * xterm-color:: 
 * slime-fancy::
 * Quicklisp::
@@ -2130,6 +2131,7 @@ particular packages do.
 * Scratch Buffer::
 * SLIME Trace Dialog::
 * slime-sprof::
+* slime-fancy-sprof::
 * xterm-color::
 * SLIME Enhanced M-.::
 * slime-fancy::
@@ -3132,6 +3134,201 @@ Disassemble function.
 Toggle exclusion of swank functions from the report.
 
 @end table
+
+@node slime-fancy-sprof
+@section @code{slime-fancy-sprof}
+
+@code{slime-fancy-sprof} adds views of statistical profiles to
+@code{slime-sprof}, which it loads: a call tree, flame graph, function
+list and stack chart.  Profile with @code{slime-sprof-start} and
+@code{slime-sprof-stop}, as described there.  For now, it supports SBCL
+only; @file{contrib/swank-fancy-sprof.lisp} explains what another
+implementation needs to provide.
+
+The views work from every sampled stack, rather than from
+@code{slime-sprof}'s call graph, and mimic the Firefox Profiler and
+speedscope.  They
+share their state: a thread selection, transform or filter made in one
+applies to all of them.  Called from outside the views, or with a
+prefix argument, they fetch the latest profile from Lisp.
+
+@table @kbd
+@cmditem{slime-sprof-call-tree}
+Show the call tree: for each function, the samples with it on the
+stack (@samp{Total}) and the samples where it was running
+(@samp{Self}), nested under its callers.  The heaviest path is
+expanded.  The column titles are in the header line, so that they stay
+in view, followed by the view's name and the transforms.
+
+@cmditem{slime-sprof-flame-graph}
+Show a flame graph.  This needs Emacs 30.1 or later.  Flame graphs
+are drawn by a copy of the @code{flamegraph} package from NonGNU ELPA,
+included with SLIME as @file{lib/slime-flamegraph.el}.
+
+@cmditem{slime-sprof-function-list}
+Show a table of functions, with their self and total samples.
+@kbd{RET} on a function shows its callers above its callees, all its
+calls merged, as flame graphs in Emacs 30.1 or later (see
+@code{slime-sprof-use-flamegraph}) and as trees otherwise.  This
+command removes them again.
+
+@cmditem{slime-sprof-stack-chart}
+Show the stack chart of one thread: a timeline where each box is a
+call, as wide as the time it lasted, under its caller.  It needs
+Emacs 30.1 or later, and samples whose time was recorded, which
+@code{slime-sprof-start} asks for when SBCL supports it (sb-sprof's
+@code{:record-timing}).
+
+@cmditem{slime-sprof-load-profile}
+Load a profile saved with @code{slime-sprof-export}, with its
+transforms and filters, and show its call tree.  Its functions' sources
+are where they were when it was saved; if a file is not on this
+machine, and SLIME is connected to a Lisp, the function is looked up by
+name there instead, or for a local function or lambda, the function it
+is in.  Their disassembly is not available.
+@end table
+
+Each profile is shown in one buffer, named after the connection it was
+fetched from (@samp{*slime-sprof: sbcl*}) or the file it was loaded
+from, which keeps its name as it switches views; loading a file again
+gives it another buffer.  A function's callers and callees
+have two more buffers, which go away when another view is shown.  In the
+header line, clicking the name of the view or of the thread offers the
+other views or threads.  A filter or search is shown there too: click it
+to change it, or @samp{[clear]} after it to remove it.
+
+The following keys, and those of the transforms below, are the same in
+every view, flame graphs and stack charts included.
+
+@table @kbd
+@kbditem{?, slime-sprof-menu}
+Show a menu of the commands, if the @code{transient} package is
+available (it is part of Emacs 28 and later).
+@item 1, 2, 3, 4
+Switch to the call tree, flame graph, function list or stack chart view.
+@kbditem{|, slime-sprof-toggle-callers-callees-graphs}
+Show a function's callers and callees as flame graphs or as call
+trees.
+@kbditem{/, slime-sprof-filter}
+Show only the samples whose stack has a function matching a string
+(comma-separated alternatives, case-insensitive).
+@kbditem{s, slime-sprof-search}
+Highlight matching functions: the call tree expands to show them, the
+flame graph greys out other frames and the function table lists only
+them.
+@kbditem{T, slime-sprof-select-thread}
+Show the samples of one thread, or of all of them.
+@kbditem{H, slime-sprof-toggle-swank-frames}
+Hide or show the frames of Swank functions.
+@kbditem{=, slime-sprof-describe-function}
+Describe the function at point: its package, its samples, its main
+callers and callees.
+@kbditem{S, slime-sprof-callers-and-callees}
+Show the callers and callees of the function at point, or if they are
+shown already, hide them.
+@item M-., v
+@itemx M-x slime-sprof-view-source
+@findex slime-sprof-view-source
+View the function's source.  For local functions and lambdas, this is
+their own form, not the function they are in.
+@kbditem{D, slime-sprof-disassemble}
+Disassemble the function.
+@kbditem{w, slime-sprof-copy-function-name}
+Copy the function's name.
+@kbditem{G, slime-sprof-reload}
+Fetch the latest profile from Lisp.
+@kbditem{E, slime-sprof-export}
+Save the profile to a file, after a report of what the views show.  It
+keeps the source locations of the functions, for viewing them after
+loading the profile.  A file name ending in @file{.folded} saves instead the stacks shown, in
+the folded stacks format of other flame graph tools.
+@end table
+
+Transforms rewrite the sampled stacks, and pile up, as in the Firefox
+Profiler, whose keys they use.  The header line lists them as
+breadcrumbs: clicking one goes back to it.  When they do not fit, the
+middle ones are replaced by an ellipsis, which offers them in a menu.
+@kbd{x} shows a menu of the transforms.
+
+@table @kbd
+@kbditem{F, slime-sprof-focus-subtree}
+Focus on the call node at point: show only what it calls.
+@kbditem{f, slime-sprof-focus-function}
+Focus on the function at point, merging all its calls.
+@kbditem{m, slime-sprof-merge-function}
+Merge the function into its callers, removing it from every stack.
+@kbditem{M, slime-sprof-merge-call-node}
+Merge just the call node at point into its caller.
+@kbditem{d, slime-sprof-drop-function}
+Drop the samples with the function on their stack.
+@kbditem{c, slime-sprof-collapse-function-subtree}
+Charge whatever the function calls to the function itself.
+@kbditem{r, slime-sprof-collapse-recursion}
+Collapse recursive calls of the function, even through other functions.
+@kbditem{R, slime-sprof-collapse-direct-recursion}
+Collapse direct recursive calls of the function.
+@kbditem{C, slime-sprof-collapse-package}
+Collapse consecutive frames from the function's package into one.
+@kbditem{DEL, slime-sprof-pop-transform}
+Undo the last transform; with a prefix argument, all of them.
+@kbditem{B, slime-sprof-pop-to-transform}
+Go back to a step of the transforms, chosen in the minibuffer.
+@end table
+
+In the call tree, point and the expanded nodes follow a transform:
+after focusing on a function, point is on the call node it was on,
+under the new root; when a transform removes that node, point goes to
+its nearest caller left.  Undoing a transform puts them back where they
+were.
+
+In flame graphs and stack charts, @kbd{RET} or @kbd{mouse-1} zooms
+into a frame, @kbd{u} or @kbd{^} zooms out, @kbd{t} resets the zoom,
+@kbd{[} (or @kbd{l}) and @kbd{]} go back and forward through zooms,
+@kbd{n} and @kbd{p} move between frames, and @kbd{o} draws the flame
+graph top-down (outermost frame on top, as the Firefox Profiler does) or
+bottom-up (as classic flame graphs do).
+
+In the call tree, @kbd{TAB} or @kbd{RET} expands or collapses a node,
+@kbd{*} expands its whole subtree, @kbd{S-TAB} cycles the whole tree
+as in Org mode (collapsed to the top-level nodes, then the hot paths:
+every node with a callee that has 1% of the samples or more, then
+expanded all), @kbd{left} and @kbd{right} collapse
+and expand or move to the caller and first callee, @kbd{i} inverts the
+tree, and @kbd{M-n} and @kbd{M-p} move between search matches.  Rather
+than scroll horizontally, which would hide the numbers, a deep tree is
+shifted left as needed to show the function at point; lines of
+shallower nodes then begin with @samp{@guilsinglleft{}}.  In the function table,
+@kbd{RET} selects a function and @kbd{o} changes the sort column.
+
+@kbd{q} quits the view, along with its callers and callees and function
+description; in the callers and callees, it goes back to the function
+list.
+
+SLIME's @samp{Profiling} menu opens the call tree, as @samp{Explore
+Profile}, and loads saved profiles.  The
+views also have a
+@samp{Profile} menu in the menu bar, whose
+@samp{Display} submenu toggles these options:
+
+@table @code
+@item slime-sprof-flame-graph-orientation
+@code{top-down} (the default) or @code{bottom-up}.
+@item slime-sprof-downcase-names
+Show the names of Lisp functions in lower case, except for symbols
+between bars, and strings that are not all in upper case.
+@item slime-sprof-highlight-line
+Highlight the line at point in call trees and the function table (on by
+default), so that the numbers of a deep node are easy to find.
+@item slime-sprof-stripes
+Give every other line of call trees and the function table a different
+background (on by default).  It comes from the face @code{slime-sprof-stripe-face} if
+that has a background, and otherwise from shading the default
+background a little toward the foreground, which suits any theme.
+@end table
+
+Visiting the source of a function whose file is not on this machine,
+such as one of SBCL's own without its sources, shows a message rather
+than an empty buffer.
 
 @node xterm-color
 @section xterm-color
