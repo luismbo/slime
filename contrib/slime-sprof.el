@@ -435,8 +435,10 @@ vector of thread names.  TIMELINE holds the same samples in the order
 they were taken, with runs of identical samples merged, or nil if Lisp
 did not send it.  NAMES maps names to function ids, and PACKAGES
 package names to the ids of the pseudo-functions that stand for
-collapsed packages."
-  mode interval threads functions samples timeline names packages)
+collapsed packages.  LOCATIONS, if known, is a vector of the functions'
+source locations, indexed by function id, as saved by
+`slime-sprof-export'."
+  mode interval threads functions samples timeline names packages locations)
 
 (defun slime-sprof--parse-profile (data)
   "Make a `slime-sprof-profile' from DATA, the plist that
@@ -474,7 +476,9 @@ collapsed packages."
        :timeline (and (plist-get data :timeline)
                       (samples (plist-get data :timeline)))
        :names names
-       :packages packages))))
+       :packages packages
+       :locations (and (plist-get data :locations)
+                       (vconcat (plist-get data :locations)))))))
 
 (defun slime-sprof--function-name (profile id)
   (car (aref (slime-sprof-profile-functions profile) id)))
@@ -1369,9 +1373,35 @@ search."
     (message "Copied %s" name)))
 
 (defun slime-sprof-view-source ()
-  "Show the source of the function at point."
+  "Show the source of the function at point.
+For a profile fetched from Lisp, ask it where the function is defined.
+For a profile loaded from a file, use the location saved with it, if
+its file is on this machine; otherwise, if connected to a Lisp, look up
+the definition of the function by name, or for a local function or
+lambda, that of the function it is in."
   (interactive)
   (slime-sprof--show-source (slime-sprof--function-at-point)))
+
+(defun slime-sprof--definition-name (name)
+  "Return the name to look up the definition of NAME, a profile frame.
+Drop the suffix that tells functions with the same name apart, and for
+a local function or lambda, \"(FLET F :IN G)\", return G's name."
+  (let ((name (replace-regexp-in-string " <[0-9]+>\\'" "" name)))
+    (if (string-match "\\`(.* :IN \\(.*\\))\\'" name)
+        (match-string 1 name)
+      name)))
+
+(defun slime-sprof--find-definition-by-name (f)
+  "Look up the definition of function F by name, in the current Lisp.
+Return nil if F has no name to look up or there is no Lisp."
+  (let ((profile (slime-sprof--profile)))
+    (when (and (slime-connected-p)
+               (eq (slime-sprof--function-kind profile f) :lisp))
+      (let ((name (slime-sprof--definition-name
+                   (slime-sprof--function-name profile f))))
+        (message "Looking up %s in %s" name (slime-connection-name))
+        (slime-edit-definition name 'window)
+        t))))
 
 (defun slime-sprof--profile-connection ()
   "Return the connection the profile was fetched from."
@@ -1380,9 +1410,26 @@ search."
 its functions are not in a Lisp")))
 
 (defun slime-sprof--show-source (id)
-  (let ((slime-buffer-connection (slime-sprof--profile-connection)))
-    (slime-eval-async `(swank:swank-sprof-function-source-location ,id)
-      #'slime-sprof--show-source-location)))
+  (let* ((state (slime-sprof--state))
+         (connection (slime-sprof-state-connection state))
+         (locations (slime-sprof-profile-locations
+                     (slime-sprof-state-profile state)))
+         (location (and locations (< id (length locations))
+                        (aref locations id))))
+    (cond (connection
+           (let ((slime-buffer-connection connection))
+             (slime-eval-async
+                 `(swank:swank-sprof-function-source-location ,id)
+               #'slime-sprof--show-source-location)))
+          ((and (eq (car-safe location) :location)
+                (not (slime-sprof--missing-source-file location)))
+           (slime-show-source-location location))
+          ((slime-sprof--find-definition-by-name id))
+          (location
+           (slime-sprof--show-source-location location))
+          (t
+           (user-error "No source location saved for this function, \
+and no Lisp to ask")))))
 
 (defun slime-sprof-disassemble ()
   "Disassemble the function at point."
@@ -2946,7 +2993,9 @@ Lisp first."
               :functions (append (slime-sprof-profile-functions profile) nil)
               :stacks (nreverse stacks)
               :samples samples
-              :timeline timeline)))))
+              :timeline timeline
+              :locations (append (slime-sprof-profile-locations profile)
+                                 nil))))))
 
 (defun slime-sprof--report (state &optional limit min-percent)
   "Return a human readable report of what STATE's views show.
@@ -3040,6 +3089,8 @@ frames separated by semicolons, then a sample count)."
   (let* ((state (slime-sprof--state))
          (profile (slime-sprof-state-profile state))
          (connection (slime-sprof-state-connection state)))
+    (unless (string-match-p "\\.folded\\'" file)
+      (slime-sprof--fetch-locations profile connection))
     (with-temp-file file
       (if (string-match-p "\\.folded\\'" file)
           (insert (slime-sprof--folded-stacks state) "\n")
@@ -3068,10 +3119,27 @@ frames separated by semicolons, then a sample count)."
                                 :inverted (slime-sprof-state-inverted state)))))))
     (message "Exported the profile to %s" file)))
 
+(defun slime-sprof--fetch-locations (profile connection)
+  "Ask Lisp, through CONNECTION, for the source locations of PROFILE's
+functions, unless they are known, so that exports keep them."
+  (when (and (null (slime-sprof-profile-locations profile))
+             connection (process-live-p connection))
+    (condition-case err
+        (let ((slime-buffer-connection connection))
+          (message "Fetching source locations...")
+          (setf (slime-sprof-profile-locations profile)
+                (vconcat (slime-eval
+                          '(swank:swank-sprof-function-source-locations))))
+          (message "Fetching source locations...done"))
+      (error
+       (message "Saving the profile without source locations: %s"
+                (error-message-string err))))))
+
 (defun slime-sprof-load-profile (file)
   "Load a profile written by `slime-sprof-export' from FILE, and show it.
 Its transforms and filters are restored.  As it is not in a Lisp, the
-sources and disassembly of its functions are not available."
+disassembly of its functions is not available, but their sources are:
+see `slime-sprof-view-source'."
   (interactive (list (read-file-name "Load profile: " nil nil t)))
   (let ((data (with-temp-buffer
                 (insert-file-contents file)

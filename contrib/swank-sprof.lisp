@@ -154,7 +154,7 @@
    (sb-sprof::node-debug-info (gethash index *number-nodes*))))
 
 (defslimefun swank-sprof-source-location (index)
-  (debug-info-source-location
+  (debug-fun-source-location
    (sb-sprof::node-debug-info (gethash index *number-nodes*))))
 
 ;;;; Raw samples, for the call tree, flame graph and sandwich views
@@ -372,8 +372,29 @@ are merged into (STACK-ID THREAD-INDEX COUNT)."
 (defslimefun swank-sprof-function-disassemble (id)
   (debug-info-disassembly (profile-debug-info id)))
 
+(defun debug-fun-source-location (debug-info)
+  "Return the source location of DEBUG-INFO's own definition.
+For local functions and lambdas, that is their own form, rather than the
+start of the top-level form they belong to.  Fall back to the latter."
+  (or (when (typep debug-info 'sb-di::compiled-debug-fun)
+        (let ((location
+                (ignore-errors
+                 (swank/sbcl::code-location-source-location
+                  (sb-di:debug-fun-start-location debug-info)))))
+          (when (and location (eq (car location) :location))
+            location)))
+      (debug-info-source-location debug-info)))
+
 (defslimefun swank-sprof-function-source-location (id)
-  (debug-info-source-location (profile-debug-info id)))
+  (debug-fun-source-location (profile-debug-info id)))
+
+(defslimefun swank-sprof-function-source-locations ()
+  "Return the source location of every function of the current profile,
+indexed by function id, for saving with it."
+  (loop for debug-info across *profile-debug-infos*
+        collect (handler-case (debug-fun-source-location debug-info)
+                  (error (e)
+                    `(:error ,(princ-to-string e))))))
 
 (defun record-timing-supported-p ()
   "Whether sb-sprof can record when samples are taken, as the timeline

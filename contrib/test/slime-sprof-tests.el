@@ -275,6 +275,61 @@ transforms; folded stacks have one line per stack shown."
       (dolist (name '("*slime-sprof call tree*"))
         (when (get-buffer name) (kill-buffer name))))))
 
+(define-slime-ert-test sprof-definition-name ()
+  "Frames are looked up by the name of the global function they are in."
+  (should (equal (slime-sprof--definition-name "FOO::BAR") "FOO::BAR"))
+  (should (equal (slime-sprof--definition-name "FOO::BAR <2>") "FOO::BAR"))
+  (should (equal (slime-sprof--definition-name "(FLET HELPER :IN FOO::BAR)")
+                 "FOO::BAR"))
+  (should (equal (slime-sprof--definition-name
+                  "(LAMBDA (X &KEY :Y) :IN (SETF FOO::BAR))")
+                 "(SETF FOO::BAR)"))
+  (should (equal (slime-sprof--definition-name "(SB-PCL::FAST-METHOD FOO (T))")
+                 "(SB-PCL::FAST-METHOD FOO (T))")))
+
+(define-slime-ert-test sprof-loaded-source-locations ()
+  "Exports keep the functions' source locations, which a loaded profile
+uses without a Lisp, unless their files are missing."
+  (let* ((slime-sprof--state (slime-sprof--make-state
+                              (slime-sprof-tests--profile) nil))
+         (source (make-temp-file "slime-sprof" nil ".lisp" "(defun a ())\n"))
+         (missing (make-temp-name "/nonexistent/slime-sprof-"))
+         (file (make-temp-file "slime-sprof" nil ".sprof"))
+         (shown '())
+         (messages '()))
+    (unwind-protect
+        (progn
+          (setf (slime-sprof-profile-locations (slime-sprof--profile))
+                (vector `(:location (:file ,source) (:position 1) nil)
+                        `(:location (:file ,source) (:position 1) nil)
+                        `(:location (:file ,missing) (:position 1) nil)
+                        '(:error "No source location available")))
+          (slime-sprof-export file)
+          (slime-sprof-load-profile file)
+          (should-not (slime-sprof-state-connection slime-sprof--state))
+          (should (equal (length (slime-sprof-profile-locations
+                                  (slime-sprof--profile)))
+                         4))
+          (cl-letf (((symbol-function 'slime-show-source-location)
+                     (lambda (location &rest _) (push location shown)))
+                    ((symbol-function 'slime-connected-p) #'ignore)
+                    ((symbol-function 'ding) #'ignore)
+                    ((symbol-function 'message)
+                     (lambda (format &rest args)
+                       (push (apply #'format format args) messages))))
+            (slime-sprof--show-source 1)
+            (should (equal (car shown)
+                           `(:location (:file ,source) (:position 1) nil)))
+            (slime-sprof--show-source 2)
+            (should (= (length shown) 1))
+            (should (string-match-p "not found" (car messages)))
+            ;; malloc has none, nor a Lisp name to look up.
+            (should-error (slime-sprof--show-source 4) :type 'user-error)))
+      (delete-file source)
+      (delete-file file)
+      (when (get-buffer "*slime-sprof call tree*")
+        (kill-buffer "*slime-sprof call tree*")))))
+
 (define-slime-ert-test sprof-menus ()
   "The transient menus can be defined."
   (when (require 'transient nil t)
@@ -631,6 +686,25 @@ shown from the profile view the description came from."
                                sum (aref sample 2))))
             (<= (total (slime-sprof-profile-timeline profile))
                 (total (slime-sprof-profile-samples profile))))))
+      (slime-check "Every function has a source location or an error"
+        (let ((locations (slime-eval
+                          '(swank:swank-sprof-function-source-locations)))
+              (profile (slime-sprof--profile)))
+          (and (= (length locations)
+                  (length (slime-sprof-profile-functions profile)))
+               (cl-every (lambda (location)
+                           (memq (car location) '(:location :error)))
+                         locations))))
+      (slime-check "Exports save the source locations"
+        (let ((file (make-temp-file "slime-sprof" nil ".sprof")))
+          (unwind-protect
+              (progn
+                (slime-sprof-export file)
+                (with-temp-buffer
+                  (insert-file-contents file)
+                  (let ((data (read (current-buffer))))
+                    (assq :location (plist-get data :locations)))))
+            (delete-file file))))
       (setq done t))
     (kill-buffer "*slime-sprof call tree*")
     (slime-check "Done" done)))
