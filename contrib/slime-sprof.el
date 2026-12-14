@@ -1709,8 +1709,7 @@ and no Lisp to ask")))))
             ("1" "call tree" slime-sprof-call-tree)
             ("2" "flame graph" slime-sprof-flame-graph)
             ("3" "sandwich" slime-sprof-sandwich)
-            ("4" "stack chart" slime-sprof-stack-chart)
-            ("|" "sandwich: trees or graphs" slime-sprof-sandwich-toggle-graphs)]
+            ("4" "stack chart" slime-sprof-stack-chart)]
            ["Stacks shown"
             ("/" "filter..." slime-sprof-filter)
             ("s" "search..." slime-sprof-search)
@@ -1722,12 +1721,15 @@ and no Lisp to ask")))))
             ("v" "source" slime-sprof-view-source)
             ("D" "disassemble" slime-sprof-disassemble)
             ("w" "copy name" slime-sprof-copy-function-name)]
-           ["Profile"
+           ["Transforms"
+            ("x" "transform..." slime-sprof--transform-menu)
+            ("DEL" "undo last" slime-sprof-pop-transform)
+            ("B" "back to a step..." slime-sprof-pop-to-transform)]]
+          [["Profile"
             ("G" "fetch again" slime-sprof-reload)
             ("E" "export..." slime-sprof-export)
-            ("L" "load..." slime-sprof-load-profile)]]
-          ,slime-sprof--transform-menu-group
-          [["Call tree"
+            ("L" "load..." slime-sprof-load-profile)]
+           ["Call tree"
             :if slime-sprof--menu-tree-p
             ("TAB" "expand or collapse" slime-sprof-tree-toggle)
             ("*" "expand all below" slime-sprof-tree-expand-all)
