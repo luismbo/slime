@@ -1390,8 +1390,8 @@ its functions are not in a Lisp")))
             ("RET" "into frame" slime-flamegraph-zoom)
             ("u" "out" slime-flamegraph-zoom-out)
             ("t" "reset" slime-flamegraph-zoom-reset)
-            ("l" "back" slime-flamegraph-back)
-            ("r" "forward" slime-flamegraph-forward)]
+            ("[" "back" slime-flamegraph-back)
+            ("]" "forward" slime-flamegraph-forward)]
            ["Flame graph: frames"
             :if slime-sprof--menu-flamegraph-p
             ("n" "next" slime-flamegraph-next :transient t)
@@ -1462,18 +1462,22 @@ Use a transient menu if available, otherwise read one key of
     (define-key map (kbd "M-.") 'slime-sprof-view-source)
     (define-key map "D" 'slime-sprof-disassemble)
     (define-key map "G" 'slime-sprof-reload)
+    (define-key map "h" 'describe-mode)
+    ;; The transforms, on the Firefox Profiler's keys.
+    (cl-loop for key in '("f" "F" "m" "M" "d" "c" "r" "R" "C")
+             do (define-key map key (lookup-key slime-sprof-transform-map key)))
     map)
-  "Keys shared by every profile view, flame graphs included.")
+  "Keys shared by every profile view, flame graphs and stack charts included.
+In flame graphs, they take precedence over `slime-flamegraph-mode''s:
+source is on \\`v' and \\`M-.', and descriptions on \\`=', as in the
+other views, while zooming forward moves to \\`]'.")
 
 (defvar slime-sprof-view-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map (make-composed-keymap slime-sprof-view-common-map
                                                  special-mode-map))
-    (cl-loop for key in '("f" "F" "m" "M" "d" "c" "r" "R" "C")
-             do (define-key map key (lookup-key slime-sprof-transform-map key)))
     (define-key map "n" 'next-line)
     (define-key map "p" 'previous-line)
-    (define-key map "h" 'describe-mode)
     map))
 
 (define-derived-mode slime-sprof-view-mode special-mode "slprof"
@@ -1943,13 +1947,23 @@ fetch the profile from Lisp first."
 (defvar slime-sprof-flamegraph-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map slime-sprof-view-common-map)
+    ;; `slime-flamegraph-mode' has `r' for this, which is a transform
+    ;; here.
+    (define-key map "[" 'slime-flamegraph-back)
+    (define-key map "]" 'slime-flamegraph-forward)
+    (define-key map "^" 'slime-flamegraph-zoom-out)
     map)
   "Keymap of `slime-sprof-flamegraph-mode'.
-It adds the keys shared by the profile views to flame graphs, with
-the transforms under \\`x'.")
+It adds the keys shared by the profile views to flame graphs and stack
+charts, overriding some of `slime-flamegraph-mode''s.")
 
 (define-minor-mode slime-sprof-flamegraph-mode
-  "Minor mode for the flame graphs of the profile views.
+  "Minor mode for the flame graphs and stack charts of the profile views.
+The keys of the other views apply, transforms included.  To zoom,
+\\`RET' or \\`mouse-1' zooms into a frame, \\`u' or \\`^' zooms out, \\`t' resets
+the zoom, and \\`[' (or \\`l') and \\`]' go back and forward through
+zooms.  \\`n' and \\`p' move between frames.
+
 \\{slime-sprof-flamegraph-mode-map}"
   :lighter " slprof"
   :keymap slime-sprof-flamegraph-mode-map)
@@ -2194,6 +2208,8 @@ Interactively, describe the function at point."
     (define-key map (kbd "SPC") 'slime-sprof-table-select)
     (define-key map [mouse-2] 'slime-sprof-table-mouse-select)
     (define-key map "o" 'slime-sprof-table-cycle-sort)
+    (define-key map (kbd "TAB") 'next-line)
+    (define-key map [backtab] 'previous-line)
     (define-key map "g" 'slime-sprof-table-redisplay)
     map))
 

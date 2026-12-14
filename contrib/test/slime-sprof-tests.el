@@ -320,7 +320,14 @@ and map their frames back to the profile's functions."
                 (should (eq slime-sprof--view view))
                 (should (equal (plist-get (slime-sprof--context) :function)
                                0))
-                (should (string-match-p "FOO::A" (buffer-string))))
+                (should (string-match-p "FOO::A" (buffer-string)))
+                ;; The keys of the other views win over the flame graph's.
+                (should (eq (key-binding "f") 'slime-sprof-focus-function))
+                (should (eq (key-binding "d") 'slime-sprof-drop-function))
+                (should (eq (key-binding "r") 'slime-sprof-collapse-recursion))
+                (should (eq (key-binding "v") 'slime-sprof-view-source))
+                (should (eq (key-binding "=") 'slime-sprof-describe-function))
+                (should (eq (key-binding "]") 'slime-flamegraph-forward)))
             (kill-buffer buffer)))))))
 
 (define-slime-ert-test sprof-tree-view ()
