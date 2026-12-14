@@ -364,7 +364,7 @@ the lines of shallower nodes."
                                   (buffer-string)))
           (setq slime-sprof--tree-shift 1)
           (slime-sprof--tree-render)
-          (should (string-match-p "shifted 1 levels" (buffer-string)))
+          (should (string-match-p "shifted 1 levels" (slime-sprof--header-line)))
           (should (string-match-p "  ‹▾ MAIN\n +[0-9].*  ▾ FOO::A\n"
                                   (buffer-string))))
       (kill-buffer buffer))))
@@ -418,7 +418,7 @@ and map their frames back to the profile's functions."
           (slime-sprof-pop-transform)
           (should (string-match-p "FOO::B" (buffer-string)))
           (slime-sprof-tree-toggle-inverted)
-          (should (string-match-p "\n +8 +72\\.7% +8  ▾ FOO::B\n"
+          (should (string-match-p "^ +8 +72\\.7% +8  ▾ FOO::B$"
                                   (buffer-string))))
       (kill-buffer buffer))))
 
@@ -436,7 +436,7 @@ and map their frames back to the profile's functions."
                       (let ((this-command 'slime-sprof-tree-cycle-global))
                         (slime-sprof-tree-cycle-global)
                         (setq last-command this-command)))
-                    (lines () (1- (count-lines (point-min) (point-max)))))
+                    (lines () (count-lines (point-min) (point-max))))
             ;; Point is at the end of the heaviest path, MAIN A B A B.
             (should (equal (slime-sprof--tree-key-at-point) '(2 1 2 1 0)))
             (setq last-command nil)
@@ -533,6 +533,30 @@ shown from the profile view the description came from."
                 (should (eql (slime-sprof-state-selected state) 1)))))
         (slime-sprof-tests--kill-buffers)))))
 
+(define-slime-ert-test sprof-column-titles ()
+  "The column titles are in the header line, as wide as the profile needs."
+  (let ((state (slime-sprof--make-state (slime-sprof-tests--profile) nil)))
+    (save-window-excursion
+      (unwind-protect
+          (with-current-buffer (slime-sprof--show 'tree state)
+            ;; 11 samples: the columns fit "Total".
+            (should (= (slime-sprof--count-width) 5))
+            (let ((header (substring-no-properties (slime-sprof--header-line))))
+              (should (string-match-p
+                       "\\` Total      %%  Self  Call tree · CPU · all threads"
+                       header)))
+            ;; Each line starts with its node, under the titles.
+            (goto-char (point-min))
+            (should (looking-at "   11 100\\.0%     0  ▾ MAIN$"))
+            (slime-sprof--show 'table state)
+            (let ((header (slime-sprof--header-line)))
+              (should (string-match-p "\\`  Self      %% Total      %%  Functions"
+                                      (substring-no-properties header)))
+              (should (eq (get-text-property (string-match "Total" header)
+                                             'slime-sprof-sort header)
+                          'total))))
+        (slime-sprof-tests--kill-buffers)))))
+
 (define-slime-ert-test sprof-downcase-names ()
   "Names are downcased on request, but not strings, |symbols| or C names."
   (should (equal (slime-sprof--downcase-name
@@ -571,7 +595,7 @@ shown from the profile view the description came from."
                          2))
           ;; Every other line has a background.
           (let ((backgrounds
-                 (cl-loop for line from 2 to 5
+                 (cl-loop for line from 1 to 4
                           collect (save-excursion
                                     (goto-char (point-min))
                                     (forward-line (1- line))

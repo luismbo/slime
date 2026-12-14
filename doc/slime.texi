@@ -3144,8 +3144,10 @@ prefix argument, they fetch the latest profile from Lisp.
 @table @kbd
 @cmditem{slime-sprof-call-tree}
 Show the call tree: for each function, the samples with it on the
-stack (running time) and the samples where it was running (self
-time), nested under its callers.  The heaviest path is expanded.
+stack (@samp{Total}) and the samples where it was running
+(@samp{Self}), nested under its callers.  The heaviest path is
+expanded.  The column titles are in the header line, so that they stay
+in view, followed by the view's name and the transforms.
 
 @cmditem{slime-sprof-flame-graph}
 Show a flame graph.  This needs Emacs 30.1 or later.  Flame graphs

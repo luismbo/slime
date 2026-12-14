@@ -1262,27 +1262,86 @@ Profiler.  THREAD, if given, is the thread to name instead of STATE's."
                              separator))))
     (concat all suffix)))
 
+(defvar slime-sprof--table-sort)
+(defvar slime-sprof--tree-shift)
+
+(defvar slime-sprof-column-title-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [header-line mouse-1] 'slime-sprof-table-header-click)
+    (define-key map [header-line mouse-2] 'slime-sprof-table-header-click)
+    map)
+  "Keymap of the function table's column titles, which sort it.")
+
+(defun slime-sprof--column-titles ()
+  "Return the column titles of the call tree or function table.
+They are in the header line, so that they stay in view when scrolling."
+  (cl-flet ((title (label) (propertize label 'face
+                                       'slime-sprof-column-title-face))
+            (sort-title (label sort)
+              (propertize label
+                          'face (if (eq slime-sprof--table-sort sort)
+                                    '(slime-sprof-column-title-face underline)
+                                  'slime-sprof-column-title-face)
+                          'slime-sprof-sort sort
+                          'mouse-face 'highlight
+                          'help-echo "mouse-1: sort by this column"
+                          'local-map slime-sprof-column-title-map)))
+    (if (eq slime-sprof--view 'table)
+        (format (slime-sprof--table-columns)
+                (sort-title "Self" 'self) (title "%")
+                (sort-title "Total" 'total) (title "%"))
+      (format (slime-sprof--tree-columns)
+              (title "Total") (title "%")
+              (if (eq slime-sprof--view 'callers) "" (title "Self"))))))
+
 (defun slime-sprof--header-line ()
+  "Return the header line of a call tree or function table.
+It holds the column titles, then over the names, the view and the
+breadcrumbs.  In the function table, it scrolls horizontally with the
+text, as `tabulated-list-mode''s does."
   (if slime-sprof--state
-      (let ((label (pcase slime-sprof--view
-                     (`tree (concat
-                             (slime-sprof--header-menu
-                              (if (slime-sprof-state-inverted slime-sprof--state)
-                                  "Inverted call tree"
-                                "Call tree")
-                              'view)
-                             " · "))
-                     (`table (concat (slime-sprof--header-menu "Functions" 'view)
-                                     " · "))
-                     (`callers (slime-sprof--selected-label "Callers"))
-                     (`callees (slime-sprof--selected-label "Callees"))
-                     (_ ""))))
-        (slime-sprof--escape
-         (concat " " label
-                 (slime-sprof--breadcrumbs
-                  slime-sprof--state
-                  (- (window-total-width) (length label) 2)))))
+      (let* ((label
+              (pcase slime-sprof--view
+                (`tree (concat
+                        (slime-sprof--header-menu
+                         (if (slime-sprof-state-inverted slime-sprof--state)
+                             "Inverted call tree"
+                           "Call tree")
+                         'view)
+                        (if (> slime-sprof--tree-shift 0)
+                            (propertize (format " (shifted %d levels)"
+                                                slime-sprof--tree-shift)
+                                        'face 'shadow)
+                          "")
+                        " · "))
+                (`table (concat (slime-sprof--header-menu "Functions" 'view)
+                                " · "))
+                (`callers (slime-sprof--selected-label "Callers"))
+                (`callees (slime-sprof--selected-label "Callees"))
+                (_ "")))
+             (titles (slime-sprof--column-titles))
+             (header (concat titles label
+                             (slime-sprof--breadcrumbs
+                              slime-sprof--state
+                              (- (window-body-width) (length titles)
+                                 (length label) 1))))
+             (hscroll (window-hscroll)))
+        (concat (propertize " " 'display '(space :align-to 0))
+                (slime-sprof--escape
+                 (substring header (min hscroll (length header))))))
     ""))
+
+(defun slime-sprof-table-header-click (event)
+  "Sort the function table by the column whose title was clicked."
+  (interactive "e")
+  (let* ((posn (event-start event))
+         (string (posn-string posn))
+         (sort (and string (get-text-property (cdr string) 'slime-sprof-sort
+                                              (car string)))))
+    (when sort
+      (with-selected-window (posn-window posn)
+        (setq slime-sprof--table-sort sort)
+        (slime-sprof--table-refresh)))))
 
 (defun slime-sprof--pop-to (keep)
   "Go back to the step of the transforms where only KEEP were applied."
@@ -1897,7 +1956,26 @@ See `slime-sprof--node-key'.")
 (defvar-local slime-sprof--positions nil
   "Hash table mapping node keys to the positions of their lines.")
 
-(defconst slime-sprof--tree-columns "%9s %6s %9s  ")
+(defvar slime-sprof--count-widths (make-hash-table :test 'eq :weakness 'key)
+  "Cache of `slime-sprof--count-width', by profile.")
+
+(defun slime-sprof--count-width (&optional profile)
+  "Return the width of the sample count columns for PROFILE.
+It fits its total sample count, and the column titles."
+  (let ((profile (or profile (slime-sprof--profile))))
+    (or (gethash profile slime-sprof--count-widths)
+        (puthash profile
+                 (max 5 (length (number-to-string
+                                 (cl-loop for sample
+                                          across (slime-sprof-profile-samples
+                                                  profile)
+                                          sum (aref sample 2)))))
+                 slime-sprof--count-widths))))
+
+(defun slime-sprof--tree-columns ()
+  "Return the format of the call tree's columns: total, %, self."
+  (let ((w (slime-sprof--count-width)))
+    (format "%%%ds %%6s %%%ds  " w w)))
 
 (defvar-local slime-sprof--tree-target nil
   "Key of the node to put point on at the next refresh, if any.")
@@ -1939,10 +2017,11 @@ Lines of nodes shallower than the shift begin with `‹'.")
   "slprof-tree"
   "Mode for a profile's call tree, as in the Firefox Profiler.
 
-Each line shows the samples with a function on the stack (running time,
-also as a percentage of every sample shown), the samples where it was
-the innermost frame (self time), and the function, indented under its
-caller.  \\[slime-sprof-tree-toggle-inverted] inverts the tree, showing first the functions that
+Each line shows the samples with a function on the stack (Total, also
+as a percentage of every sample shown), the samples where it was the
+innermost frame (Self), and the function, indented under its caller.
+The column titles are in the header line, followed by the view and the
+transforms.  \\[slime-sprof-tree-toggle-inverted] inverts the tree, showing first the functions that
 were running, then their callers.
 
 Transforms (Firefox Profiler keys) rewrite the stacks shown by all
@@ -2135,6 +2214,7 @@ Return their keys, in tree order."
          (show-self (not (eq slime-sprof--view 'callers)))
          (flags (slime-sprof--search-flags))
          (stripe (slime-sprof--stripe-face))
+         (columns (slime-sprof--tree-columns))
          (line 0)
          (todo (mapcar (lambda (child)
                          (list child 0 (list (slime-sprof-node-func child))))
@@ -2142,19 +2222,9 @@ Return their keys, in tree order."
     (slime-sprof--setup-lines)
     (clrhash slime-sprof--positions)
     (erase-buffer)
-    (insert (propertize (format slime-sprof--tree-columns
-                                "Running" "%" (if show-self "Self" ""))
-                        'face 'slime-sprof-column-title-face)
-            (propertize (if (eq slime-sprof--view 'callers) "Caller" "Function")
-                        'face 'slime-sprof-column-title-face)
-            (if (> slime-sprof--tree-shift 0)
-                (propertize (format "  (shifted %d levels left)"
-                                    slime-sprof--tree-shift)
-                            'face 'shadow)
-              "")
-            "\n")
+    ;; The column titles are in the header line.
     (when (null todo)
-      (insert "\n  No samples\n"))
+      (insert "  No samples\n"))
     (while todo
       (let* ((item (pop todo))
              (node (nth 0 item))
@@ -2164,7 +2234,7 @@ Return their keys, in tree order."
              (expanded (and children (gethash key slime-sprof--expanded))))
         (puthash key (point) slime-sprof--positions)
         (slime-sprof--tree-insert-line profile node depth key expanded total
-                                       show-self flags)
+                                       show-self flags columns)
         (setq line (1+ line))
         (when (and stripe (cl-evenp line))
           (add-face-text-property (gethash key slime-sprof--positions) (point)
@@ -2178,18 +2248,18 @@ Return their keys, in tree order."
       (if pos
           (progn (goto-char pos) (move-to-column old-column))
         (goto-char (point-min))
-        (forward-line (1- (max 2 old-line)))
+        (forward-line (1- old-line))
         (slime-sprof--tree-goto-name)))))
 
 (defun slime-sprof--tree-insert-line (profile node depth key expanded total
-                                              show-self flags)
+                                              show-self flags columns)
   (let* ((start (point))
          (f (slime-sprof-node-func node))
          (count (slime-sprof-node-total node))
          (match (and flags (slime-sprof--flag flags f)))
          (face (slime-sprof--name-face profile f)))
     (insert (propertize
-             (format slime-sprof--tree-columns
+             (format columns
                      count
                      (format "%5.1f%%" (slime-sprof--percent count total))
                      (if show-self (slime-sprof-node-self node) ""))
@@ -2227,7 +2297,7 @@ buffer.  See `slime-sprof--tree-shift'."
       (let* ((depth (1- (length key)))
              (name (slime-sprof--display-name (slime-sprof--profile) (car key)))
              (width (- (window-body-width window)
-                       (length (format slime-sprof--tree-columns "" "" ""))
+                       (length (format (slime-sprof--tree-columns) "" "" ""))
                        4))
              (end (+ (* 2 (- depth slime-sprof--tree-shift)) (length name))))
         (when (or (< depth slime-sprof--tree-shift)
@@ -2729,13 +2799,13 @@ Interactively, describe the function at point."
                           (substring (symbol-name
                                       (slime-sprof--function-kind profile f))
                                      1)))
-          (insert (format "Running: %d samples (%.1f%%)\nSelf:    %d samples (%.1f%%)\n"
+          (insert (format "Total: %d samples (%.1f%%)\nSelf:  %d samples (%.1f%%)\n"
                           total (slime-sprof--percent total grand-total)
                           self (slime-sprof--percent self grand-total)))
           (when (slime-sprof-state-transforms state)
             (insert "\nThese counts are after the transforms: "
                     (slime-sprof--breadcrumbs state) "\n"))
-          (insert "\nCallers, as a share of the running samples:\n")
+          (insert "\nCallers, as a share of its total samples:\n")
           (top (slime-sprof--callers-tree samples f))
           (insert "\nCallees:\n")
           (top (slime-sprof--callees-tree samples f))
@@ -2783,7 +2853,10 @@ The transforms of the call tree apply to the function at point too.
 
 \\{slime-sprof-table-mode-map}")
 
-(defconst slime-sprof--table-columns "%9s %6s %9s %6s  ")
+(defun slime-sprof--table-columns ()
+  "Return the format of the function table's columns: self, %, total, %."
+  (let ((w (slime-sprof--count-width)))
+    (format "%%%ds %%6s %%%ds %%6s  " w w)))
 
 (defun slime-sprof--table-refresh ()
   "Redisplay the function table, keeping point on the same function."
@@ -2799,6 +2872,7 @@ The transforms of the call tree apply to the function at point too.
          (flags (slime-sprof--search-flags))
          (selected (slime-sprof-state-selected state))
          (stripe (slime-sprof--stripe-face))
+         (columns (slime-sprof--table-columns))
          (old-function (get-text-property (point) 'slime-sprof-function))
          (old-line (line-number-at-pos))
          (ids '()))
@@ -2818,17 +2892,9 @@ The transforms of the call tree apply to the function at point too.
                            (string< (slime-sprof--function-name profile a)
                                     (slime-sprof--function-name profile b)))))))
     (erase-buffer)
-    (cl-flet ((title (label sort)
-                (propertize label
-                            'face (if (eq slime-sprof--table-sort sort)
-                                      '(slime-sprof-column-title-face underline)
-                                    'slime-sprof-column-title-face))))
-      (insert (format slime-sprof--table-columns
-                      (title "Self" 'self) "%" (title "Total" 'total) "%")
-              (title "Function" 'name)
-              "\n"))
+    ;; The column titles are in the header line.
     (when (null ids)
-      (insert "\n  No samples\n"))
+      (insert "  No samples\n"))
     (slime-sprof--setup-lines)
     (cl-loop
      for f in ids
@@ -2837,7 +2903,7 @@ The transforms of the call tree apply to the function at point too.
       (let ((start (point))
             (face (slime-sprof--name-face profile f)))
         (insert (propertize
-                 (format slime-sprof--table-columns
+                 (format columns
                          (aref self f)
                          (format "%5.1f%%" (slime-sprof--percent (aref self f)
                                                                  grand-total))
@@ -2863,7 +2929,7 @@ The transforms of the call tree apply to the function at point too.
       (goto-char (point-min))
       (if pos
           (goto-char pos)
-        (forward-line (1- (max 2 old-line)))))))
+        (forward-line (1- old-line))))))
 
 (defun slime-sprof-table-redisplay ()
   "Redisplay the function table."
@@ -3203,7 +3269,7 @@ tree's nodes with at least MIN-PERCENT of the samples."
                                        (slime-sprof--breadcrumbs state))))
       (insert "Functions with the most self samples:\n\n"
               (format "%9s %6s %9s %6s  %s\n"
-                      "Self" "%" "Running" "%" "Function"))
+                      "Self" "%" "Total" "%" "Function"))
       (cl-loop for f in ids
                repeat limit
                do (insert (format "%9d %5.1f%% %9d %5.1f%%  %s\n"
@@ -3216,7 +3282,7 @@ tree's nodes with at least MIN-PERCENT of the samples."
                                   (slime-sprof--function-name profile f))))
       (insert (format "\nCall tree, down to nodes with %s%% of the samples:\n\n"
                       min-percent)
-              (format "%9s %6s %9s  %s\n" "Running" "%" "Self" "Function"))
+              (format "%9s %6s %9s  %s\n" "Total" "%" "Self" "Function"))
       (let ((todo (mapcar (lambda (child) (cons child 0))
                           (slime-sprof-node-children
                            (slime-sprof--build-tree samples))))
