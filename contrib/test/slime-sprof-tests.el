@@ -394,6 +394,47 @@ and map their frames back to the profile's functions."
             (should (equal slime-sprof--tree-cycle 'collapsed))))
       (kill-buffer buffer))))
 
+(define-slime-ert-test sprof-tree-point-after-transform ()
+  "Point and the expanded nodes follow transforms, and undoing them."
+  (let ((slime-sprof--state (slime-sprof--make-state
+                             (slime-sprof-tests--profile) nil))
+        (buffer (get-buffer-create " *slime-sprof-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (slime-sprof-tree-mode)
+          (setq slime-sprof--view 'tree)
+          (slime-sprof--tree-refresh)
+          ;; MAIN A B A B, the end of the heaviest path.
+          (should (equal (slime-sprof--tree-key-at-point) '(2 1 2 1 0)))
+          ;; Focusing on B goes to the same B, under the new root B.
+          (slime-sprof-focus-function)
+          (should (equal (slime-sprof--tree-key-at-point) '(2 1 2)))
+          ;; Merging B goes to what B became: B A B -> A.
+          (slime-sprof-merge-function)
+          (should (equal (slime-sprof--tree-key-at-point) '(1)))
+          ;; Undoing goes back to where point was before each step.
+          (slime-sprof-pop-transform)
+          (should (equal (slime-sprof--tree-key-at-point) '(2 1 2)))
+          (slime-sprof-pop-transform)
+          (should (equal (slime-sprof--tree-key-at-point) '(2 1 2 1 0)))
+          ;; Dropping A goes to its nearest caller left, MAIN.
+          (slime-sprof--tree-goto-key '(1 2 1 0))
+          (slime-sprof-drop-function)
+          (should (equal (slime-sprof--tree-key-at-point) '(0)))
+          (slime-sprof-pop-transform)
+          (should (equal (slime-sprof--tree-key-at-point) '(1 2 1 0)))
+          ;; Merging the call node MAIN A keeps the expanded MAIN A C
+          ;; as MAIN C, and point on MAIN A B as MAIN B.
+          (slime-sprof--tree-goto-key '(1 0))
+          (slime-sprof-tree-expand-all)
+          (slime-sprof--tree-goto-key '(2 1 0))
+          (slime-sprof--tree-goto-key '(1 0))
+          (slime-sprof-merge-call-node)
+          (should (equal (slime-sprof--tree-key-at-point) '(0)))
+          (should (gethash '(2 0) slime-sprof--expanded))
+          (should (gethash '(1 2 0) slime-sprof--expanded)))
+      (kill-buffer buffer))))
+
 (define-slime-ert-test sprof-downcase-names ()
   "Names are downcased on request, but not strings, |symbols| or C names."
   (should (equal (slime-sprof--downcase-name

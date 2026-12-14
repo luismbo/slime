@@ -3196,7 +3196,7 @@ Show the samples of one thread, or of all of them.
 Hide or show the frames of Swank functions.
 @kbditem{=, slime-sprof-describe-function}
 Describe the function at point: its package, its samples, its main
-callers and callees.  In flame graphs, @kbd{d} does too.
+callers and callees.
 @kbditem{S, slime-sprof-sandwich-function}
 Show the callers and callees of the function at point.
 @item M-., v
@@ -3245,6 +3245,12 @@ Undo the last transform; with a prefix argument, all of them.
 @kbditem{B, slime-sprof-pop-to-transform}
 Go back to a step of the transforms, chosen in the minibuffer.
 @end table
+
+In the call tree, point and the expanded nodes follow a transform:
+after focusing on a function, point is on the call node it was on,
+under the new root; when a transform removes that node, point goes to
+its nearest caller left.  Undoing a transform puts them back where they
+were.
 
 In flame graphs and stack charts, @kbd{RET} or @kbd{mouse-1} zooms
 into a frame, @kbd{u} or @kbd{^} zooms out, @kbd{t} resets the zoom,

@@ -1082,6 +1082,10 @@ Profiler.  THREAD, if given, is the thread to name instead of STATE's."
     (when (< keep (length transforms))
       (setf (slime-sprof-state-transforms state)
             (nthcdr (- (length transforms) keep) transforms))
+      (dolist (buffer (buffer-list))
+        (when (eq (buffer-local-value 'slime-sprof--view buffer) 'tree)
+          (with-current-buffer buffer
+            (slime-sprof--tree-restore keep))))
       (slime-sprof--invalidate))))
 
 (defun slime-sprof-pop-to-transform (keep)
@@ -1193,6 +1197,11 @@ the root of the main call tree to the node at point, when there is one;
 (defun slime-sprof--push-transform (transform)
   (let ((state (slime-sprof--state)))
     (push transform (slime-sprof-state-transforms state))
+    ;; Keep the call trees' point and expanded nodes where they went.
+    (dolist (buffer (buffer-list))
+      (when (eq (buffer-local-value 'slime-sprof--view buffer) 'tree)
+        (with-current-buffer buffer
+          (slime-sprof--tree-remap transform))))
     (slime-sprof--invalidate)
     (let ((label (slime-sprof--transform-label transform
                                                (slime-sprof--profile))))
@@ -1279,12 +1288,9 @@ through other functions."
   (let ((state (slime-sprof--state)))
     (cond ((null (slime-sprof-state-transforms state))
            (message "No transforms"))
-          (all
-           (setf (slime-sprof-state-transforms state) nil)
-           (slime-sprof--invalidate))
-          (t
-           (pop (slime-sprof-state-transforms state))
-           (slime-sprof--invalidate)))))
+          (all (slime-sprof--pop-to 0))
+          (t (slime-sprof--pop-to
+              (1- (length (slime-sprof-state-transforms state))))))))
 
 (defun slime-sprof-filter (string)
   "Show only the samples whose stack has a function matching STRING.
@@ -1669,6 +1675,16 @@ See `slime-sprof--node-key'.")
 
 (defconst slime-sprof--tree-columns "%9s %6s %9s  ")
 
+(defvar-local slime-sprof--tree-target nil
+  "Key of the node to put point on at the next refresh, if any.")
+
+(defvar-local slime-sprof--tree-history nil
+  "The tree's state before each transform, for undoing them.
+A list of (STEP INVERTED KEY EXPANDED), most recent first: before the
+transform that made STEP transforms STEP + 1, the tree was inverted or
+not, point was on the node with KEY, and EXPANDED was the table of
+expanded nodes.")
+
 (defvar-local slime-sprof--tree-shift 0
   "Number of tree levels whose indentation is not shown.
 Rather than scrolling deep trees horizontally, which would hide the
@@ -1747,11 +1763,17 @@ views, and stack up; \\[slime-sprof-pop-transform] undoes the last one:
   ;; `slime-sprof--tree-follow-point' shifts the new tree if needed.
   (setq slime-sprof--root (slime-sprof--tree-build)
         slime-sprof--tree-shift 0)
-  (let ((matches (slime-sprof--tree-reveal-matches))
-        (heaviest (unless (slime-sprof--tree-any-expanded-p)
-                    (slime-sprof--tree-expand-heaviest))))
+  (let* ((matches (slime-sprof--tree-reveal-matches))
+         (heaviest (unless (slime-sprof--tree-any-expanded-p)
+                     (slime-sprof--tree-expand-heaviest)))
+         (target slime-sprof--tree-target))
+    (setq slime-sprof--tree-target nil)
     (slime-sprof--tree-render)
-    (let ((pos (gethash (or heaviest (car matches)) slime-sprof--positions)))
+    ;; Go to the target, or if it is gone, its nearest caller shown.
+    (while (and target (not (gethash target slime-sprof--positions)))
+      (setq target (cdr target)))
+    (let ((pos (gethash (or target heaviest (car matches))
+                        slime-sprof--positions)))
       (when pos
         (goto-char pos)
         (slime-sprof--tree-goto-name))
@@ -1762,6 +1784,72 @@ views, and stack up; \\[slime-sprof-pop-transform] undoes the last one:
           ;; The tree shifts rather than scroll horizontally.
           (set-window-hscroll window 0)
           (set-window-point window (point)))))))
+
+(defun slime-sprof--tree-remap-key (transform key inverted)
+  "Return KEY, a node key of the tree, after TRANSFORM, or nil.
+The key of a node of the top-down tree is the beginning of the stacks
+through it, reversed; that of the inverted tree, their end.  Either
+way, TRANSFORM applies to the stack fragment as to whole stacks.  In
+the inverted tree, a fragment without a function that TRANSFORM looks
+for may still be part of a stack with it, and is kept."
+  (let* ((fragment (vconcat (if inverted key (reverse key))))
+         (result (if (and inverted
+                          (memq (car transform)
+                                '(focus-function drop-function))
+                          (not (cl-position (cadr transform) fragment)))
+                     fragment
+                   (slime-sprof--apply-transform transform fragment
+                                                 (slime-sprof--profile)))))
+    (when (and result (> (length result) 0))
+      (if inverted
+          (append result nil)
+        (nreverse (append result nil))))))
+
+(defun slime-sprof--tree-remap (transform)
+  "Make the tree's expanded nodes and point follow TRANSFORM.
+Map each through it, as the Firefox Profiler does with its selected
+call node.  Point goes to where its node went, or if TRANSFORM drops
+it, to the nearest caller it keeps."
+  (when (and slime-sprof--expanded slime-sprof--root)
+    (let* ((inverted (and (eq slime-sprof--view 'tree)
+                          (slime-sprof-state-inverted (slime-sprof--state))))
+           (key (slime-sprof--tree-key-at-point))
+           (target nil)
+           (expanded (make-hash-table :test 'equal)))
+      (maphash (lambda (k _)
+                 (let ((new (slime-sprof--tree-remap-key transform k inverted)))
+                   (when new (puthash new t expanded))))
+               slime-sprof--expanded)
+      (while (and key (not target))
+        (setq target (slime-sprof--tree-remap-key transform key inverted)
+              key (cdr key)))
+      (when target
+        (let ((ancestor (cdr target)))
+          (while ancestor
+            (puthash ancestor t expanded)
+            (setq ancestor (cdr ancestor)))))
+      (push (list (1- (length (slime-sprof-state-transforms
+                               (slime-sprof--state))))
+                  inverted
+                  (slime-sprof--tree-key-at-point)
+                  slime-sprof--expanded)
+            slime-sprof--tree-history)
+      (setq slime-sprof--expanded expanded
+            slime-sprof--tree-target target))))
+
+(defun slime-sprof--tree-restore (step)
+  "Restore point and the expanded nodes from before transform STEP + 1.
+See `slime-sprof--tree-history'."
+  (let ((inverted (slime-sprof-state-inverted (slime-sprof--state)))
+        (entry nil))
+    (while (and slime-sprof--tree-history
+                (>= (car (car slime-sprof--tree-history)) step))
+      (setq entry (pop slime-sprof--tree-history)))
+    (when (and entry
+               (= (nth 0 entry) step)
+               (eq (nth 1 entry) inverted))
+      (setq slime-sprof--expanded (nth 3 entry)
+            slime-sprof--tree-target (nth 2 entry)))))
 
 (defun slime-sprof--tree-any-expanded-p ()
   "Whether any top-level node of the tree is expanded."
