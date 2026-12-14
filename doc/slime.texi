@@ -3133,7 +3133,7 @@ Toggle exclusion of swank functions from the report.
 
 @end table
 
-@subsection Call tree, flame graph and sandwich views
+@subsection Call tree, flame graph, sandwich and stack chart views
 
 These views work from every sampled stack, rather than from the call
 graph above, and mimic the Firefox Profiler and speedscope.  They
@@ -3157,6 +3157,18 @@ Selecting a function shows its callers above its callees, all its
 calls merged, as flame graphs if the @code{flamegraph} package is
 available (see @code{slime-sprof-use-flamegraph}) and as trees
 otherwise.
+
+@cmditem{slime-sprof-stack-chart}
+Show the stack chart of one thread: a timeline where each box is a
+call, as wide as the samples it lasted, under its caller.  It needs the
+@code{flamegraph} package, and samples whose time was recorded, which
+@code{slime-sprof-start} asks for when SBCL supports it (sb-sprof's
+@code{:record-timing}).
+
+@cmditem{slime-sprof-load-profile}
+Load a profile saved with @code{slime-sprof-export}, with its
+transforms and filters, and show its call tree.  Its functions' source
+and disassembly are not available.
 @end table
 
 The following keys are defined in every view.  In flame graphs, the
@@ -3164,8 +3176,14 @@ transforms are under the @kbd{x} prefix, as their own keys are taken
 by @code{flamegraph-mode}.
 
 @table @kbd
-@item 1, 2, 3
-Switch to the call tree, flame graph or sandwich view.
+@kbditem{?, slime-sprof-menu}
+Show a menu of the commands, if the @code{transient} package is
+available (it is part of Emacs 28 and later).
+@item 1, 2, 3, 4
+Switch to the call tree, flame graph, sandwich or stack chart view.
+@kbditem{|, slime-sprof-sandwich-toggle-graphs}
+Show callers and callees in the sandwich view as flame graphs or as
+call trees.
 @kbditem{/, slime-sprof-filter}
 Show only the samples whose stack has a function matching a string
 (comma-separated alternatives, case-insensitive).
@@ -3177,6 +3195,9 @@ them.
 Show the samples of one thread, or of all of them.
 @kbditem{H, slime-sprof-toggle-swank-frames}
 Hide or show the frames of Swank functions.
+@kbditem{=, slime-sprof-describe-function}
+Describe the function at point: its package, its samples, its main
+callers and callees.  In flame graphs, @kbd{d} does too.
 @kbditem{S, slime-sprof-sandwich-function}
 Show the callers and callees of the function at point.
 @item M-., v
@@ -3189,10 +3210,17 @@ Disassemble the function.
 Copy the function's name.
 @kbditem{G, slime-sprof-reload}
 Fetch the latest profile from Lisp.
+@kbditem{E, slime-sprof-export}
+Save the profile to a file, after a report of what the views show.  A
+file name ending in @file{.folded} saves instead the stacks shown, in
+the folded stacks format of other flame graph tools.
 @end table
 
 Transforms rewrite the sampled stacks, and pile up, as in the Firefox
-Profiler, whose keys they use; the header line lists them.
+Profiler, whose keys they use.  The header line lists them as
+breadcrumbs: clicking one goes back to it.  When they do not fit, the
+middle ones are replaced by an ellipsis, which offers them in a menu.
+@kbd{x} shows a menu of the transforms.
 
 @table @kbd
 @kbditem{F, slime-sprof-focus-subtree}
@@ -3215,14 +3243,18 @@ Collapse direct recursive calls of the function.
 Collapse consecutive frames from the function's package into one.
 @kbditem{DEL, slime-sprof-pop-transform}
 Undo the last transform; with a prefix argument, all of them.
+@kbditem{B, slime-sprof-pop-to-transform}
+Go back to a step of the transforms, chosen in the minibuffer.
 @end table
 
 In the call tree, @kbd{TAB} or @kbd{RET} expands or collapses a node,
 @kbd{*} expands its whole subtree, @kbd{left} and @kbd{right} collapse
 and expand or move to the caller and first callee, @kbd{i} inverts the
-tree, and @kbd{M-n} and @kbd{M-p} move between search matches.  In the
-function table, @kbd{RET} selects a function and @kbd{o} changes the
-sort column.
+tree, and @kbd{M-n} and @kbd{M-p} move between search matches.  Rather
+than scroll horizontally, which would hide the numbers, a deep tree is
+shifted left as needed to show the function at point; lines of
+shallower nodes then begin with @samp{@guilsinglleft{}}.  In the function table,
+@kbd{RET} selects a function and @kbd{o} changes the sort column.
 
 @node xterm-color
 @section xterm-color

@@ -12,6 +12,10 @@
 ;;;   main b        4   (thread 1)
 ;;;   main a b a b  1   (thread 0)
 ;;;   main malloc   1   (thread 1)
+;;;
+;;; The timeline, in the order the samples were taken:
+;;;   thread 0: main a b x2, main a c x2, main a b, main a b a b
+;;;   thread 1: main b x2, main malloc, main b x2
 
 (defun slime-sprof-tests--profile ()
   (slime-sprof--parse-profile
@@ -32,7 +36,8 @@
               (1 2)                     ; 5: main a b a
               (2 5)                     ; 6: main a b a b
               (4 0))                    ; 7: main malloc
-     :samples ((2 0 3) (3 0 2) (4 1 4) (6 0 1) (7 1 1)))))
+     :samples ((2 0 3) (3 0 2) (4 1 4) (6 0 1) (7 1 1))
+     :timeline ((2 0 2) (4 1 2) (3 0 2) (2 0 1) (7 1 1) (4 1 2) (6 0 1)))))
 
 (defun slime-sprof-tests--stacks (samples)
   "Return SAMPLES as a sorted list of (STACK-AS-LIST . COUNT)."
@@ -185,6 +190,118 @@ outermost frame."
     (should (equal (car table) [0 0 8 2 1]))
     (should (equal (cdr table) [11 6 8 2 1]))))
 
+(define-slime-ert-test sprof-timeline ()
+  "The timeline keeps the order of the samples; the stack chart's tree
+merges only consecutive calls."
+  (let ((state (slime-sprof--make-state (slime-sprof-tests--profile) nil)))
+    (should (eql (slime-sprof--timeline-thread state) 0))
+    (should (equal (mapcar (lambda (s) (cons (append (car s) nil) (cdr s)))
+                           (slime-sprof--timeline state))
+                   '(((0 1 2) . 2) ((0 1 3) . 2) ((0 1 2) . 1)
+                     ((0 1 2 1 2) . 1))))
+    (should (equal (slime-sprof-tests--tree
+                    (slime-sprof--stack-chart-tree (slime-sprof--timeline state)))
+                   '(nil 6 0 (0 6 0 (1 6 0 (2 2 2) (3 2 2)
+                                       (2 2 1 (1 1 0 (2 1 1))))))))
+    (setf (slime-sprof-state-thread state) 1
+          (slime-sprof-state-timeline state) :none)
+    (should (equal (slime-sprof-tests--tree
+                    (slime-sprof--stack-chart-tree (slime-sprof--timeline state)))
+                   '(nil 5 0 (0 5 0 (2 2 2) (4 1 1) (2 2 2)))))))
+
+(define-slime-ert-test sprof-breadcrumbs ()
+  "Breadcrumbs elide the middle steps to fit, and lead back to a step."
+  (let ((slime-sprof--state (slime-sprof--make-state
+                             (slime-sprof-tests--profile) nil)))
+    (setf (slime-sprof-state-transforms slime-sprof--state)
+          '((drop-function 3) (merge-function 2) (focus-function 1)))
+    (should (equal (substring-no-properties
+                    (slime-sprof--breadcrumbs slime-sprof--state))
+                   "CPU · all threads › Focus: FOO::A › Merge: FOO::B › Drop: BAR::C"))
+    (let ((short (slime-sprof--breadcrumbs slime-sprof--state 50)))
+      (should (equal (substring-no-properties short)
+                     "CPU · all threads › … 2 more › Drop: BAR::C"))
+      (should (eq (get-text-property (string-match "…" short)
+                                     'slime-sprof-crumb short)
+                  'menu)))
+    (slime-sprof--pop-to 1)
+    (should (equal (slime-sprof-state-transforms slime-sprof--state)
+                   '((focus-function 1))))
+    (should (equal (slime-sprof--abbreviate "(LAMBDA (X) :IN FOO::BAR)" 15)
+                   "(LAMBDA…O::BAR)"))))
+
+(define-slime-ert-test sprof-export-and-load ()
+  "An exported profile starts with a report, and loads back with its
+transforms; folded stacks have one line per stack shown."
+  (let ((slime-sprof--state (slime-sprof--make-state
+                             (slime-sprof-tests--profile) nil))
+        (file (make-temp-file "slime-sprof" nil ".sprof"))
+        (folded (make-temp-file "slime-sprof" nil ".folded")))
+    (unwind-protect
+        (progn
+          ;; A collapsed package adds a pseudo-function to the profile.
+          (setf (slime-sprof-state-transforms slime-sprof--state)
+                (list (list 'collapse-package "FOO"
+                            (slime-sprof--package-function
+                             (slime-sprof--profile) "FOO"))))
+          (slime-sprof-export file)
+          (slime-sprof-export folded)
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (looking-at ";;; -\\*- mode: lisp-data"))
+            (should (search-forward ";;;         8  72.7%        10  90.9%  FOO (package)"
+                                    nil t)))
+          (with-temp-buffer
+            (insert-file-contents folded)
+            (should (equal (sort (split-string (buffer-string) "\n" t) #'string<)
+                           '("MAIN;FOO_(package) 1" "MAIN;FOO_(package) 3"
+                             "MAIN;FOO_(package) 4"
+                             "MAIN;FOO_(package);BAR::C 2" "MAIN;malloc 1"))))
+          (let ((old slime-sprof--state))
+            (slime-sprof-load-profile file)
+            (should-not (eq slime-sprof--state old))
+            (should (equal (slime-sprof-state-transforms slime-sprof--state)
+                           '((collapse-package "FOO" 5))))
+            (should (equal (slime-sprof-tests--stacks
+                            (slime-sprof--samples slime-sprof--state))
+                           (slime-sprof-tests--stacks
+                            (slime-sprof--samples old))))
+            (should (equal (slime-sprof-tests--stacks
+                            (slime-sprof--timeline slime-sprof--state))
+                           (slime-sprof-tests--stacks
+                            (slime-sprof--timeline old))))))
+      (delete-file file)
+      (delete-file folded)
+      (dolist (name '("*slime-sprof call tree*"))
+        (when (get-buffer name) (kill-buffer name))))))
+
+(define-slime-ert-test sprof-menus ()
+  "The transient menus can be defined."
+  (when (require 'transient nil t)
+    (slime-sprof--define-menus)
+    (should (commandp 'slime-sprof--menu))
+    (should (commandp 'slime-sprof--transform-menu))))
+
+(define-slime-ert-test sprof-tree-shift ()
+  "A shifted tree drops the indentation of the levels shifted, and marks
+the lines of shallower nodes."
+  (let ((slime-sprof--state (slime-sprof--make-state
+                             (slime-sprof-tests--profile) nil))
+        (buffer (get-buffer-create " *slime-sprof-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (slime-sprof-tree-mode)
+          (setq slime-sprof--view 'tree)
+          (slime-sprof--tree-refresh)
+          (should (string-match-p "  ▾ MAIN\n +[0-9].*    ▾ FOO::A\n"
+                                  (buffer-string)))
+          (setq slime-sprof--tree-shift 1)
+          (slime-sprof--tree-render)
+          (should (string-match-p "shifted 1 levels" (buffer-string)))
+          (should (string-match-p "  ‹▾ MAIN\n +[0-9].*  ▾ FOO::A\n"
+                                  (buffer-string))))
+      (kill-buffer buffer))))
+
 (define-slime-ert-test sprof-tree-view ()
   "The call tree view expands the heaviest path and follows transforms."
   (let ((slime-sprof--state (slime-sprof--make-state
@@ -198,7 +315,8 @@ outermost frame."
           (should (equal (slime-sprof-node-func
                           (get-text-property (point) 'slime-sprof-node))
                          2))
-          (should (string-match-p "^ +1   9\\.1% +1 +FOO::B$" (buffer-string)))
+          (should (string-match-p "^ +1   9\\.1% +1 +FOO::B$"
+                                  (buffer-string)))
           (slime-sprof-merge-function)
           (should (equal (slime-sprof-state-transforms slime-sprof--state)
                          '((merge-function 2))))
@@ -206,9 +324,8 @@ outermost frame."
           (slime-sprof-pop-transform)
           (should (string-match-p "FOO::B" (buffer-string)))
           (slime-sprof-tree-toggle-inverted)
-          (goto-char (point-min))
-          (forward-line 1)
-          (should (looking-at " +8 +72\\.7% +8  ▾ FOO::B")))
+          (should (string-match-p "\n +8 +72\\.7% +8  ▾ FOO::B\n"
+                                  (buffer-string))))
       (kill-buffer buffer))))
 
 (def-slime-test (sprof-fetch-profile (:fails-for "ccl" "ecl" "clisp" "abcl"
@@ -236,6 +353,14 @@ outermost frame."
     (with-current-buffer "*slime-sprof call tree*"
       (slime-check "Call tree has samples"
         (> (slime-sprof-node-total slime-sprof--root) 0))
+      (slime-check "The timeline has at most every sample"
+        ;; It only has samples with timing, which some SBCLs lack.
+        (let ((profile (slime-sprof--profile)))
+          (cl-flet ((total (samples)
+                      (cl-loop for sample across (or samples [])
+                               sum (aref sample 2))))
+            (<= (total (slime-sprof-profile-timeline profile))
+                (total (slime-sprof-profile-samples profile))))))
       (setq done t))
     (kill-buffer "*slime-sprof call tree*")
     (slime-check "Done" done)))

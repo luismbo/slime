@@ -258,7 +258,13 @@ The result is a plist:
   :STACKS     a list of (FUNCTION-ID PREFIX), indexed by stack id, where
               PREFIX is the id of the stack of the caller, or NIL for
               an outermost frame
-  :SAMPLES    a list of (STACK-ID THREAD-INDEX COUNT)"
+  :SAMPLES    a list of (STACK-ID THREAD-INDEX COUNT)
+  :TIMELINE   the samples of each thread in the order they were taken,
+              as a list of (STACK-ID THREAD-INDEX COUNT) where COUNT is
+              the number of consecutive identical samples.  Only samples
+              with timing information are included: sb-sprof does not
+              record the order of the others.  See START-PROFILING's
+              :RECORD-TIMING."
   (unless (fboundp 'sb-sprof::map-traces)
     (error "This SBCL is too old: its sb-sprof lacks MAP-TRACES."))
   (let ((samples (ensure-samples)))
@@ -272,7 +278,10 @@ The result is a plist:
           (thread-ids (make-hash-table :test 'eq))
           (threads '())
           (counts (make-hash-table :test 'equal))
-          (order '()))
+          (order '())
+          (timed '())
+          (wall-time (let ((symbol (find-symbol "TRACE-WALL-TIME" :sb-sprof)))
+                       (and symbol (fboundp symbol) (fdefinition symbol)))))
       (setf *profile-debug-infos*
             (make-array 64 :adjustable t :fill-pointer 0))
       (labels ((intern-function (debug-info)
@@ -317,10 +326,14 @@ The result is a plist:
                 (setf stack (intern-stack stack (intern-function debug-info))))
               trace)
              (when stack
-               (let ((key (cons stack (intern-thread thread))))
+               (let* ((thread-index (intern-thread thread))
+                      (key (cons stack thread-index))
+                      (time (and wall-time (funcall wall-time trace))))
                  (unless (nth-value 1 (gethash key counts))
                    (push key order))
-                 (incf (gethash key counts 0))))))
+                 (incf (gethash key counts 0))
+                 (when time
+                   (push (list time thread-index stack) timed))))))
          samples))
       (list :mode (sb-sprof::samples-mode samples)
             :interval (sb-sprof::samples-sample-interval samples)
@@ -329,7 +342,27 @@ The result is a plist:
             :stacks (reverse stacks)
             :samples (loop for key in (reverse order)
                            collect (list (car key) (cdr key)
-                                         (gethash key counts)))))))
+                                         (gethash key counts)))
+            :timeline (samples-timeline timed)))))
+
+(defun samples-timeline (timed)
+  "Return the timeline of TIMED, a list of (TIME THREAD-INDEX STACK-ID).
+It is ordered by thread, then time, and consecutive identical samples
+are merged into (STACK-ID THREAD-INDEX COUNT)."
+  (let ((timeline '()))
+    (dolist (sample (sort timed (lambda (a b)
+                                  (or (< (second a) (second b))
+                                      (and (= (second a) (second b))
+                                           (< (first a) (first b)))))))
+      (destructuring-bind (time thread-index stack) sample
+        (declare (ignore time))
+        (let ((last (first timeline)))
+          (if (and last
+                   (eql (first last) stack)
+                   (eql (second last) thread-index))
+              (incf (third last))
+              (push (list stack thread-index 1) timeline)))))
+    (nreverse timeline)))
 
 (defun profile-debug-info (id)
   (if (and (integerp id) (< -1 id (length *profile-debug-infos*)))
@@ -342,8 +375,18 @@ The result is a plist:
 (defslimefun swank-sprof-function-source-location (id)
   (debug-info-source-location (profile-debug-info id)))
 
+(defun record-timing-supported-p ()
+  "Whether sb-sprof can record when samples are taken, as the timeline
+needs."
+  (member (find-symbol "RECORD-TIMING" :sb-sprof)
+          (sb-kernel:%fun-lambda-list #'sb-sprof:start-profiling)
+          :key (lambda (parameter)
+                 (if (consp parameter) (first parameter) parameter))))
+
 (defslimefun swank-sprof-start (&key (mode :cpu))
-  (sb-sprof:start-profiling :mode mode))
+  (if (record-timing-supported-p)
+      (sb-sprof:start-profiling :mode mode :record-timing t)
+      (sb-sprof:start-profiling :mode mode)))
 
 (defslimefun swank-sprof-stop ()
   (sb-sprof:stop-profiling))
