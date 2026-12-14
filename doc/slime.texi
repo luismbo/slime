@@ -3174,6 +3174,14 @@ name there instead, or for a local function or lambda, the function it
 is in.  Their disassembly is not available.
 @end table
 
+Each profile is shown in one buffer, named after the connection it was
+fetched from (@samp{*slime-sprof: sbcl*}) or the file it was loaded
+from, which keeps its name as it switches views; loading a file again
+gives it another buffer.  The sandwich view adds two buffers for the
+callers and callees, which go away when another view is shown.  In the
+header line, clicking the name of the view or of the thread offers the
+other views or threads.
+
 The following keys, and those of the transforms below, are the same in
 every view, flame graphs and stack charts included.
 

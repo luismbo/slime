@@ -39,6 +39,20 @@
      :samples ((2 0 3) (3 0 2) (4 1 4) (6 0 1) (7 1 1))
      :timeline ((2 0 2) (4 1 2) (3 0 2) (2 0 1) (7 1 1) (4 1 2) (6 0 1)))))
 
+(defun slime-sprof-tests--graph-buffer (view)
+  "Return a scratch buffer for a flame graph or stack chart VIEW."
+  (let ((buffer (get-buffer-create " *slime-sprof-test*")))
+    (with-current-buffer buffer
+      (setq slime-sprof--view view))
+    buffer))
+
+(defun slime-sprof-tests--kill-buffers ()
+  "Kill every profile buffer, and the help buffer."
+  (dolist (buffer (buffer-list))
+    (when (or (string-prefix-p "*slime-sprof: " (buffer-name buffer))
+              (equal (buffer-name buffer) (help-buffer)))
+      (kill-buffer buffer))))
+
 (defun slime-sprof-tests--stacks (samples)
   "Return SAMPLES as a sorted list of (STACK-AS-LIST . COUNT)."
   (sort (mapcar (lambda (s) (cons (append (car s) nil) (cdr s))) samples)
@@ -272,8 +286,7 @@ transforms; folded stacks have one line per stack shown."
                             (slime-sprof--timeline old))))))
       (delete-file file)
       (delete-file folded)
-      (dolist (name '("*slime-sprof call tree*"))
-        (when (get-buffer name) (kill-buffer name))))))
+      (slime-sprof-tests--kill-buffers))))
 
 (define-slime-ert-test sprof-definition-name ()
   "Frames are looked up by the name of the global function they are in."
@@ -327,8 +340,7 @@ uses without a Lisp, unless their files are missing."
             (should-error (slime-sprof--show-source 4) :type 'user-error)))
       (delete-file source)
       (delete-file file)
-      (when (get-buffer "*slime-sprof call tree*")
-        (kill-buffer "*slime-sprof call tree*")))))
+      (slime-sprof-tests--kill-buffers))))
 
 (define-slime-ert-test sprof-menus ()
   "The transient menus can be defined."
@@ -365,8 +377,7 @@ and map their frames back to the profile's functions."
     (let ((slime-sprof--state (slime-sprof--make-state
                                (slime-sprof-tests--profile) nil)))
       (dolist (view '(flamegraph stack-chart))
-        (let ((buffer (slime-sprof--flamegraph-buffer " *slime-sprof-test*"
-                                                      view)))
+        (let ((buffer (slime-sprof-tests--graph-buffer view)))
           (unwind-protect
               (with-current-buffer buffer
                 (slime-sprof--flamegraph-refresh)
@@ -493,18 +504,18 @@ and map their frames back to the profile's functions."
 (define-slime-ert-test sprof-describe-sandwich ()
   "The description's \"Callers and callees\" quits it for the sandwich view,
 shown from the profile view the description came from."
-  (let ((slime-sprof--state (slime-sprof--make-state
-                             (slime-sprof-tests--profile) nil))
+  (let ((state (slime-sprof--make-state (slime-sprof-tests--profile) nil))
         (slime-sprof-use-flamegraph nil))
     (save-window-excursion
       (unwind-protect
-          (let ((tree (slime-sprof--view-buffer "*slime-sprof call tree*"
-                                                'slime-sprof-tree-mode 'tree)))
+          (progn
             (delete-other-windows)
-            (switch-to-buffer tree)
-            (slime-sprof--tree-refresh)
-            (let ((origin (selected-window)))
-              (slime-sprof-describe-function 1)
+            (let* ((main (slime-sprof--show 'tree state))
+                   (origin (get-buffer-window main)))
+              (select-window origin)
+              (delete-other-windows)
+              (with-current-buffer main
+                (slime-sprof-describe-function 1))
               (let ((help (get-buffer-window (help-buffer))))
                 (should help)
                 (select-window help)
@@ -514,15 +525,13 @@ shown from the profile view the description came from."
                   (push-button (1- (point))))
                 (should-not (get-buffer-window (help-buffer)))
                 (should (eq (selected-window) origin))
-                (should (eq (window-buffer origin)
-                            (get-buffer "*slime-sprof sandwich*")))
-                (should (get-buffer-window "*slime-sprof callers*"))
-                (should (eql (slime-sprof-state-selected slime-sprof--state)
-                             1)))))
-        (dolist (name (list "*slime-sprof sandwich*" "*slime-sprof callers*"
-                            "*slime-sprof callees*" "*slime-sprof call tree*"
-                            (help-buffer)))
-          (when (get-buffer name) (kill-buffer name)))))))
+                (should (eq (window-buffer origin) main))
+                (should (eq (buffer-local-value 'slime-sprof--view main)
+                            'table))
+                (should (get-buffer-window
+                         (slime-sprof--buffer-name state 'callers)))
+                (should (eql (slime-sprof-state-selected state) 1)))))
+        (slime-sprof-tests--kill-buffers)))))
 
 (define-slime-ert-test sprof-downcase-names ()
   "Names are downcased on request, but not strings, |symbols| or C names."
@@ -592,8 +601,7 @@ shown from the profile view the description came from."
     (let ((slime-sprof--state (slime-sprof--make-state
                                (slime-sprof-tests--profile) nil))
           (slime-sprof-downcase-names t)
-          (buffer (slime-sprof--flamegraph-buffer " *slime-sprof-test*"
-                                                  'flamegraph)))
+          (buffer (slime-sprof-tests--graph-buffer 'flamegraph)))
       (unwind-protect
           (with-current-buffer buffer
             (let ((slime-sprof-flame-graph-orientation 'top-down))
@@ -633,25 +641,113 @@ shown from the profile view the description came from."
       (should (string-match-p "not found" (car messages))))))
 
 (define-slime-ert-test sprof-view-from-sandwich-side ()
-  "Switching views from the callers' window drops the sandwich's windows."
-  (let ((slime-sprof--state (slime-sprof--make-state
-                             (slime-sprof-tests--profile) nil))
+  "Switching views from the callers' window uses the profile's window,
+and kills the sandwich view's callers and callees."
+  (let ((state (slime-sprof--make-state (slime-sprof-tests--profile) nil))
         (slime-sprof-use-flamegraph nil))
     (save-window-excursion
       (unwind-protect
           (progn
             (delete-other-windows)
-            (slime-sprof--sandwich-select 1)
-            (let ((table (get-buffer-window "*slime-sprof sandwich*")))
-              (select-window (get-buffer-window "*slime-sprof callers*"))
-              (slime-sprof-call-tree)
-              (should (eq (selected-window) table))
-              (should (eq (window-buffer) (get-buffer "*slime-sprof call tree*")))
-              (should-not (get-buffer-window "*slime-sprof callers*"))
-              (should-not (get-buffer-window "*slime-sprof callees*"))))
-        (dolist (name '("*slime-sprof sandwich*" "*slime-sprof callers*"
-                        "*slime-sprof callees*" "*slime-sprof call tree*"))
-          (when (get-buffer name) (kill-buffer name)))))))
+            (let ((main (slime-sprof--show 'tree state)))
+              (select-window (get-buffer-window main))
+              (delete-other-windows)
+              (with-current-buffer main
+                (slime-sprof-sandwich-function))
+              (let ((window (get-buffer-window main))
+                    (callers (get-buffer (slime-sprof--buffer-name
+                                          state 'callers))))
+                (should callers)
+                (select-window (get-buffer-window callers))
+                (with-current-buffer callers
+                  (slime-sprof-call-tree))
+                (should (eq (selected-window) window))
+                (should (eq (window-buffer) main))
+                (should (eq (buffer-local-value 'slime-sprof--view main)
+                            'tree))
+                (should-not (buffer-live-p callers))
+                (should-not (get-buffer (slime-sprof--buffer-name
+                                         state 'callees)))
+                (should (one-window-p)))))
+        (slime-sprof-tests--kill-buffers)))))
+
+(define-slime-ert-test sprof-profile-buffers ()
+  "Each profile has one buffer, whose name it keeps across views, and
+loaded profiles get buffers of their own."
+  (let ((state (slime-sprof--make-state (slime-sprof-tests--profile) nil))
+        (file (make-temp-file "slime-sprof" nil ".sprof"))
+        (slime-sprof-use-flamegraph nil))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (setf (slime-sprof-state-name state) "test")
+            (let ((main (slime-sprof--show 'tree state)))
+              (should (equal (buffer-name main) "*slime-sprof: test*"))
+              (with-current-buffer main
+                (slime-sprof-export file)
+                (slime-sprof-sandwich-function))
+              (should (= (length (slime-sprof--buffers state)) 3))
+              (with-current-buffer main
+                (slime-sprof--show 'tree state))
+              (should (equal (slime-sprof--buffers state) (list main)))
+              ;; The tree's point survives other views.
+              (with-current-buffer main
+                (let ((key (slime-sprof--tree-key-at-point)))
+                  (should key)
+                  (slime-sprof--show 'table state)
+                  (should (eq slime-sprof--view 'table))
+                  (slime-sprof--show 'tree state)
+                  (should (equal (slime-sprof--tree-key-at-point) key))))
+              ;; Loading the file twice makes two more profiles.
+              (slime-sprof-load-profile file)
+              (slime-sprof-load-profile file)
+              (let* ((name (file-name-nondirectory file))
+                     (one (get-buffer (format "*slime-sprof: %s*" name)))
+                     (two (get-buffer (format "*slime-sprof: %s<2>*" name))))
+                (should one)
+                (should two)
+                (should (= (length (slime-sprof--buffers)) 3))
+                ;; Transforms in one profile leave the others alone.
+                (with-current-buffer one
+                  (slime-sprof-drop-function))
+                (should (slime-sprof-state-transforms
+                         (buffer-local-value 'slime-sprof--state one)))
+                (should-not (slime-sprof-state-transforms
+                             (buffer-local-value 'slime-sprof--state two)))
+                (should-not (slime-sprof-state-transforms state)))))
+        (delete-file file)
+        (slime-sprof-tests--kill-buffers)))))
+
+(define-slime-ert-test sprof-header-menus ()
+  "The view and thread in the header line open menus when clicked."
+  (let ((state (slime-sprof--make-state (slime-sprof-tests--profile) nil)))
+    (save-window-excursion
+      (unwind-protect
+          (with-current-buffer (slime-sprof--show 'tree state)
+            (let ((header (slime-sprof--header-line)))
+              (should (eq (get-text-property (string-match "Call tree" header)
+                                             'slime-sprof-crumb header)
+                          'view))
+              (should (eq (get-text-property (string-match "all threads"
+                                                           header)
+                                             'slime-sprof-crumb header)
+                          'thread)))
+            (should (equal (mapcar (lambda (item) (aref item 0))
+                                   (cdr (slime-sprof--view-menu)))
+                           '("Call tree" "Inverted call tree" "Flame graph"
+                             "Sandwich" "Stack chart")))
+            (should (equal (mapcar (lambda (item) (aref item 0))
+                                   (cdr (slime-sprof--thread-menu)))
+                           '("All threads" "0: main thread (6 samples)"
+                             "1: worker (5 samples)")))
+            (slime-sprof--set-thread 1)
+            (should (eql (slime-sprof-state-thread state) 1))
+            (slime-sprof--show-tree t)
+            (should (slime-sprof-state-inverted state))
+            (should (string-match-p "Inverted call tree"
+                                    (slime-sprof--header-line))))
+        (slime-sprof-tests--kill-buffers)))))
 
 (def-slime-test (sprof-fetch-profile (:fails-for "ccl" "ecl" "clisp" "abcl"
                                                  "allegro" "lispworks"))
@@ -666,16 +762,17 @@ shown from the profile view the description came from."
                                     (cl:setq x (cl:logxor x (cl:* i 3)))))
                 (swank:swank-sprof-stop)
                 nil))
-  (let ((done nil))
+  (let ((done nil)
+        (name (format "*slime-sprof: %s*" (slime-connection-name))))
     (slime-sprof-call-tree t)
     (slime-wait-condition "profile fetched"
                           (lambda ()
-                            (let ((buffer (get-buffer "*slime-sprof call tree*")))
+                            (let ((buffer (get-buffer name)))
                               (and buffer
                                    (with-current-buffer buffer
                                      (> (buffer-size) 0)))))
                           10)
-    (with-current-buffer "*slime-sprof call tree*"
+    (with-current-buffer name
       (slime-check "Call tree has samples"
         (> (slime-sprof-node-total slime-sprof--root) 0))
       (slime-check "The timeline has at most every sample"
@@ -706,7 +803,7 @@ shown from the profile view the description came from."
                     (assq :location (plist-get data :locations)))))
             (delete-file file))))
       (setq done t))
-    (kill-buffer "*slime-sprof call tree*")
+    (kill-buffer name)
     (slime-check "Done" done)))
 
 (provide 'slime-sprof-tests)

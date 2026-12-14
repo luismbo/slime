@@ -291,9 +291,11 @@ without its sources."
 ;;;     --> call tree (top-down or inverted), flame graph, or
 ;;;         function table plus callers and callees of one function
 ;;;
-;;; All views share one state (`slime-sprof--state'): a transform
-;;; pushed in one is reflected in the others, as in the Firefox
-;;; Profiler.
+;;; Each profile is shown in one buffer, whose view changes in place,
+;;; plus the callers and callees of the sandwich view.  Those buffers
+;;; share the profile's state (`slime-sprof--state'): a transform pushed
+;;; in one is reflected in the others, as in the Firefox Profiler.
+;;; Profiles loaded from files have buffers of their own.
 ;;;
 ;;; Flame graphs and stack charts are drawn by lib/slime-flamegraph.el,
 ;;; a copy of emacs-flamegraph's flamegraph.el with its definitions
@@ -331,9 +333,8 @@ Longer names are shortened by eliding their middle."
   "Set SYMBOL to VALUE and redisplay the profile views.
 This is the :set function of the options that change how they look."
   (set-default symbol value)
-  (when (and (boundp 'slime-sprof--state) slime-sprof--state
-             (fboundp 'slime-sprof--refresh-all))
-    (slime-sprof--refresh-all)))
+  (when (fboundp 'slime-sprof--refresh-all)
+    (slime-sprof--refresh-all t)))
 
 (defcustom slime-sprof-downcase-names nil
   "Whether to show the names of Lisp functions in lower case.
@@ -565,14 +566,20 @@ THREAD is the index of the thread shown, or nil for all of them.
 TRANSFORMS is the list of applied call tree transforms, most recent
 first.  FILTER and SEARCH are strings or nil.  SELECTED is the function
 selected in the sandwich view.  SAMPLES and TIMELINE cache the
-transformed samples and timeline."
-  profile connection
+transformed samples and timeline.  NAME names the profile's buffers:
+see `slime-sprof--buffer-name'.  TREE is the call tree's expanded nodes
+and point, kept while other views are shown: see
+`slime-sprof--set-view'."
+  profile connection (name "profile") (tree nil)
   (thread nil) (transforms nil) (filter nil) (search nil)
   (hide-swank nil) (inverted nil) (selected nil)
   (samples :none) (timeline :none))
 
-(defvar slime-sprof--state nil
-  "The `slime-sprof-state' shared by all profile views.")
+(defvar-local slime-sprof--state nil
+  "The `slime-sprof-state' of the profile shown in the current buffer.
+Its default value is used where no buffer has one, as in tests.")
+;; Keep it when a buffer changes views, and so major modes.
+(put 'slime-sprof--state 'permanent-local t)
 
 (defvar-local slime-sprof--view nil
   "The kind of profile view in the current buffer, or nil.
@@ -944,7 +951,9 @@ times it recurses."
 ;;;;; Fetching
 
 (defun slime-sprof--fetch (continuation)
-  "Fetch the last profile from Lisp, make it current and call CONTINUATION."
+  "Fetch the last profile from Lisp and call CONTINUATION with its state.
+The profile is named after the connection, so that it replaces the last
+one fetched from it."
   (let ((connection (slime-connection)))
     (message "Fetching profile...")
     (slime-eval-async '(swank:swank-sprof-get-profile)
@@ -952,18 +961,142 @@ times it recurses."
         (if (null data)
             (message "No profiling data")
           (message "Fetching profile...done")
-          (setq slime-sprof--state
-                (slime-sprof--make-state (slime-sprof--parse-profile data)
-                                         connection))
-          (funcall continuation))))))
+          (let ((state (slime-sprof--make-state
+                        (slime-sprof--parse-profile data) connection)))
+            (setf (slime-sprof-state-name state)
+                  (slime-connection-name connection))
+            (funcall continuation state)))))))
 
 (defun slime-sprof--call-with-profile (reload continuation)
-  "Call CONTINUATION with a profile loaded.
-Fetch a new profile if RELOAD, if none is loaded, or if called from
-outside a profile view."
-  (if (or reload (null slime-sprof--state) (null slime-sprof--view))
+  "Call CONTINUATION with the state of a profile.
+Fetch a new profile if RELOAD, or if called from outside a profile
+view; otherwise use the current buffer's."
+  (if (or reload (null slime-sprof--view) (null slime-sprof--state))
       (slime-sprof--fetch continuation)
-    (funcall continuation)))
+    (funcall continuation slime-sprof--state)))
+
+;;;;; Profile buffers
+;;;
+;;; A profile is shown in one buffer, whose view (call tree, function
+;;; table, flame graph or stack chart) changes in place, as tabs would.
+;;; In the sandwich view, two more buffers show the callers and callees
+;;; of the selected function; leaving the sandwich view kills them.
+
+(defun slime-sprof--buffer-name (state &optional part)
+  "Return the name of STATE's main buffer, or of its PART buffer.
+PART is `callers' or `callees'."
+  (if part
+      (format "*slime-sprof: %s · %s*" (slime-sprof-state-name state) part)
+    (format "*slime-sprof: %s*" (slime-sprof-state-name state))))
+
+(defun slime-sprof--unique-name (name)
+  "Return NAME, or NAME<N>, so that no profile buffer has that name."
+  (let ((unique name) (n 1))
+    (while (get-buffer (format "*slime-sprof: %s*" unique))
+      (setq n (1+ n)
+            unique (format "%s<%d>" name n)))
+    unique))
+
+(defun slime-sprof--buffers (&optional state)
+  "Return the live profile view buffers, only STATE's if given."
+  (cl-loop for buffer in (buffer-list)
+           when (and (buffer-local-value 'slime-sprof--view buffer)
+                     (or (null state)
+                         (eq (buffer-local-value 'slime-sprof--state buffer)
+                             state)))
+           collect buffer))
+
+(defun slime-sprof--state-buffer (state &optional part)
+  "Return STATE's main buffer, or its PART buffer, creating it if needed.
+A buffer of the same name that showed another profile, such as the one
+fetched last time from the same Lisp, now shows STATE, from scratch."
+  (let* ((buffer (get-buffer-create (slime-sprof--buffer-name state part)))
+         (old (buffer-local-value 'slime-sprof--state buffer)))
+    (with-current-buffer buffer
+      (unless (eq old state)
+        (when (and old (null part))
+          (dolist (part '(callers callees))
+            (let ((side (get-buffer (slime-sprof--buffer-name old part))))
+              (when side (slime-sprof--kill-side side)))))
+        ;; Forget the old profile's tree, zoom and so on.
+        (unless (eq major-mode 'fundamental-mode)
+          (let ((inhibit-read-only t))
+            (fundamental-mode)
+            (erase-buffer)))
+        (setq slime-sprof--state state))
+      (setq slime-buffer-connection (slime-sprof-state-connection state)))
+    buffer))
+
+(defun slime-sprof--kill-side (buffer)
+  "Kill BUFFER, a sandwich view's callers or callees, and its windows."
+  (dolist (window (get-buffer-window-list buffer nil t))
+    (unless (one-window-p nil (window-frame window))
+      (delete-window window)))
+  (kill-buffer buffer))
+
+(defvar slime-sprof--expanded)
+(defvar slime-sprof--tree-target)
+
+(defun slime-sprof--set-view (view)
+  "Make the current buffer show VIEW, changing its major mode if needed.
+VIEW is one of `tree', `table', `flamegraph' or `stack-chart', or for
+the sandwich view's buffers, `callers' or `callees'.  The call tree's
+expanded nodes and point are kept in the state while other views are
+shown, and restored unless transforms changed in between."
+  (let ((state (slime-sprof--state)))
+    (when (and (eq slime-sprof--view 'tree) (not (eq view 'tree))
+               slime-sprof--expanded)
+      (setf (slime-sprof-state-tree state)
+            (list (slime-sprof-state-transforms state)
+                  (slime-sprof-state-inverted state)
+                  (copy-hash-table slime-sprof--expanded)
+                  (slime-sprof--tree-key-at-point))))
+    (pcase view
+      ((or `tree `callers `callees)
+       (unless (and (derived-mode-p 'slime-sprof-tree-mode)
+                    (eq slime-sprof--view view))
+         (slime-sprof-tree-mode)
+         (when (eq view 'tree)
+           (let ((saved (slime-sprof-state-tree state)))
+             (when (and saved
+                        (eq (nth 0 saved) (slime-sprof-state-transforms state))
+                        (eq (nth 1 saved) (slime-sprof-state-inverted state)))
+               (setq slime-sprof--expanded (nth 2 saved)
+                     slime-sprof--tree-target (nth 3 saved)))))))
+      (`table
+       (unless (derived-mode-p 'slime-sprof-table-mode)
+         (slime-sprof-table-mode)))
+      ;; `slime-sprof--flamegraph-refresh' sets the mode of graphs.
+      (_ (when (derived-mode-p 'slime-sprof-view-mode)
+           (let ((inhibit-read-only t))
+             (fundamental-mode)
+             (erase-buffer)))))
+    (setq slime-sprof--view view
+          slime-buffer-connection (slime-sprof-state-connection state))))
+
+(defun slime-sprof--show (view state)
+  "Show STATE's profile in VIEW, in its main buffer, and return the buffer.
+From one of STATE's buffers, use the window of the main buffer, after
+removing the sandwich view's callers and callees; from elsewhere, pop to
+the main buffer."
+  (let* ((buffer (slime-sprof--state-buffer state))
+         (here (and slime-sprof--view (eq slime-sprof--state state)))
+         (window (get-buffer-window buffer)))
+    (dolist (part '(callers callees))
+      (let ((side (get-buffer (slime-sprof--buffer-name state part))))
+        (when side
+          (when (and here (eq (window-buffer) side) window)
+            (select-window window))
+          (when (and here (eq (window-buffer) side))
+            (switch-to-buffer buffer))
+          (slime-sprof--kill-side side))))
+    (if here
+        (switch-to-buffer buffer)
+      (pop-to-buffer buffer))
+    (with-current-buffer buffer
+      (slime-sprof--set-view view)
+      (slime-sprof--refresh))
+    buffer))
 
 ;;;;; Common view commands
 
@@ -976,6 +1109,70 @@ outside a profile view."
     (define-key map [header-line mouse-2] 'slime-sprof-breadcrumb-click)
     map)
   "Keymap of the breadcrumbs in header lines.")
+
+(defun slime-sprof--header-menu (label menu)
+  "Return LABEL, for the header line, as a button for MENU when clicked.
+MENU is `view' or `thread'."
+  (propertize label
+              'slime-sprof-crumb menu
+              'mouse-face 'highlight
+              'help-echo (if (eq menu 'view)
+                             "mouse-1: switch views"
+                           "mouse-1: choose a thread")
+              'local-map slime-sprof-breadcrumb-map))
+
+(defun slime-sprof--view-menu ()
+  "Return the menu of views, for the header line."
+  (let ((graphs (slime-sprof--flamegraph-available-p))
+        (timeline (slime-sprof-profile-timeline (slime-sprof--profile))))
+    `("Views"
+      ["Call tree" (slime-sprof--show-tree nil)]
+      ["Inverted call tree" (slime-sprof--show-tree t)]
+      ["Flame graph" slime-sprof-flame-graph :active ,graphs]
+      ["Sandwich" slime-sprof-sandwich]
+      ["Stack chart" slime-sprof-stack-chart
+       :active ,(and graphs timeline t)])))
+
+(defun slime-sprof--show-tree (inverted)
+  "Show the call tree, INVERTED or not."
+  (let ((state (slime-sprof--state)))
+    (if (and (eq slime-sprof--view 'tree)
+             (not (eq inverted (slime-sprof-state-inverted state))))
+        (slime-sprof-tree-toggle-inverted)
+      (unless (eq inverted (slime-sprof-state-inverted state))
+        (setf (slime-sprof-state-inverted state) inverted))
+      (slime-sprof--show 'tree state))))
+
+(defun slime-sprof--thread-choices ()
+  "Return the choices of threads, as (LABEL . THREAD) pairs.
+THREAD is nil for all of them."
+  (let* ((profile (slime-sprof--profile))
+         (threads (slime-sprof-profile-threads profile))
+         (counts (make-vector (length threads) 0)))
+    (cl-loop for sample across (slime-sprof-profile-samples profile)
+             do (aset counts (aref sample 1)
+                      (+ (aref counts (aref sample 1)) (aref sample 2))))
+    (cons (cons "All threads" nil)
+          (cl-loop for i below (length threads)
+                   collect (cons (format "%d: %s (%d samples)" i
+                                         (aref threads i) (aref counts i))
+                                 i)))))
+
+(defun slime-sprof--set-thread (thread)
+  "Show THREAD's samples, or all threads' if THREAD is nil."
+  (setf (slime-sprof-state-thread (slime-sprof--state)) thread)
+  (slime-sprof--invalidate))
+
+(defun slime-sprof--thread-menu ()
+  "Return the menu of threads, for the header line."
+  (let ((current (slime-sprof-state-thread (slime-sprof--state))))
+    (cons "Threads"
+          (mapcar (lambda (choice)
+                    (vector (car choice)
+                            `(slime-sprof--set-thread ,(cdr choice))
+                            :style 'radio
+                            :selected (eql (cdr choice) current)))
+                  (slime-sprof--thread-choices)))))
 
 (defun slime-sprof--crumb (label keep)
   "Return LABEL as a breadcrumb that goes back to its step when clicked.
@@ -996,16 +1193,19 @@ replaced by an ellipsis that offers them in a menu, as in the Firefox
 Profiler.  THREAD, if given, is the thread to name instead of STATE's."
   (let* ((profile (slime-sprof-state-profile state))
          (thread (or thread (slime-sprof-state-thread state)))
-         (root (slime-sprof--crumb
-                (format "%s · %s"
-                        (upcase (substring
-                                 (symbol-name
-                                  (or (slime-sprof-profile-mode profile) :cpu))
-                                 1))
-                        (if thread
-                            (aref (slime-sprof-profile-threads profile) thread)
-                          "all threads"))
-                0))
+         (root (concat
+                (slime-sprof--crumb
+                 (upcase (substring
+                          (symbol-name
+                           (or (slime-sprof-profile-mode profile) :cpu))
+                          1))
+                 0)
+                " · "
+                (slime-sprof--header-menu
+                 (if thread
+                     (aref (slime-sprof-profile-threads profile) thread)
+                   "all threads")
+                 'thread)))
          (crumbs (cl-loop for transform
                           in (reverse (slime-sprof-state-transforms state))
                           for keep from 1
@@ -1065,10 +1265,15 @@ Profiler.  THREAD, if given, is the thread to name instead of STATE's."
 (defun slime-sprof--header-line ()
   (if slime-sprof--state
       (let ((label (pcase slime-sprof--view
-                     (`tree (if (slime-sprof-state-inverted slime-sprof--state)
-                                "Inverted call tree · "
-                              "Call tree · "))
-                     (`table "Functions · ")
+                     (`tree (concat
+                             (slime-sprof--header-menu
+                              (if (slime-sprof-state-inverted slime-sprof--state)
+                                  "Inverted call tree"
+                                "Call tree")
+                              'view)
+                             " · "))
+                     (`table (concat (slime-sprof--header-menu "Functions" 'view)
+                                     " · "))
                      (`callers (slime-sprof--selected-label "Callers"))
                      (`callees (slime-sprof--selected-label "Callees"))
                      (_ ""))))
@@ -1086,7 +1291,7 @@ Profiler.  THREAD, if given, is the thread to name instead of STATE's."
     (when (< keep (length transforms))
       (setf (slime-sprof-state-transforms state)
             (nthcdr (- (length transforms) keep) transforms))
-      (dolist (buffer (buffer-list))
+      (dolist (buffer (slime-sprof--buffers state))
         (when (eq (buffer-local-value 'slime-sprof--view buffer) 'tree)
           (with-current-buffer buffer
             (slime-sprof--tree-restore keep))))
@@ -1124,8 +1329,11 @@ too."
                     (get-text-property (cdr string) 'slime-sprof-crumb
                                        (car string)))))
     (with-selected-window (posn-window posn)
-      (cond ((eq keep 'menu) (call-interactively 'slime-sprof-pop-to-transform))
-            (keep (slime-sprof--pop-to keep))))))
+      (pcase keep
+        (`menu (call-interactively 'slime-sprof-pop-to-transform))
+        (`view (popup-menu (slime-sprof--view-menu) event))
+        (`thread (popup-menu (slime-sprof--thread-menu) event))
+        ((pred integerp) (slime-sprof--pop-to keep))))))
 
 (defun slime-sprof--selected-label (label)
   (let ((selected (slime-sprof-state-selected slime-sprof--state)))
@@ -1142,12 +1350,11 @@ too."
           (slime-sprof-state-timeline state) :none))
   (slime-sprof--refresh-all))
 
-(defun slime-sprof--refresh-all ()
-  "Redisplay every live profile view buffer."
-  (dolist (buffer (buffer-list))
-    (when (buffer-local-value 'slime-sprof--view buffer)
-      (with-current-buffer buffer
-        (slime-sprof--refresh)))))
+(defun slime-sprof--refresh-all (&optional all)
+  "Redisplay the buffers of the current profile, or with ALL, of every one."
+  (dolist (buffer (slime-sprof--buffers (unless all (slime-sprof--state))))
+    (with-current-buffer buffer
+      (slime-sprof--refresh))))
 
 (defun slime-sprof--refresh ()
   "Redisplay the profile view in the current buffer."
@@ -1202,7 +1409,7 @@ the root of the main call tree to the node at point, when there is one;
   (let ((state (slime-sprof--state)))
     (push transform (slime-sprof-state-transforms state))
     ;; Keep the call trees' point and expanded nodes where they went.
-    (dolist (buffer (buffer-list))
+    (dolist (buffer (slime-sprof--buffers state))
       (when (eq (buffer-local-value 'slime-sprof--view buffer) 'tree)
         (with-current-buffer buffer
           (slime-sprof--tree-remap transform))))
@@ -1339,30 +1546,30 @@ search."
     (slime-sprof--invalidate)))
 
 (defun slime-sprof-select-thread ()
-  "Choose the thread whose samples the views show."
+  "Choose the thread whose samples the views show.
+Clicking the thread in the header line does too."
   (interactive)
-  (let* ((profile (slime-sprof--profile))
-         (threads (slime-sprof-profile-threads profile))
-         (counts (make-vector (length threads) 0))
-         (choices '()))
-    (cl-loop for sample across (slime-sprof-profile-samples profile)
-             do (aset counts (aref sample 1)
-                      (+ (aref counts (aref sample 1)) (aref sample 2))))
-    (dotimes (i (length threads))
-      (push (cons (format "%d: %s (%d samples)" i (aref threads i)
-                          (aref counts i))
-                  i)
-            choices))
-    (push (cons "All threads" nil) choices)
-    (let ((choice (completing-read "Thread: " choices nil t)))
-      (setf (slime-sprof-state-thread (slime-sprof--state))
-            (cdr (assoc choice choices)))
-      (slime-sprof--invalidate))))
+  (let* ((choices (slime-sprof--thread-choices))
+         (choice (completing-read "Thread: " choices nil t)))
+    (slime-sprof--set-thread (cdr (assoc choice choices)))))
 
 (defun slime-sprof-reload ()
-  "Fetch the latest profile from Lisp, dropping transforms and filters."
+  "Fetch the latest profile from Lisp, dropping transforms and filters.
+Show it in the current view, or for the sandwich view, the function
+table."
   (interactive)
-  (slime-sprof--fetch #'slime-sprof--refresh-all))
+  (let ((view (pcase slime-sprof--view
+                ((or `callers `callees `nil) 'table)
+                (view view))))
+    (slime-sprof--fetch
+     (lambda (state)
+       (slime-sprof--show
+        (if (and (eq view 'stack-chart)
+                 (null (slime-sprof-profile-timeline
+                        (slime-sprof-state-profile state))))
+            'tree
+          view)
+        state)))))
 
 (defun slime-sprof-copy-function-name ()
   "Copy the name of the function at point to the kill ring."
@@ -1637,38 +1844,6 @@ other views, while zooming forward moves to \\`]'.")
   (setq truncate-lines t
         buffer-undo-list t
         header-line-format '(:eval (slime-sprof--header-line))))
-
-(defun slime-sprof--view-buffer (name mode view)
-  "Return the profile view buffer NAME, in MODE and showing VIEW."
-  (let ((buffer (get-buffer-create name)))
-    (with-current-buffer buffer
-      (unless (eq major-mode mode)
-        (funcall mode))
-      (setq slime-sprof--view view
-            slime-buffer-connection (slime-sprof-state-connection
-                                     (slime-sprof--state))))
-    buffer))
-
-(defun slime-sprof--show-view (buffer)
-  "Display BUFFER, a profile view, as the views were tabs.
-If called from a profile view, use its window and drop the windows of
-the sandwich view's callers and callees.  If called from one of those,
-use the window of the sandwich view's function table, if any.
-Otherwise pop to BUFFER."
-  (if slime-sprof--view
-      (let ((sides (delq nil (mapcar #'get-buffer-window
-                                     '("*slime-sprof callers*"
-                                       "*slime-sprof callees*"))))
-            (table (get-buffer-window "*slime-sprof sandwich*")))
-        (when (and table (memq (selected-window) sides))
-          (select-window table))
-        (dolist (window sides)
-          (when (and (window-live-p window)
-                     (not (eq window (selected-window)))
-                     (not (one-window-p)))
-            (delete-window window)))
-        (switch-to-buffer buffer))
-    (pop-to-buffer buffer)))
 
 (defun slime-sprof--stripe-face ()
   "Return the face of every other line, or nil if there are no stripes.
@@ -2266,13 +2441,7 @@ Called from outside the profile views, or with prefix argument RELOAD,
 fetch the profile from Lisp first."
   (interactive "P")
   (slime-sprof--call-with-profile
-   reload
-   (lambda ()
-     (let ((buffer (slime-sprof--view-buffer "*slime-sprof call tree*"
-                                             'slime-sprof-tree-mode 'tree)))
-       (slime-sprof--show-view buffer)
-       (with-current-buffer buffer
-         (slime-sprof--tree-refresh))))))
+   reload (lambda (state) (slime-sprof--show 'tree state))))
 
 ;;;;; Flame graph view
 
@@ -2398,9 +2567,12 @@ frames that do not match the search, if any, are grey."
      :display nil
      :sort (not (eq view 'stack-chart))
      :title (pcase view
-              (`flamegraph (slime-sprof--breadcrumbs state width))
+              (`flamegraph
+               (concat (slime-sprof--header-menu "Flame graph" 'view) " · "
+                       (slime-sprof--breadcrumbs
+                        state (and width (- width 14)))))
               (`stack-chart
-               (concat "Stack chart · "
+               (concat (slime-sprof--header-menu "Stack chart" 'view) " · "
                        (slime-sprof--breadcrumbs
                         state (and width (- width 14))
                         (slime-sprof--timeline-thread state))))
@@ -2437,16 +2609,10 @@ See `slime-sprof-flame-graph-orientation'."
             'top-down
           'bottom-up))
   (message "Flame graph drawn %s" slime-sprof-flame-graph-orientation)
-  (let ((buffer (get-buffer "*slime-sprof flame graph*")))
-    (when buffer
+  (dolist (buffer (slime-sprof--buffers))
+    (when (eq (buffer-local-value 'slime-sprof--view buffer) 'flamegraph)
       (with-current-buffer buffer
         (slime-sprof--flamegraph-refresh)))))
-
-(defun slime-sprof--flamegraph-buffer (name view)
-  (let ((buffer (get-buffer-create name)))
-    (with-current-buffer buffer
-      (setq slime-sprof--view view))
-    buffer))
 
 (defun slime-sprof-flame-graph (&optional reload)
   "Show the flame graph of the last profile.
@@ -2456,13 +2622,7 @@ fetch the profile from Lisp first.  This needs Emacs 30.1 or later."
   (unless (slime-sprof--flamegraph-available-p)
     (user-error "The flame graph needs Emacs 30.1 or later"))
   (slime-sprof--call-with-profile
-   reload
-   (lambda ()
-     (let ((buffer (slime-sprof--flamegraph-buffer
-                    "*slime-sprof flame graph*" 'flamegraph)))
-       (slime-sprof--show-view buffer)
-       (with-current-buffer buffer
-         (slime-sprof--flamegraph-refresh))))))
+   reload (lambda (state) (slime-sprof--show 'flamegraph state))))
 
 ;;;;; Stack chart view
 
@@ -2484,17 +2644,13 @@ fetch the profile from Lisp first.  This needs Emacs 30.1 or later."
     (user-error "The stack chart needs Emacs 30.1 or later"))
   (slime-sprof--call-with-profile
    reload
-   (lambda ()
-     (unless (slime-sprof-profile-timeline (slime-sprof--profile))
+   (lambda (state)
+     (unless (slime-sprof-profile-timeline (slime-sprof-state-profile state))
        (user-error "%s" (substitute-command-keys "\
 The stack chart needs to know when samples were taken: profile with \
 \\[slime-sprof-start] (or sb-sprof's :record-timing), in an SBCL that \
 supports it")))
-     (let ((buffer (slime-sprof--flamegraph-buffer
-                    "*slime-sprof stack chart*" 'stack-chart)))
-       (slime-sprof--show-view buffer)
-       (with-current-buffer buffer
-         (slime-sprof--flamegraph-refresh))))))
+     (slime-sprof--show 'stack-chart state))))
 
 ;;;;; Function descriptions
 
@@ -2505,21 +2661,25 @@ supports it")))
   "Leave the description of F for the sandwich view of F.
 Quit the help window, and show the sandwich view from the profile view
 that the description came from, as \\[slime-sprof-sandwich-function] would there."
-  (let ((help (get-buffer-window (help-buffer))))
+  (let* ((state (slime-sprof--state))
+         (help (get-buffer-window (help-buffer)))
+         (ours (lambda (window)
+                 (and (window-live-p window)
+                      (buffer-local-value 'slime-sprof--view
+                                          (window-buffer window))
+                      (eq (buffer-local-value 'slime-sprof--state
+                                              (window-buffer window))
+                          state)))))
     (when help
-      (quit-window nil help)))
-  (let ((window (if (and (window-live-p slime-sprof--describe-origin)
-                         (buffer-local-value
-                          'slime-sprof--view
-                          (window-buffer slime-sprof--describe-origin)))
-                    slime-sprof--describe-origin
-                  (cl-find-if (lambda (window)
-                                (buffer-local-value 'slime-sprof--view
-                                                    (window-buffer window)))
-                              (window-list)))))
-    (when window
-      (select-window window))
-    (slime-sprof--sandwich-select f)))
+      (quit-window nil help))
+    (let ((window (if (funcall ours slime-sprof--describe-origin)
+                      slime-sprof--describe-origin
+                    (cl-find-if ours (window-list)))))
+      (if window
+          (select-window window)
+        (pop-to-buffer (slime-sprof--state-buffer state)))
+      (with-current-buffer (window-buffer)
+        (slime-sprof--sandwich-select f)))))
 
 (defun slime-sprof-describe-function (f)
   "Describe function F of the profile: where it is and what it costs.
@@ -2585,7 +2745,10 @@ Interactively, describe the function at point."
           (insert-text-button "Source"
                               'action (lambda (_) (slime-sprof--show-source f))
                               'follow-link t)
-          (insert "\n"))))))
+          (insert "\n")))
+      ;; Its buttons need the profile.
+      (with-current-buffer (help-buffer)
+        (setq slime-sprof--state state)))))
 
 ;;;;; Sandwich view
 
@@ -2729,19 +2892,19 @@ The transforms of the call tree apply to the function at point too.
   "Whether the sandwich view shows callers and callees as call trees
 rather than flame graphs.")
 
-(defun slime-sprof--sandwich-buffers ()
-  "Return the buffers of the sandwich view: (TABLE CALLERS CALLEES)."
-  (let ((graphs (slime-sprof--sandwich-graphs-p)))
-    (list (slime-sprof--view-buffer "*slime-sprof sandwich*"
-                                    'slime-sprof-table-mode 'table)
-          (if graphs
-              (slime-sprof--flamegraph-buffer "*slime-sprof callers*" 'callers)
-            (slime-sprof--view-buffer "*slime-sprof callers*"
-                                      'slime-sprof-tree-mode 'callers))
-          (if graphs
-              (slime-sprof--flamegraph-buffer "*slime-sprof callees*" 'callees)
-            (slime-sprof--view-buffer "*slime-sprof callees*"
-                                      'slime-sprof-tree-mode 'callees)))))
+(defun slime-sprof--sandwich-buffers (state)
+  "Return the buffers of STATE's sandwich view: (TABLE CALLERS CALLEES).
+TABLE is STATE's main buffer, which this makes show the function table."
+  (let ((table (slime-sprof--state-buffer state)))
+    (with-current-buffer table
+      (slime-sprof--set-view 'table))
+    (cons table
+          (mapcar (lambda (part)
+                    (let ((buffer (slime-sprof--state-buffer state part)))
+                      (with-current-buffer buffer
+                        (setq slime-sprof--view part))
+                      buffer))
+                  '(callers callees)))))
 
 (defun slime-sprof--sandwich-layout (table callers callees)
   "Show the TABLE buffer next to the CALLERS buffer above CALLEES.
@@ -2771,10 +2934,18 @@ three are already displayed.  Return TABLE's window."
     table-window))
 
 (defun slime-sprof--sandwich-select (f)
-  "Select function F in the sandwich view, showing it if needed."
+  "Select function F in the sandwich view, showing it if needed.
+From the callers or callees, or another view of the profile, use the
+main buffer's window."
   (when f
-    (setf (slime-sprof-state-selected (slime-sprof--state)) f)
-    (cl-destructuring-bind (table callers callees) (slime-sprof--sandwich-buffers)
+    (let* ((state (slime-sprof--state))
+           (main (get-buffer-window (slime-sprof--state-buffer state))))
+      (setf (slime-sprof-state-selected state) f)
+      (when (and main (eq slime-sprof--state state)
+                 (memq slime-sprof--view '(callers callees)))
+        (select-window main)))
+    (cl-destructuring-bind (table callers callees)
+        (slime-sprof--sandwich-buffers (slime-sprof--state))
       (let ((window (slime-sprof--sandwich-layout table callers callees)))
         (dolist (buffer (list table callers callees))
           (with-current-buffer buffer
@@ -2814,12 +2985,17 @@ buffer's mode if needed."
   (setq slime-sprof--sandwich-trees (not slime-sprof--sandwich-trees))
   (message "The sandwich view shows %s"
            (if slime-sprof--sandwich-trees "call trees" "flame graphs"))
-  (let ((selected (and slime-sprof--state
-                       (slime-sprof-state-selected slime-sprof--state)))
-        (table (get-buffer "*slime-sprof sandwich*")))
-    (when (and selected table (get-buffer-window table))
-      (with-selected-window (get-buffer-window table)
-        (slime-sprof--sandwich-select selected)))))
+  (dolist (state (delete-dups
+                  (mapcar (lambda (buffer)
+                            (buffer-local-value 'slime-sprof--state buffer))
+                          (slime-sprof--buffers))))
+    (let ((selected (slime-sprof-state-selected state))
+          (table (get-buffer (slime-sprof--buffer-name state)))
+          (callers (get-buffer (slime-sprof--buffer-name state 'callers))))
+      (when (and selected table callers (get-buffer-window table))
+        (with-selected-window (get-buffer-window table)
+          (with-current-buffer table
+            (slime-sprof--sandwich-select selected)))))))
 
 (defun slime-sprof-sandwich-function ()
   "Show the sandwich view of the function at point."
@@ -2836,16 +3012,15 @@ Lisp first."
                 (plist-get (slime-sprof--context) :function))))
     (slime-sprof--call-with-profile
      reload
-     (lambda ()
-       (let ((state (slime-sprof--state)))
-         (cond (f (slime-sprof--sandwich-select f))
-               ((slime-sprof-state-selected state)
-                (slime-sprof--sandwich-select (slime-sprof-state-selected state)))
-               (t
-                (let ((table (car (slime-sprof--sandwich-buffers))))
-                  (slime-sprof--show-view table)
-                  (with-current-buffer table
-                    (slime-sprof--table-refresh))))))))))
+     (lambda (state)
+       (let ((f (or f (slime-sprof-state-selected state))))
+         (if f
+             (progn
+               (unless (eq slime-sprof--state state)
+                 (pop-to-buffer (slime-sprof--state-buffer state)))
+               (with-current-buffer (window-buffer)
+                 (slime-sprof--sandwich-select f)))
+           (slime-sprof--show 'table state)))))))
 
 ;;;;; Menu bar
 
@@ -3155,16 +3330,8 @@ see `slime-sprof-view-source'."
             (slime-sprof-state-transforms state) (plist-get view :transforms)
             (slime-sprof-state-filter state) (plist-get view :filter)
             (slime-sprof-state-inverted state) (plist-get view :inverted))
-      (setq slime-sprof--state state)
-      (let ((buffer (slime-sprof--view-buffer "*slime-sprof call tree*"
-                                              'slime-sprof-tree-mode 'tree)))
-        (slime-sprof--show-view buffer)
-        (dolist (buffer (buffer-list))
-          (when (buffer-local-value 'slime-sprof--view buffer)
-            (with-current-buffer buffer
-              (setq slime-buffer-connection nil))))
-        (with-current-buffer buffer
-          (clrhash slime-sprof--expanded))
-        (slime-sprof--refresh-all)))))
+      (setf (slime-sprof-state-name state)
+            (slime-sprof--unique-name (file-name-nondirectory file)))
+      (slime-sprof--show 'tree state))))
 
 (provide 'slime-sprof)
