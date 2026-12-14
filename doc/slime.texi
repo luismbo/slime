@@ -3248,8 +3248,10 @@ Go back to a step of the transforms, chosen in the minibuffer.
 
 In flame graphs and stack charts, @kbd{RET} or @kbd{mouse-1} zooms
 into a frame, @kbd{u} or @kbd{^} zooms out, @kbd{t} resets the zoom,
-@kbd{[} (or @kbd{l}) and @kbd{]} go back and forward through zooms, and
-@kbd{n} and @kbd{p} move between frames.
+@kbd{[} (or @kbd{l}) and @kbd{]} go back and forward through zooms,
+@kbd{n} and @kbd{p} move between frames, and @kbd{o} draws the flame
+graph top-down (outermost frame on top, as the Firefox Profiler does) or
+bottom-up (as classic flame graphs do).
 
 In the call tree, @kbd{TAB} or @kbd{RET} expands or collapses a node,
 @kbd{*} expands its whole subtree, @kbd{left} and @kbd{right} collapse
@@ -3259,6 +3261,29 @@ than scroll horizontally, which would hide the numbers, a deep tree is
 shifted left as needed to show the function at point; lines of
 shallower nodes then begin with @samp{@guilsinglleft{}}.  In the function table,
 @kbd{RET} selects a function and @kbd{o} changes the sort column.
+
+The views also have a @samp{Profile} menu in the menu bar, whose
+@samp{Display} submenu toggles these options:
+
+@table @code
+@item slime-sprof-flame-graph-orientation
+@code{top-down} (the default) or @code{bottom-up}.
+@item slime-sprof-downcase-names
+Show the names of Lisp functions in lower case, except for strings and
+symbols between bars.
+@item slime-sprof-highlight-line
+Highlight the line at point in call trees and the function table (on by
+default), so that the numbers of a deep node are easy to find.
+@item slime-sprof-stripes
+Give every other line of call trees and the function table a different
+background.  It comes from the face @code{slime-sprof-stripe-face} if
+that has a background, and otherwise from shading the default
+background a little toward the foreground, which suits any theme.
+@end table
+
+Visiting the source of a function whose file is not on this machine,
+such as one of SBCL's own without its sources, shows a message rather
+than an empty buffer.
 
 @node xterm-color
 @section xterm-color

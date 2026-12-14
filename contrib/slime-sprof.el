@@ -2,6 +2,8 @@
 
 (require 'slime)
 (require 'cl-lib)
+(require 'color)
+(require 'hl-line)
 
 (define-slime-contrib slime-sprof
   "Integration with SBCL's sb-sprof."
@@ -19,7 +21,9 @@
              [ "Report sb-sprof" slime-sprof-report ,C ]
              [ "Call tree"       slime-sprof-call-tree ,C ]
              [ "Flame graph"     slime-sprof-flame-graph ,C ]
-             [ "Sandwich"        slime-sprof-sandwich ,C ])))))
+             [ "Sandwich"        slime-sprof-sandwich ,C ]
+             [ "Stack chart"     slime-sprof-stack-chart ,C ]
+             [ "Load profile..." slime-sprof-load-profile t ])))))
 
 (defvar slime-sprof-exclude-swank nil
   "*Display swank functions in the report.")
@@ -240,13 +244,37 @@
     (when index
       (slime-eval-async
        `(swank:swank-sprof-source-location ,index)
-       (lambda (source-location)
-         (slime-dcase source-location
-           ((:error message)
-            (message "%s" message)
-            (ding))
-           (t
-            (slime-show-source-location source-location))))))))
+       #'slime-sprof--show-source-location))))
+
+(defun slime-sprof--missing-source-file (location)
+  "Return the file of source LOCATION if it does not exist, else nil."
+  (slime-dcase location
+    ((:location buffer _position _hints)
+     (slime-dcase buffer
+       ((:file filename)
+        (let ((filename (slime-from-lisp-filename filename)))
+          (unless (file-exists-p filename) filename)))
+       ((:buffer-and-file buffer-name filename)
+        (let ((filename (slime-from-lisp-filename filename)))
+          (unless (or (get-buffer buffer-name) (file-exists-p filename))
+            filename)))
+       (t nil)))
+    (t nil)))
+
+(defun slime-sprof--show-source-location (location)
+  "Show source LOCATION, unless it is an error or its file is missing.
+Lisp knows where functions were compiled from, but those files may be
+gone, or never have been on this machine, as for SBCL's own functions
+without its sources."
+  (let ((missing (slime-sprof--missing-source-file location)))
+    (cond ((eq (car-safe location) :error)
+           (message "%s" (cadr location))
+           (ding))
+          (missing
+           (message "Source file not found: %s" missing)
+           (ding))
+          (t
+           (slime-show-source-location location)))))
 
 ;;;; Call tree, flame graph and sandwich views
 ;;;
@@ -299,6 +327,51 @@ Longer names are shortened by eliding their middle."
   :type 'integer
   :group 'slime-sprof)
 
+(defun slime-sprof--set-and-refresh (symbol value)
+  "Set SYMBOL to VALUE and redisplay the profile views.
+This is the :set function of the options that change how they look."
+  (set-default symbol value)
+  (when (and (boundp 'slime-sprof--state) slime-sprof--state
+             (fboundp 'slime-sprof--refresh-all))
+    (slime-sprof--refresh-all)))
+
+(defcustom slime-sprof-downcase-names nil
+  "Whether to show the names of Lisp functions in lower case.
+Strings and symbols between bars in names keep their case, as do the
+names of foreign functions."
+  :type 'boolean
+  :set #'slime-sprof--set-and-refresh
+  :initialize #'custom-initialize-default
+  :group 'slime-sprof)
+
+(defcustom slime-sprof-flame-graph-orientation 'top-down
+  "How the flame graph is drawn.
+`top-down' puts the outermost frame on the top row, as the Firefox
+Profiler does (an icicle graph); `bottom-up' puts it on the bottom row,
+as classic flame graphs do.  In the sandwich view, callers always grow
+upward and callees downward from the selected function."
+  :type '(choice (const :tag "Top-down (icicle)" top-down)
+                 (const :tag "Bottom-up (flames)" bottom-up))
+  :set #'slime-sprof--set-and-refresh
+  :initialize #'custom-initialize-default
+  :group 'slime-sprof)
+
+(defcustom slime-sprof-highlight-line t
+  "Whether to highlight the line at point in call trees and the function
+table, to make it easier to read the numbers of a deeply nested node."
+  :type 'boolean
+  :set #'slime-sprof--set-and-refresh
+  :initialize #'custom-initialize-default
+  :group 'slime-sprof)
+
+(defcustom slime-sprof-stripes nil
+  "Whether to draw every other line of call trees and the function table
+with a different background, from face `slime-sprof-stripe-face'."
+  :type 'boolean
+  :set #'slime-sprof--set-and-refresh
+  :initialize #'custom-initialize-default
+  :group 'slime-sprof)
+
 (defcustom slime-sprof-search-reveal-limit 500
   "How many matching call tree nodes a search expands the tree to reveal."
   :type 'integer
@@ -329,6 +402,14 @@ Longer names are shortened by eliding their middle."
   "Face for the function selected in the sandwich view."
   :group 'slime-sprof)
 
+(defface slime-sprof-stripe-face
+  '((t))
+  "Face for every other line, when `slime-sprof-stripes' is on.
+If it has no background, which is the default, the background is the
+default face's, a little closer to its foreground, which suits light and
+dark themes alike."
+  :group 'slime-sprof)
+
 (defface slime-sprof-column-title-face
   '((t :inherit bold))
   "Face for column titles."
@@ -339,6 +420,7 @@ Longer names are shortened by eliding their middle."
 (eval-when-compile (require 'profiler))
 (declare-function profiler-make-calltree "profiler")
 (defvar slime-flamegraph-mode-map)
+(defvar slime-flamegraph-orientation)
 
 ;;;;; Profile data
 
@@ -396,6 +478,27 @@ collapsed packages."
 
 (defun slime-sprof--function-name (profile id)
   (car (aref (slime-sprof-profile-functions profile) id)))
+
+(defun slime-sprof--downcase-name (name)
+  "Return NAME, a Lisp function name, in lower case.
+Strings and symbols between bars keep their case."
+  (let ((parts '()) (start 0))
+    (while (string-match "\"\\(?:[^\"\\\\]\\|\\\\.\\)*\"\\||[^|]*|"
+                         name start)
+      (push (downcase (substring name start (match-beginning 0))) parts)
+      (push (match-string 0 name) parts)
+      (setq start (match-end 0)))
+    (push (downcase (substring name start)) parts)
+    (apply #'concat (nreverse parts))))
+
+(defun slime-sprof--display-name (profile id)
+  "Return the name of function ID of PROFILE, as the views show it.
+See `slime-sprof-downcase-names'."
+  (let ((name (slime-sprof--function-name profile id)))
+    (if (and slime-sprof-downcase-names
+             (not (eq (slime-sprof--function-kind profile id) :foreign)))
+        (slime-sprof--downcase-name name)
+      name)))
 
 (defun slime-sprof--function-package (profile id)
   (nth 1 (aref (slime-sprof-profile-functions profile) id)))
@@ -569,7 +672,7 @@ it is in."
   "Return a short description of TRANSFORM, for breadcrumbs.
 Function names are shortened to `slime-sprof-breadcrumb-name-width'."
   (cl-flet* ((name (f)
-               (slime-sprof--abbreviate (slime-sprof--function-name profile f)
+               (slime-sprof--abbreviate (slime-sprof--display-name profile f)
                                         slime-sprof-breadcrumb-name-width))
              (last-name (path)
                (name (aref path (1- (length path))))))
@@ -1020,7 +1123,7 @@ too."
   (let ((selected (slime-sprof-state-selected slime-sprof--state)))
     (if selected
         (format "%s of %s · " label
-                (slime-sprof--function-name
+                (slime-sprof--display-name
                  (slime-sprof-state-profile slime-sprof--state) selected))
       (format "%s · " label))))
 
@@ -1273,13 +1376,7 @@ its functions are not in a Lisp")))
 (defun slime-sprof--show-source (id)
   (let ((slime-buffer-connection (slime-sprof--profile-connection)))
     (slime-eval-async `(swank:swank-sprof-function-source-location ,id)
-      (lambda (source-location)
-        (slime-dcase source-location
-          ((:error message)
-           (message "%s" message)
-           (ding))
-          (t
-           (slime-show-source-location source-location)))))))
+      #'slime-sprof--show-source-location)))
 
 (defun slime-sprof-disassemble ()
   "Disassemble the function at point."
@@ -1391,7 +1488,8 @@ its functions are not in a Lisp")))
             ("u" "out" slime-flamegraph-zoom-out)
             ("t" "reset" slime-flamegraph-zoom-reset)
             ("[" "back" slime-flamegraph-back)
-            ("]" "forward" slime-flamegraph-forward)]
+            ("]" "forward" slime-flamegraph-forward)
+            ("o" "top-down/bottom-up" slime-sprof-flame-graph-toggle-orientation)]
            ["Flame graph: frames"
             :if slime-sprof--menu-flamegraph-p
             ("n" "next" slime-flamegraph-next :transient t)
@@ -1499,17 +1597,52 @@ other views, while zooming forward moves to \\`]'.")
 
 (defun slime-sprof--show-view (buffer)
   "Display BUFFER, a profile view, as the views were tabs.
-If called from a profile view, use its window and drop the sandwich
-view's windows; otherwise pop to BUFFER."
+If called from a profile view, use its window and drop the windows of
+the sandwich view's callers and callees.  If called from one of those,
+use the window of the sandwich view's function table, if any.
+Otherwise pop to BUFFER."
   (if slime-sprof--view
-      (progn
-        (dolist (name '("*slime-sprof callers*" "*slime-sprof callees*"))
-          (let ((window (get-buffer-window name)))
-            (when (and window (not (eq window (selected-window)))
-                       (not (one-window-p)))
-              (delete-window window))))
+      (let ((sides (delq nil (mapcar #'get-buffer-window
+                                     '("*slime-sprof callers*"
+                                       "*slime-sprof callees*"))))
+            (table (get-buffer-window "*slime-sprof sandwich*")))
+        (when (and table (memq (selected-window) sides))
+          (select-window table))
+        (dolist (window sides)
+          (when (and (window-live-p window)
+                     (not (eq window (selected-window)))
+                     (not (one-window-p)))
+            (delete-window window)))
         (switch-to-buffer buffer))
     (pop-to-buffer buffer)))
+
+(defun slime-sprof--stripe-face ()
+  "Return the face of every other line, or nil if there are no stripes.
+See `slime-sprof-stripes' and `slime-sprof-stripe-face'."
+  (when slime-sprof-stripes
+    (let ((extend (and (>= emacs-major-version 27) '(:extend t))))
+      (if (face-background 'slime-sprof-stripe-face nil t)
+          (append '(:inherit slime-sprof-stripe-face) extend)
+        ;; Move the default background 6% of the way to the foreground.
+        (let ((bg (color-name-to-rgb (face-background 'default nil t)))
+              (fg (color-name-to-rgb (face-foreground 'default nil t))))
+          (append
+           (list :background
+                 (if (and bg fg)
+                     (apply #'color-rgb-to-hex
+                            (append (cl-mapcar (lambda (b f)
+                                                 (+ b (* 0.06 (- f b))))
+                                               bg fg)
+                                    (and (>= emacs-major-version 27) '(2))))
+                   ;; The colors are unknown, as in some terminals.
+                   (if (eq (frame-parameter nil 'background-mode) 'dark)
+                       "gray15"
+                     "gray93")))
+           extend))))))
+
+(defun slime-sprof--setup-lines ()
+  "Turn line highlighting on or off, as `slime-sprof-highlight-line' says."
+  (hl-line-mode (if slime-sprof-highlight-line 1 -1)))
 
 (defun slime-sprof--name-face (profile id)
   (pcase (slime-sprof--function-kind profile id)
@@ -1686,9 +1819,12 @@ Return their keys, in tree order."
          (total (slime-sprof-node-total root))
          (show-self (not (eq slime-sprof--view 'callers)))
          (flags (slime-sprof--search-flags))
+         (stripe (slime-sprof--stripe-face))
+         (line 0)
          (todo (mapcar (lambda (child)
                          (list child 0 (list (slime-sprof-node-func child))))
                        (slime-sprof-node-children root))))
+    (slime-sprof--setup-lines)
     (clrhash slime-sprof--positions)
     (erase-buffer)
     (insert (propertize (format slime-sprof--tree-columns
@@ -1714,6 +1850,10 @@ Return their keys, in tree order."
         (puthash key (point) slime-sprof--positions)
         (slime-sprof--tree-insert-line profile node depth key expanded total
                                        show-self flags)
+        (setq line (1+ line))
+        (when (and stripe (cl-evenp line))
+          (add-face-text-property (gethash key slime-sprof--positions) (point)
+                                  stripe t))
         (when expanded
           (dolist (child (reverse children))
             (push (list child (1+ depth)
@@ -1745,7 +1885,7 @@ Return their keys, in tree order."
             (cond ((null (slime-sprof-node-children node)) "  ")
                   (expanded "▾ ")
                   (t "▸ "))
-            (propertize (slime-sprof--function-name profile f)
+            (propertize (slime-sprof--display-name profile f)
                         'face (if match
                                   (if face
                                       (list 'slime-sprof-match-face face)
@@ -1770,7 +1910,7 @@ buffer.  See `slime-sprof--tree-shift'."
                          (selected-window)))))
     (when (and key window)
       (let* ((depth (1- (length key)))
-             (name (slime-sprof--function-name (slime-sprof--profile) (car key)))
+             (name (slime-sprof--display-name (slime-sprof--profile) (car key)))
              (width (- (window-body-width window)
                        (length (format slime-sprof--tree-columns "" "" ""))
                        4))
@@ -1952,6 +2092,7 @@ fetch the profile from Lisp first."
     (define-key map "[" 'slime-flamegraph-back)
     (define-key map "]" 'slime-flamegraph-forward)
     (define-key map "^" 'slime-flamegraph-zoom-out)
+    (define-key map "o" 'slime-sprof-flame-graph-toggle-orientation)
     map)
   "Keymap of `slime-sprof-flamegraph-mode'.
 It adds the keys shared by the profile views to flame graphs and stack
@@ -1970,8 +2111,14 @@ zooms.  \\`n' and \\`p' move between frames.
 
 (defun slime-sprof--calltree-function (node)
   "Return the function id of NODE, a `profiler-calltree' node."
-  (gethash (profiler-calltree-entry node)
-           (slime-sprof-profile-names (slime-sprof--profile))))
+  (slime-sprof--entry-function (profiler-calltree-entry node)))
+
+(defun slime-sprof--entry-function (entry)
+  "Return the function id of ENTRY, the name of a `profiler-calltree' node.
+`slime-sprof--calltree' records it in a text property, as the names
+shown may not be the functions' own."
+  (or (get-text-property 0 'slime-sprof-function entry)
+      (gethash entry (slime-sprof-profile-names (slime-sprof--profile)))))
 
 (defun slime-sprof--calltree (root)
   "Convert the call tree ROOT into a `profiler-calltree', for flame graphs."
@@ -1984,8 +2131,9 @@ zooms.  \\`n' and \\`p' move between frames.
              (children '()))
         (dolist (child (slime-sprof-node-children node))
           (let ((c (profiler-make-calltree
-                    :entry (slime-sprof--function-name
-                            profile (slime-sprof-node-func child))
+                    :entry (let ((f (slime-sprof-node-func child)))
+                             (propertize (slime-sprof--display-name profile f)
+                                         'slime-sprof-function f))
                     :count (slime-sprof-node-total child)
                     :parent calltree)))
             (push c children)
@@ -2010,7 +2158,7 @@ frames that do not match the search, if any, are grey."
   (let ((profile (slime-sprof--profile))
         (flags (slime-sprof--search-flags)))
     (lambda (_node name)
-      (let ((f (gethash name (slime-sprof-profile-names profile))))
+      (let ((f (slime-sprof--entry-function name)))
         (cond ((null f) nil)
               ((and flags (not (slime-sprof--flag flags f)))
                "#d0d0d0")
@@ -2042,7 +2190,7 @@ frames that do not match the search, if any, are grey."
                                 (slime-sprof--samples state) selected)
                              (slime-sprof--make-node nil nil)))))
          (selected-name (and selected
-                             (slime-sprof--function-name profile selected)))
+                             (slime-sprof--display-name profile selected)))
          (window (get-buffer-window (current-buffer)))
          ;; Leave room for what slime-flamegraph adds to the title.
          (width (and window (- (window-total-width window) 36))))
@@ -2060,7 +2208,10 @@ frames that do not match the search, if any, are grey."
                         (slime-sprof--timeline-thread state))))
               (`callers (format "Callers of %s" selected-name))
               (`callees (format "Callees of %s" selected-name)))
-     :orientation (and (eq view 'callers) 'bottom-up)
+     :orientation (pcase view
+                    (`callers 'bottom-up)
+                    (`flamegraph slime-sprof-flame-graph-orientation)
+                    (_ 'top-down))
      :color-function (slime-sprof--flamegraph-color-function)
      :describe-function
      (lambda (node)
@@ -2073,11 +2224,25 @@ frames that do not match the search, if any, are grey."
     (setq slime-sprof--view view
           slime-buffer-connection (slime-sprof-state-connection state))
     (slime-sprof-flamegraph-mode 1)
-    (when (eq view 'callers)
+    (when (eq slime-flamegraph-orientation 'bottom-up)
       (let ((window (get-buffer-window (current-buffer))))
         (when window
           (with-selected-window window
             (recenter -1)))))))
+
+(defun slime-sprof-flame-graph-toggle-orientation ()
+  "Draw the flame graph top-down or bottom-up.
+See `slime-sprof-flame-graph-orientation'."
+  (interactive)
+  (setq slime-sprof-flame-graph-orientation
+        (if (eq slime-sprof-flame-graph-orientation 'bottom-up)
+            'top-down
+          'bottom-up))
+  (message "Flame graph drawn %s" slime-sprof-flame-graph-orientation)
+  (let ((buffer (get-buffer "*slime-sprof flame graph*")))
+    (when buffer
+      (with-current-buffer buffer
+        (slime-sprof--flamegraph-refresh)))))
 
 (defun slime-sprof--flamegraph-buffer (name view)
   (let ((buffer (get-buffer-create name)))
@@ -2160,7 +2325,7 @@ Interactively, describe the function at point."
                                              (slime-sprof-node-total child)
                                              (max 1 total))))
                             (insert-text-button
-                             (slime-sprof--function-name
+                             (slime-sprof--display-name
                               profile (slime-sprof-node-func child))
                              'action (let ((g (slime-sprof-node-func child)))
                                        (lambda (_)
@@ -2169,7 +2334,7 @@ Interactively, describe the function at point."
                             (insert "\n"))))
       (with-help-window (help-buffer)
         (with-current-buffer standard-output
-          (insert (propertize (slime-sprof--function-name profile f)
+          (insert (propertize (slime-sprof--display-name profile f)
                               'face 'bold)
                   "\n\n")
           (insert (format "Package: %s\nKind:    %s\n\n"
@@ -2243,6 +2408,7 @@ The transforms of the call tree apply to the function at point too.
          (total (cdr table))
          (flags (slime-sprof--search-flags))
          (selected (slime-sprof-state-selected state))
+         (stripe (slime-sprof--stripe-face))
          (old-function (get-text-property (point) 'slime-sprof-function))
          (old-line (line-number-at-pos))
          (ids '()))
@@ -2273,7 +2439,11 @@ The transforms of the call tree apply to the function at point too.
               "\n"))
     (when (null ids)
       (insert "\n  No samples\n"))
-    (dolist (f ids)
+    (slime-sprof--setup-lines)
+    (cl-loop
+     for f in ids
+     for line from 1
+     do
       (let ((start (point))
             (face (slime-sprof--name-face profile f)))
         (insert (propertize
@@ -2285,12 +2455,14 @@ The transforms of the call tree apply to the function at point too.
                          (format "%5.1f%%" (slime-sprof--percent (aref total f)
                                                                  grand-total)))
                  'face 'slime-sprof-number-face)
-                (propertize (slime-sprof--function-name profile f)
+                (propertize (slime-sprof--display-name profile f)
                             'face face
                             'mouse-face 'highlight
                             'help-echo "mouse-2: show callers and callees")
                 "\n")
         (add-text-properties start (point) (list 'slime-sprof-function f))
+        (when (and stripe (cl-evenp line))
+          (add-face-text-property start (point) stripe t))
         (when (eql f selected)
           (let ((overlay (make-overlay start (point))))
             (overlay-put overlay 'face 'slime-sprof-selected-face)
@@ -2449,6 +2621,118 @@ Lisp first."
                   (slime-sprof--show-view table)
                   (with-current-buffer table
                     (slime-sprof--table-refresh))))))))))
+
+;;;;; Menu bar
+
+(defun slime-sprof--toggle-option (symbol)
+  "Toggle the boolean option SYMBOL, redisplaying the profile views."
+  (slime-sprof--set-and-refresh symbol (not (symbol-value symbol)))
+  (message "%s %s" symbol (if (symbol-value symbol) "on" "off")))
+
+(defun slime-sprof-toggle-downcase-names ()
+  "Toggle `slime-sprof-downcase-names'."
+  (interactive)
+  (slime-sprof--toggle-option 'slime-sprof-downcase-names))
+
+(defun slime-sprof-toggle-highlight-line ()
+  "Toggle `slime-sprof-highlight-line'."
+  (interactive)
+  (slime-sprof--toggle-option 'slime-sprof-highlight-line))
+
+(defun slime-sprof-toggle-stripes ()
+  "Toggle `slime-sprof-stripes'."
+  (interactive)
+  (slime-sprof--toggle-option 'slime-sprof-stripes))
+
+(defun slime-sprof--menu-transforms-p ()
+  (and slime-sprof--state (slime-sprof-state-transforms slime-sprof--state) t))
+
+(easy-menu-define slime-sprof-view-menu
+  (list slime-sprof-view-mode-map slime-sprof-flamegraph-mode-map)
+  "Menu of the profile views."
+  '("Profile"
+    ["Call tree" slime-sprof-call-tree]
+    ["Flame graph" slime-sprof-flame-graph
+     :active (slime-sprof--flamegraph-available-p)]
+    ["Sandwich" slime-sprof-sandwich]
+    ["Stack chart" slime-sprof-stack-chart
+     :active (slime-sprof--flamegraph-available-p)]
+    "--"
+    ("Transform"
+     ["Focus on function" slime-sprof-focus-function]
+     ["Focus on call node" slime-sprof-focus-subtree]
+     ["Merge function" slime-sprof-merge-function]
+     ["Merge call node" slime-sprof-merge-call-node]
+     ["Drop samples with function" slime-sprof-drop-function]
+     ["Collapse function's subtree" slime-sprof-collapse-function-subtree]
+     ["Collapse recursion" slime-sprof-collapse-recursion]
+     ["Collapse direct recursion" slime-sprof-collapse-direct-recursion]
+     ["Collapse package" slime-sprof-collapse-package])
+    ["Undo last transform" slime-sprof-pop-transform
+     :active (slime-sprof--menu-transforms-p)]
+    ["Go back to a step..." slime-sprof-pop-to-transform
+     :active (slime-sprof--menu-transforms-p)]
+    "--"
+    ["Filter stacks..." slime-sprof-filter]
+    ["Search..." slime-sprof-search]
+    ["Thread..." slime-sprof-select-thread]
+    ["Hide Swank frames" slime-sprof-toggle-swank-frames
+     :style toggle
+     :selected (and slime-sprof--state
+                    (slime-sprof-state-hide-swank slime-sprof--state))]
+    "--"
+    ["Describe function" slime-sprof-describe-function]
+    ["Callers and callees" slime-sprof-sandwich-function]
+    ["Source" slime-sprof-view-source]
+    ["Disassemble" slime-sprof-disassemble]
+    ["Copy name" slime-sprof-copy-function-name]
+    "--"
+    ("Call tree"
+     :visible (derived-mode-p 'slime-sprof-tree-mode)
+     ["Expand or collapse" slime-sprof-tree-toggle]
+     ["Expand all below" slime-sprof-tree-expand-all]
+     ["Go to caller" slime-sprof-tree-parent]
+     ["Inverted" slime-sprof-tree-toggle-inverted
+      :style toggle
+      :active (eq slime-sprof--view 'tree)
+      :selected (and slime-sprof--state
+                     (slime-sprof-state-inverted slime-sprof--state))]
+     ["Next match" slime-sprof-next-match]
+     ["Previous match" slime-sprof-previous-match])
+    ("Functions"
+     :visible (derived-mode-p 'slime-sprof-table-mode)
+     ["Callers and callees" slime-sprof-table-select]
+     ["Sort by next column" slime-sprof-table-cycle-sort])
+    ("Flame graph"
+     :visible (bound-and-true-p slime-sprof-flamegraph-mode)
+     ["Zoom into frame" slime-flamegraph-zoom]
+     ["Zoom out" slime-flamegraph-zoom-out]
+     ["Reset zoom" slime-flamegraph-zoom-reset]
+     ["Back" slime-flamegraph-back]
+     ["Forward" slime-flamegraph-forward])
+    ("Display"
+     ["Flame graph bottom-up" slime-sprof-flame-graph-toggle-orientation
+      :style toggle
+      :selected (eq slime-sprof-flame-graph-orientation 'bottom-up)]
+     ["Sandwich as flame graphs" slime-sprof-sandwich-toggle-graphs
+      :style toggle
+      :active (slime-sprof--flamegraph-available-p)
+      :selected (slime-sprof--sandwich-graphs-p)]
+     ["Lower-case names" slime-sprof-toggle-downcase-names
+      :style toggle :selected slime-sprof-downcase-names]
+     ["Highlight line" slime-sprof-toggle-highlight-line
+      :style toggle :selected slime-sprof-highlight-line]
+     ["Stripes" slime-sprof-toggle-stripes
+      :style toggle :selected slime-sprof-stripes]
+     "--"
+     ["Customize..." (customize-group 'slime-sprof)])
+    "--"
+    ["Fetch again" slime-sprof-reload]
+    ["Export..." slime-sprof-export]
+    ["Load..." slime-sprof-load-profile]
+    ["All commands..." slime-sprof-menu]
+    "--"
+    ["Quit" quit-window]))
 
 ;;;;; Export and import
 

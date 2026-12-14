@@ -356,6 +356,135 @@ and map their frames back to the profile's functions."
                                   (buffer-string))))
       (kill-buffer buffer))))
 
+(define-slime-ert-test sprof-downcase-names ()
+  "Names are downcased on request, but not strings, |symbols| or C names."
+  (should (equal (slime-sprof--downcase-name
+                  "(LAMBDA (X) :IN \"/Tmp/Foo.LISP\")")
+                 "(lambda (x) :in \"/Tmp/Foo.LISP\")"))
+  (should (equal (slime-sprof--downcase-name "(FLET |Body| :IN FOO::BAR)")
+                 "(flet |Body| :in foo::bar)"))
+  (let ((profile (slime-sprof-tests--profile)))
+    (let ((slime-sprof-downcase-names nil))
+      (should (equal (slime-sprof--display-name profile 1) "FOO::A")))
+    (let ((slime-sprof-downcase-names t))
+      (should (equal (slime-sprof--display-name profile 1) "foo::a"))
+      (should (equal (slime-sprof--display-name profile 4) "malloc"))
+      (should (equal (slime-sprof--function-name profile 1) "FOO::A")))))
+
+(define-slime-ert-test sprof-display-options ()
+  "Downcased names, stripes and line highlighting in the call tree."
+  (let ((slime-sprof--state (slime-sprof--make-state
+                             (slime-sprof-tests--profile) nil))
+        (slime-sprof-downcase-names t)
+        (slime-sprof-stripes t)
+        (slime-sprof-highlight-line t)
+        (buffer (get-buffer-create " *slime-sprof-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (slime-sprof-tree-mode)
+          (setq slime-sprof--view 'tree)
+          (slime-sprof--tree-refresh)
+          (should hl-line-mode)
+          (let ((case-fold-search nil))
+            (should (string-match-p "foo::b" (buffer-string)))
+            (should-not (string-match-p "FOO::B" (buffer-string))))
+          ;; Point is still on function 2, whatever its displayed name.
+          (should (equal (slime-sprof-node-func
+                          (get-text-property (point) 'slime-sprof-node))
+                         2))
+          ;; Every other line has a background.
+          (let ((backgrounds
+                 (cl-loop for line from 2 to 5
+                          collect (save-excursion
+                                    (goto-char (point-min))
+                                    (forward-line (1- line))
+                                    (let ((face (get-text-property
+                                                 (point) 'face)))
+                                      (and (consp face)
+                                           (cl-some (lambda (f)
+                                                      (and (consp f)
+                                                           (plist-get
+                                                            f :background)))
+                                                    (if (keywordp (car face))
+                                                        (list face)
+                                                      face))))))))
+            (should-not (nth 0 backgrounds))
+            (should (nth 1 backgrounds))
+            (should-not (nth 2 backgrounds))
+            (should (nth 3 backgrounds)))
+          (let ((slime-sprof-highlight-line nil)
+                (slime-sprof-stripes nil))
+            (slime-sprof--tree-refresh)
+            (should-not hl-line-mode)))
+      (kill-buffer buffer))))
+
+(define-slime-ert-test sprof-flame-graph-orientation ()
+  "The flame graph can be drawn bottom-up, with downcased names."
+  (when (slime-sprof--flamegraph-available-p)
+    (let ((slime-sprof--state (slime-sprof--make-state
+                               (slime-sprof-tests--profile) nil))
+          (slime-sprof-downcase-names t)
+          (buffer (slime-sprof--flamegraph-buffer " *slime-sprof-test*"
+                                                  'flamegraph)))
+      (unwind-protect
+          (with-current-buffer buffer
+            (let ((slime-sprof-flame-graph-orientation 'top-down))
+              (slime-sprof--flamegraph-refresh)
+              (should (eq slime-flamegraph-orientation 'top-down)))
+            (let ((slime-sprof-flame-graph-orientation 'bottom-up))
+              (slime-sprof--flamegraph-refresh)
+              (should (eq slime-flamegraph-orientation 'bottom-up)))
+            (should (string-match-p "foo::a" (buffer-string)))
+            ;; Frames still map back to functions.
+            (goto-char (point-min))
+            (should (search-forward "foo::a" nil t))
+            (backward-char)
+            (should (equal (plist-get (slime-sprof--context) :function) 1)))
+        (kill-buffer buffer)))))
+
+(define-slime-ert-test sprof-missing-source-file ()
+  "Source locations in files that do not exist are not visited."
+  (let ((missing (make-temp-name "/nonexistent/slime-sprof-")))
+    (should (equal (slime-sprof--missing-source-file
+                    `(:location (:file ,missing) (:position 1) nil))
+                   missing))
+    (should-not (slime-sprof--missing-source-file
+                 `(:location (:file ,(locate-library "slime-sprof"))
+                             (:position 1) nil)))
+    (should-not (slime-sprof--missing-source-file
+                 '(:error "No source location available")))
+    (let ((messages '()))
+      (cl-letf (((symbol-function 'slime-show-source-location)
+                 (lambda (&rest _) (error "Should not visit")))
+                ((symbol-function 'ding) #'ignore)
+                ((symbol-function 'message)
+                 (lambda (format &rest args)
+                   (push (apply #'format format args) messages))))
+        (slime-sprof--show-source-location
+         `(:location (:file ,missing) (:position 1) nil)))
+      (should (string-match-p "not found" (car messages))))))
+
+(define-slime-ert-test sprof-view-from-sandwich-side ()
+  "Switching views from the callers' window drops the sandwich's windows."
+  (let ((slime-sprof--state (slime-sprof--make-state
+                             (slime-sprof-tests--profile) nil))
+        (slime-sprof-use-flamegraph nil))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (slime-sprof--sandwich-select 1)
+            (let ((table (get-buffer-window "*slime-sprof sandwich*")))
+              (select-window (get-buffer-window "*slime-sprof callers*"))
+              (slime-sprof-call-tree)
+              (should (eq (selected-window) table))
+              (should (eq (window-buffer) (get-buffer "*slime-sprof call tree*")))
+              (should-not (get-buffer-window "*slime-sprof callers*"))
+              (should-not (get-buffer-window "*slime-sprof callees*"))))
+        (dolist (name '("*slime-sprof sandwich*" "*slime-sprof callers*"
+                        "*slime-sprof callees*" "*slime-sprof call tree*"))
+          (when (get-buffer name) (kill-buffer name)))))))
+
 (def-slime-test (sprof-fetch-profile (:fails-for "ccl" "ecl" "clisp" "abcl"
                                                  "allegro" "lispworks"))
     ()
