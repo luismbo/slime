@@ -364,7 +364,7 @@ table, to make it easier to read the numbers of a deeply nested node."
   :initialize #'custom-initialize-default
   :group 'slime-sprof)
 
-(defcustom slime-sprof-stripes nil
+(defcustom slime-sprof-stripes t
   "Whether to draw every other line of call trees and the function table
 with a different background, from face `slime-sprof-stripe-face'."
   :type 'boolean
@@ -2451,10 +2451,37 @@ supports it")))
 
 ;;;;; Function descriptions
 
+(defvar slime-sprof--describe-origin nil
+  "The window of the profile view from which a function was last described.")
+
+(defun slime-sprof--describe-sandwich (f)
+  "Leave the description of F for the sandwich view of F.
+Quit the help window, and show the sandwich view from the profile view
+that the description came from, as \\[slime-sprof-sandwich-function] would there."
+  (let ((help (get-buffer-window (help-buffer))))
+    (when help
+      (quit-window nil help)))
+  (let ((window (if (and (window-live-p slime-sprof--describe-origin)
+                         (buffer-local-value
+                          'slime-sprof--view
+                          (window-buffer slime-sprof--describe-origin)))
+                    slime-sprof--describe-origin
+                  (cl-find-if (lambda (window)
+                                (buffer-local-value 'slime-sprof--view
+                                                    (window-buffer window)))
+                              (window-list)))))
+    (when window
+      (select-window window))
+    (slime-sprof--sandwich-select f)))
+
 (defun slime-sprof-describe-function (f)
   "Describe function F of the profile: where it is and what it costs.
 Interactively, describe the function at point."
   (interactive (list (slime-sprof--function-at-point)))
+  ;; Links in the description describe other functions from the help
+  ;; window: remember the profile view they all came from.
+  (when slime-sprof--view
+    (setq slime-sprof--describe-origin (selected-window)))
   (let* ((state (slime-sprof--state))
          (profile (slime-sprof-state-profile state))
          (samples (slime-sprof--samples state))
@@ -2505,7 +2532,7 @@ Interactively, describe the function at point."
           (top (slime-sprof--callees-tree samples f))
           (insert "\n")
           (insert-text-button "Callers and callees"
-                              'action (lambda (_) (slime-sprof--sandwich-select f))
+                              'action (lambda (_) (slime-sprof--describe-sandwich f))
                               'follow-link t)
           (insert "   ")
           (insert-text-button "Source"

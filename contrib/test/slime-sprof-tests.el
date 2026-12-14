@@ -435,6 +435,40 @@ and map their frames back to the profile's functions."
           (should (gethash '(1 2 0) slime-sprof--expanded)))
       (kill-buffer buffer))))
 
+(define-slime-ert-test sprof-describe-sandwich ()
+  "The description's \"Callers and callees\" quits it for the sandwich view,
+shown from the profile view the description came from."
+  (let ((slime-sprof--state (slime-sprof--make-state
+                             (slime-sprof-tests--profile) nil))
+        (slime-sprof-use-flamegraph nil))
+    (save-window-excursion
+      (unwind-protect
+          (let ((tree (slime-sprof--view-buffer "*slime-sprof call tree*"
+                                                'slime-sprof-tree-mode 'tree)))
+            (delete-other-windows)
+            (switch-to-buffer tree)
+            (slime-sprof--tree-refresh)
+            (let ((origin (selected-window)))
+              (slime-sprof-describe-function 1)
+              (let ((help (get-buffer-window (help-buffer))))
+                (should help)
+                (select-window help)
+                (with-current-buffer (help-buffer)
+                  (goto-char (point-min))
+                  (search-forward "Callers and callees")
+                  (push-button (1- (point))))
+                (should-not (get-buffer-window (help-buffer)))
+                (should (eq (selected-window) origin))
+                (should (eq (window-buffer origin)
+                            (get-buffer "*slime-sprof sandwich*")))
+                (should (get-buffer-window "*slime-sprof callers*"))
+                (should (eql (slime-sprof-state-selected slime-sprof--state)
+                             1)))))
+        (dolist (name (list "*slime-sprof sandwich*" "*slime-sprof callers*"
+                            "*slime-sprof callees*" "*slime-sprof call tree*"
+                            (help-buffer)))
+          (when (get-buffer name) (kill-buffer name)))))))
+
 (define-slime-ert-test sprof-downcase-names ()
   "Names are downcased on request, but not strings, |symbols| or C names."
   (should (equal (slime-sprof--downcase-name
