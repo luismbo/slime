@@ -267,9 +267,18 @@
 ;;; pushed in one is reflected in the others, as in the Firefox
 ;;; Profiler.
 ;;;
-;;; Flame graphs are drawn by the flamegraph package (from NonGNU
-;;; ELPA, Emacs 30.1 or later), when it is installed.  Without it, the
+;;; Flame graphs and stack charts are drawn by lib/slime-flamegraph.el,
+;;; a copy of emacs-flamegraph's flamegraph.el with its definitions
+;;; renamed, which needs Emacs 30.1 or later.  On older Emacsen, the
 ;;; sandwich view shows callers and callees as trees.
+;;;
+;;; TODO: Use the flamegraph package from NonGNU ELPA instead of the
+;;; copy, once it has the extension API slime-sprof needs (proposed to
+;;; emacs-flamegraph): `flamegraph-show', with its :orientation,
+;;; :sort, :color-function, :describe-function and :find-source-function
+;;; arguments, and `flamegraph-node-at-point'.  That means renaming
+;;; `slime-flamegraph-' back to `flamegraph-' here, and changing
+;;; `slime-sprof--flamegraph-available-p' to require `flamegraph'.
 
 (defgroup slime-sprof nil
   "SLIME's interface to SBCL's statistical profiler."
@@ -277,11 +286,10 @@
   :group 'slime)
 
 (defcustom slime-sprof-use-flamegraph t
-  "Whether to draw flame graphs with the flamegraph package.
-This needs the flamegraph package, from NonGNU ELPA, which itself needs
-Emacs 30.1 or later.  When nil, or when the package is missing, the
-sandwich view shows the callers and callees of a function as trees,
-and \\[slime-sprof-flame-graph] is unavailable."
+  "Whether to draw flame graphs, which needs Emacs 30.1 or later.
+When nil, or in older Emacsen, the sandwich view shows the callers and
+callees of a function as trees, and \\[slime-sprof-flame-graph] and
+\\[slime-sprof-stack-chart] are unavailable."
   :type 'boolean
   :group 'slime-sprof)
 
@@ -326,11 +334,11 @@ Longer names are shortened by eliding their middle."
   "Face for column titles."
   :group 'slime-sprof)
 
-(declare-function flamegraph-show "flamegraph")
-(declare-function flamegraph-node-at-point "flamegraph")
+(declare-function slime-flamegraph-show "slime-flamegraph")
+(declare-function slime-flamegraph-node-at-point "slime-flamegraph")
 (eval-when-compile (require 'profiler))
 (declare-function profiler-make-calltree "profiler")
-(defvar flamegraph-mode-map)
+(defvar slime-flamegraph-mode-map)
 
 ;;;;; Profile data
 
@@ -1056,16 +1064,16 @@ the root of the main call tree to the node at point, when there is one;
     (let ((f (get-text-property (point) 'slime-sprof-function)))
       (when f (list :function f))))
    ((and (memq slime-sprof--view '(flamegraph stack-chart))
-         (fboundp 'flamegraph-node-at-point))
-    (let ((node (flamegraph-node-at-point)))
+         (fboundp 'slime-flamegraph-node-at-point))
+    (let ((node (slime-flamegraph-node-at-point)))
       (when node
         (let ((path '()))
           (while (and node (profiler-calltree-entry node))
             (push (slime-sprof--calltree-function node) path)
             (setq node (profiler-calltree-parent node)))
           (list :function (car (last path)) :path (vconcat path))))))
-   ((fboundp 'flamegraph-node-at-point)
-    (let ((node (flamegraph-node-at-point)))
+   ((fboundp 'slime-flamegraph-node-at-point)
+    (let ((node (slime-flamegraph-node-at-point)))
       (when node
         (list :function (slime-sprof--calltree-function node)))))))
 
@@ -1379,15 +1387,15 @@ its functions are not in a Lisp")))
             ("o" "sort by next column" slime-sprof-table-cycle-sort)]
            ["Flame graph: zoom"
             :if slime-sprof--menu-flamegraph-p
-            ("RET" "into frame" flamegraph-zoom)
-            ("u" "out" flamegraph-zoom-out)
-            ("t" "reset" flamegraph-zoom-reset)
-            ("l" "back" flamegraph-back)
-            ("r" "forward" flamegraph-forward)]
+            ("RET" "into frame" slime-flamegraph-zoom)
+            ("u" "out" slime-flamegraph-zoom-out)
+            ("t" "reset" slime-flamegraph-zoom-reset)
+            ("l" "back" slime-flamegraph-back)
+            ("r" "forward" slime-flamegraph-forward)]
            ["Flame graph: frames"
             :if slime-sprof--menu-flamegraph-p
-            ("n" "next" flamegraph-next :transient t)
-            ("p" "previous" flamegraph-previous :transient t)]]))
+            ("n" "next" slime-flamegraph-next :transient t)
+            ("p" "previous" slime-flamegraph-previous :transient t)]]))
      t)))
 
 (defun slime-sprof-menu ()
@@ -1927,9 +1935,10 @@ fetch the profile from Lisp first."
 ;;;;; Flame graph view
 
 (defun slime-sprof--flamegraph-available-p ()
+  "Whether flame graphs can be drawn, loading lib/slime-flamegraph.el."
   (and slime-sprof-use-flamegraph
-       (require 'flamegraph nil t)
-       (fboundp 'flamegraph-show)))
+       (>= emacs-major-version 30)
+       (require 'slime-flamegraph "lib/slime-flamegraph" t)))
 
 (defvar slime-sprof-flamegraph-mode-map
   (let ((map (make-sparse-keymap)))
@@ -1951,7 +1960,7 @@ the transforms under \\`x'.")
            (slime-sprof-profile-names (slime-sprof--profile))))
 
 (defun slime-sprof--calltree (root)
-  "Convert the call tree ROOT into a `profiler-calltree', for flamegraph."
+  "Convert the call tree ROOT into a `profiler-calltree', for flame graphs."
   (require 'profiler)
   (let* ((profile (slime-sprof--profile))
          (top (profiler-make-calltree))
@@ -1981,7 +1990,7 @@ LOW and HIGH are lists of red, green and blue values."
                       low high))))
 
 (defun slime-sprof--flamegraph-color-function ()
-  "Return a `flamegraph-color-function' for the profile views.
+  "Return a `slime-flamegraph-color-function' for the profile views.
 Foreign and assembly frames are purple, as in the Firefox Profiler, and
 frames that do not match the search, if any, are grey."
   (let ((profile (slime-sprof--profile))
@@ -2021,9 +2030,9 @@ frames that do not match the search, if any, are grey."
          (selected-name (and selected
                              (slime-sprof--function-name profile selected)))
          (window (get-buffer-window (current-buffer)))
-         ;; Leave room for what flamegraph adds to the title.
+         ;; Leave room for what slime-flamegraph adds to the title.
          (width (and window (- (window-total-width window) 36))))
-    (flamegraph-show
+    (slime-flamegraph-show
      (slime-sprof--calltree root)
      :buffer (current-buffer)
      :display nil
@@ -2045,7 +2054,7 @@ frames that do not match the search, if any, are grey."
      :find-source-function
      (lambda (node)
        (slime-sprof--show-source (slime-sprof--calltree-function node))))
-    ;; The first `flamegraph-show' in a buffer sets its major mode,
+    ;; The first `slime-flamegraph-show' in a buffer sets its major mode,
     ;; killing local variables.
     (setq slime-sprof--view view
           slime-buffer-connection (slime-sprof-state-connection state))
@@ -2065,10 +2074,10 @@ frames that do not match the search, if any, are grey."
 (defun slime-sprof-flame-graph (&optional reload)
   "Show the flame graph of the last profile.
 Called from outside the profile views, or with prefix argument RELOAD,
-fetch the profile from Lisp first.  This needs the flamegraph package."
+fetch the profile from Lisp first.  This needs Emacs 30.1 or later."
   (interactive "P")
   (unless (slime-sprof--flamegraph-available-p)
-    (user-error "The flame graph needs the flamegraph package (Emacs 30.1+)"))
+    (user-error "The flame graph needs Emacs 30.1 or later"))
   (slime-sprof--call-with-profile
    reload
    (lambda ()
@@ -2092,10 +2101,10 @@ sb-sprof records only if profiling started with :record-timing, as
 `slime-sprof-start' does in SBCLs that support it.
 
 Called from outside the profile views, or with prefix argument RELOAD,
-fetch the profile from Lisp first.  This needs the flamegraph package."
+fetch the profile from Lisp first.  This needs Emacs 30.1 or later."
   (interactive "P")
   (unless (slime-sprof--flamegraph-available-p)
-    (user-error "The stack chart needs the flamegraph package (Emacs 30.1+)"))
+    (user-error "The stack chart needs Emacs 30.1 or later"))
   (slime-sprof--call-with-profile
    reload
    (lambda ()
@@ -2195,7 +2204,7 @@ Interactively, describe the function at point."
 Each line shows a function's self samples, where it was the innermost
 frame, and its total samples, with it anywhere on the stack.
 \\[slime-sprof-table-select] selects a function, showing its callers above its callees, all
-calls merged.  With the flamegraph package, these are flame graphs,
+calls merged.  In Emacs 30.1 or later, these are flame graphs,
 or call trees after \\[slime-sprof-sandwich-toggle-graphs]; in either, \\[slime-sprof-sandwich-function] selects the function at
 point in turn.
 
@@ -2388,7 +2397,7 @@ buffer's mode if needed."
   (interactive)
   (when (and slime-sprof--sandwich-trees
              (not (slime-sprof--flamegraph-available-p)))
-    (user-error "Flame graphs need the flamegraph package (Emacs 30.1+)"))
+    (user-error "Flame graphs need Emacs 30.1 or later"))
   (setq slime-sprof--sandwich-trees (not slime-sprof--sandwich-trees))
   (message "The sandwich view shows %s"
            (if slime-sprof--sandwich-trees "call trees" "flame graphs"))

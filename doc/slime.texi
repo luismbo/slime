@@ -3148,20 +3148,20 @@ stack (running time) and the samples where it was running (self
 time), nested under its callers.  The heaviest path is expanded.
 
 @cmditem{slime-sprof-flame-graph}
-Show a flame graph.  This needs the @code{flamegraph} package, from
-NonGNU ELPA, which itself needs Emacs 30.1 or later.
+Show a flame graph.  This needs Emacs 30.1 or later.  Flame graphs
+are drawn by a copy of the @code{flamegraph} package from NonGNU ELPA,
+included with SLIME as @file{lib/slime-flamegraph.el}.
 
 @cmditem{slime-sprof-sandwich}
 Show a table of functions, with their self and total samples.
 Selecting a function shows its callers above its callees, all its
-calls merged, as flame graphs if the @code{flamegraph} package is
-available (see @code{slime-sprof-use-flamegraph}) and as trees
-otherwise.
+calls merged, as flame graphs in Emacs 30.1 or later (see
+@code{slime-sprof-use-flamegraph}) and as trees otherwise.
 
 @cmditem{slime-sprof-stack-chart}
 Show the stack chart of one thread: a timeline where each box is a
-call, as wide as the samples it lasted, under its caller.  It needs the
-@code{flamegraph} package, and samples whose time was recorded, which
+call, as wide as the samples it lasted, under its caller.  It needs
+Emacs 30.1 or later, and samples whose time was recorded, which
 @code{slime-sprof-start} asks for when SBCL supports it (sb-sprof's
 @code{:record-timing}).
 
@@ -3173,7 +3173,7 @@ and disassembly are not available.
 
 The following keys are defined in every view.  In flame graphs, the
 transforms are under the @kbd{x} prefix, as their own keys are taken
-by @code{flamegraph-mode}.
+by @code{slime-flamegraph-mode}.
 
 @table @kbd
 @kbditem{?, slime-sprof-menu}

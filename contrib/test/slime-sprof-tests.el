@@ -302,6 +302,27 @@ the lines of shallower nodes."
                                   (buffer-string))))
       (kill-buffer buffer))))
 
+(define-slime-ert-test sprof-flame-graph ()
+  "The flame graph and stack chart are drawn with lib/slime-flamegraph.el,
+and map their frames back to the profile's functions."
+  (if (not (slime-sprof--flamegraph-available-p))
+      (should (< emacs-major-version 30))
+    (let ((slime-sprof--state (slime-sprof--make-state
+                               (slime-sprof-tests--profile) nil)))
+      (dolist (view '(flamegraph stack-chart))
+        (let ((buffer (slime-sprof--flamegraph-buffer " *slime-sprof-test*"
+                                                      view)))
+          (unwind-protect
+              (with-current-buffer buffer
+                (slime-sprof--flamegraph-refresh)
+                (should (derived-mode-p 'slime-flamegraph-mode))
+                (should slime-sprof-flamegraph-mode)
+                (should (eq slime-sprof--view view))
+                (should (equal (plist-get (slime-sprof--context) :function)
+                               0))
+                (should (string-match-p "FOO::A" (buffer-string))))
+            (kill-buffer buffer)))))))
+
 (define-slime-ert-test sprof-tree-view ()
   "The call tree view expands the heaviest path and follows transforms."
   (let ((slime-sprof--state (slime-sprof--make-state
