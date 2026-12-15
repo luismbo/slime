@@ -1,6 +1,7 @@
 ;; -*- lexical-binding: t; -*-
 (require 'slime-fancy-sprof)
 (require 'slime-tests)
+(require 'let-alist nil t)              ; Emacs 25.1
 
 ;;; A small profile, as `swank-fancy-sprof:get-profile' would send it.
 ;;;
@@ -287,6 +288,142 @@ transforms; folded stacks have one line per stack shown."
       (delete-file file)
       (delete-file folded)
       (slime-sprof-tests--kill-buffers))))
+
+(defun slime-sprof-tests--firefox-stacks (profile thread)
+  "Return the samples of THREAD of PROFILE, parsed from JSON, as lists of
+function names, outermost first."
+  (let-alist (aref (alist-get 'threads profile) thread)
+    (let ((strings (let-alist profile .shared.stringArray)))
+      (mapcar (lambda (stack)
+                (let ((names '()))
+                  (while stack
+                    (push (aref strings
+                                (aref .funcTable.name
+                                      (aref .frameTable.func
+                                            (aref .stackTable.frame stack))))
+                          names)
+                    (setq stack (aref .stackTable.prefix stack)))
+                  names))
+              .samples.stack))))
+
+(defun slime-sprof-tests--parse-json (json)
+  (let ((json-null nil) (json-false nil) (json-array-type 'vector))
+    (json-read-from-string (decode-coding-string json 'utf-8))))
+
+(define-slime-ert-test sprof-firefox-profile ()
+  "The Firefox Profiler's format has every sample, in order, with its time."
+  (skip-unless (featurep 'let-alist))
+  (let* ((profile (slime-sprof-tests--profile))
+         (state (slime-sprof--make-state profile nil)))
+    (setf (slime-sprof-profile-timeline profile)
+          (vconcat (cl-sort (append (slime-sprof-profile-timeline profile) nil)
+                            #'< :key (lambda (sample) (aref sample 1)))))
+    ;; Two samples of the first thread have the same time.
+    (setf (slime-sprof-profile-wall-times profile)
+          [1000 2000 2000 4000 5000 6000 1500 2500 3500 4500 5500]
+          (slime-sprof-profile-cpu-times profile)
+          [10 30 60 100 150 210 5 6 7 8 9]
+          (slime-sprof-profile-locations profile)
+          (vector '(:location (:file "/no/such/é.lisp") (:position 5) nil)
+                  '(:error "none") '(:error "none") '(:error "none")
+                  '(:error "none")))
+    ;; What the views show makes no difference.
+    (setf (slime-sprof-state-filter state) "malloc")
+    (let* ((json (slime-sprof--firefox-json state))
+           (parsed (slime-sprof-tests--parse-json json)))
+      (should-not (multibyte-string-p json))
+      (should (equal (slime-sprof-tests--firefox-stacks parsed 0)
+                     '(("MAIN" "FOO::A" "FOO::B") ("MAIN" "FOO::A" "FOO::B")
+                       ("MAIN" "FOO::A" "BAR::C") ("MAIN" "FOO::A" "BAR::C")
+                       ("MAIN" "FOO::A" "FOO::B")
+                       ("MAIN" "FOO::A" "FOO::B" "FOO::A" "FOO::B"))))
+      (should (equal (nth 2 (slime-sprof-tests--firefox-stacks parsed 1))
+                     '("MAIN" "malloc")))
+      (let* ((strings (let-alist parsed .shared.stringArray))
+             (string (lambda (i) (and i (aref strings i)))))
+        (let-alist (aref (alist-get 'threads parsed) 0)
+          (should (equal .name "main thread"))
+          (should .isMainThread)
+          (should (apply #'< (append .samples.time nil)))
+          (should (= (aref .samples.time 5) 6))
+          (should (equal .samples.threadCPUDelta [nil 20 30 40 50 60]))
+          (should (equal (mapcar string .resourceTable.name)
+                         '("CL-USER" "FOO" "BAR")))
+          (should (equal .funcTable.resource [0 1 1 2]))
+          (should (equal (mapcar string .funcTable.fileName)
+                         '("/no/such/é.lisp" nil nil nil))))
+        (let-alist (aref (alist-get 'threads parsed) 1)
+          ;; Foreign functions have no package.
+          (should (equal .funcTable.resource [0 1 -1]))
+          (should (equal .frameTable.category [0 0 1])))))))
+
+(define-slime-ert-test sprof-firefox-untimed ()
+  "Without sample times, samples are exported at regular intervals."
+  (skip-unless (featurep 'let-alist))
+  (let* ((profile (slime-sprof-tests--profile))
+         (state (slime-sprof--make-state profile nil)))
+    (setf (slime-sprof-profile-timeline profile) nil)
+    (let ((parsed (slime-sprof-tests--parse-json
+                   (slime-sprof--firefox-json state))))
+      (let-alist (aref (alist-get 'threads parsed) 0)
+        (should (= .samples.length 6))
+        (should (= (aref .samples.time 1) 10))
+        (should-not .samples.threadCPUDelta)))))
+
+(define-slime-ert-test sprof-location-lines ()
+  "Source locations are turned into lines."
+  (let ((file (make-temp-file "slime-sprof" nil ".lisp")))
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert "(defun a ())\n\n(defun b ())\n"))
+          (should (equal (slime-sprof--location-lines
+                          `[(:location (:file ,file) (:position 15)
+                                       (:snippet "(defun b"))
+                            (:location (:file ,file) (:position 1) nil)
+                            (:location (:file "/no/such/file") (:position 9) nil)
+                            (:error "none")])
+                         [3 nil nil nil])))
+      (delete-file file))))
+
+(define-slime-ert-test sprof-firefox-server ()
+  "The profile is served only at its own URL, to the profiler's pages."
+  (let ((slime-sprof--firefox-server nil)
+        (slime-sprof-firefox-profiler-url "https://example.org/profiler/"))
+    (unwind-protect
+        (let* ((url (slime-sprof--firefox-serve "{\"a\":1}"))
+               (path (and (string-match "\\`http://127\\.0\\.0\\.1:[0-9]+\\(/.+\\)" url)
+                          (match-string 1 url)))
+               (port (process-contact slime-sprof--firefox-server :service)))
+          (cl-flet ((request (&rest chunks)
+                      (let* ((reply "")
+                             (client (make-network-process
+                                      :name "slime-sprof-test" :coding 'binary
+                                      :host "127.0.0.1" :service port
+                                      :sentinel #'ignore
+                                      :filter (lambda (_ chunk)
+                                                (setq reply
+                                                      (concat reply chunk))))))
+                        (dolist (chunk chunks)
+                          (process-send-string client chunk)
+                          (accept-process-output nil 0.05))
+                        (with-timeout (5)
+                          (while (process-live-p client)
+                            (accept-process-output nil 0.05)))
+                        reply)))
+            ;; Requests may come in pieces, and more than once.
+            (dotimes (_ 2)
+              (let ((reply (request (format "GET %s HT" path)
+                                    "TP/1.1\r\nHost: x\r\n\r\n")))
+                (should (string-prefix-p "HTTP/1.1 200 " reply))
+                (should (string-match-p
+                         "^Access-Control-Allow-Origin: https://example.org\r$"
+                         reply))
+                (should (string-suffix-p "\r\n\r\n{\"a\":1}" reply))))
+            (let ((reply (request "GET / HTTP/1.1\r\n\r\n")))
+              (should (string-prefix-p "HTTP/1.1 404 " reply))
+              (should-not (string-match-p "{" reply)))))
+      (when slime-sprof--firefox-server
+        (delete-process slime-sprof--firefox-server)))))
 
 (define-slime-ert-test sprof-definition-name ()
   "Frames are looked up by the name of the global function they are in."
@@ -1071,6 +1208,14 @@ loaded profiles get buffers of their own."
                                sum (aref sample 2))))
             (<= (total (slime-sprof-profile-timeline profile))
                 (total (slime-sprof-profile-samples profile))))))
+      (slime-check "Every sample of the timeline has a time"
+        (let ((profile (slime-sprof--profile)))
+          (= (cl-loop for sample across (or (slime-sprof-profile-timeline
+                                             profile)
+                                            [])
+                      sum (aref sample 2))
+             (length (slime-sprof-profile-wall-times profile))
+             (length (slime-sprof-profile-cpu-times profile)))))
       (slime-check "Every function has a source location or an error"
         (let ((locations (slime-eval
                           '(swank-fancy-sprof:function-source-locations)))

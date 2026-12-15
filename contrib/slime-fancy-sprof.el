@@ -5,6 +5,8 @@
 (require 'cl-lib)
 (require 'color)
 (require 'hl-line)
+(require 'subr-x)
+(require 'url-util)
 
 (define-slime-contrib slime-fancy-sprof
   "Call tree, flame graph and other views of slime-sprof's profiles."
@@ -210,12 +212,16 @@ SAMPLES is a vector of [STACK THREAD COUNT], where STACK is a vector of
 function ids, outermost frame first, and THREAD indexes THREADS, a
 vector of thread names.  TIMELINE holds the same samples in the order
 they were taken, with runs of identical samples merged, or nil if Lisp
-did not send it.  NAMES maps names to function ids, and PACKAGES
+did not send it.  WALL-TIMES and CPU-TIMES are vectors with the times of
+the timeline's samples, one by one, in microseconds, and START-TIME is
+when profiling started, in milliseconds since the epoch; they are nil if
+unknown.  NAMES maps names to function ids, and PACKAGES
 package names to the ids of the pseudo-functions that stand for
 collapsed packages.  LOCATIONS, if known, is a vector of the functions'
 source locations, indexed by function id, as saved by
 `slime-sprof-export'."
-  mode interval threads functions samples timeline names packages locations)
+  mode interval threads functions samples timeline names packages locations
+  wall-times cpu-times start-time implementation)
 
 (defun slime-sprof--parse-profile (data)
   "Make a `slime-sprof-profile' from DATA, the plist that
@@ -255,7 +261,13 @@ source locations, indexed by function id, as saved by
        :names names
        :packages packages
        :locations (and (plist-get data :locations)
-                       (vconcat (plist-get data :locations)))))))
+                       (vconcat (plist-get data :locations)))
+       :wall-times (and (plist-get data :wall-times)
+                        (vconcat (plist-get data :wall-times)))
+       :cpu-times (and (plist-get data :cpu-times)
+                       (vconcat (plist-get data :cpu-times)))
+       :start-time (plist-get data :start-time)
+       :implementation (plist-get data :implementation)))))
 
 (defun slime-sprof--function-name (profile id)
   (car (aref (slime-sprof-profile-functions profile) id)))
@@ -1681,6 +1693,7 @@ and no Lisp to ask")))))
           [["Profile"
             ("G" "fetch again" slime-sprof-reload)
             ("E" "export..." slime-sprof-export)
+            ("P" "Firefox Profiler" slime-sprof-firefox-profiler)
             ("L" "load..." slime-sprof-load-profile)]
            ["Call tree"
             :if slime-sprof--menu-tree-p
@@ -1765,6 +1778,7 @@ Use a transient menu if available, otherwise read one key of
     (define-key map "4" 'slime-sprof-stack-chart)
     (define-key map "|" 'slime-sprof-toggle-callers-callees-graphs)
     (define-key map "E" 'slime-sprof-export)
+    (define-key map "P" 'slime-sprof-firefox-profiler)
     (define-key map "=" 'slime-sprof-describe-function)
     (define-key map "/" 'slime-sprof-filter)
     (define-key map "s" 'slime-sprof-search)
@@ -3146,6 +3160,7 @@ fetch the profile from Lisp first."
     "--"
     ["Fetch again" slime-sprof-reload]
     ["Export..." slime-sprof-export]
+    ["Open in Firefox Profiler" slime-sprof-firefox-profiler]
     ["Load..." slime-sprof-load-profile]
     ["All commands..." slime-sprof-menu]
     "--"
@@ -3185,8 +3200,11 @@ fetch the profile from Lisp first."
               :stacks (nreverse stacks)
               :samples samples
               :timeline timeline
-              :locations (append (slime-sprof-profile-locations profile)
-                                 nil))))))
+              :locations (append (slime-sprof-profile-locations profile) nil)
+              :wall-times (append (slime-sprof-profile-wall-times profile) nil)
+              :cpu-times (append (slime-sprof-profile-cpu-times profile) nil)
+              :start-time (slime-sprof-profile-start-time profile)
+              :implementation (slime-sprof-profile-implementation profile))))))
 
 (defun slime-sprof--report (state &optional limit min-percent)
   "Return a human readable report of what STATE's views show.
@@ -3273,10 +3291,26 @@ with \\[slime-sprof-load-profile].
 
 If FILE ends in \".folded\", write instead the stacks the views show, in
 the folded stacks format of flame graph tools (one line per stack:
-frames separated by semicolons, then a sample count)."
+frames separated by semicolons, then a sample count).
+
+If FILE ends in \".json\" or \".json.gz\", write the whole profile in the
+Firefox Profiler's format, without the views' transforms and filters.
+To open it there directly, use \\[slime-sprof-firefox-profiler]."
   (interactive
-   (list (read-file-name "Export profile to (.folded for folded stacks): "
+   (list (read-file-name "Export profile to (.sprof, .folded or .json): "
                          nil nil nil "profile.sprof")))
+  (if (string-match-p "\\.json\\(?:\\.gz\\)?\\'" file)
+      (let ((json (slime-sprof--firefox-json (slime-sprof--state)))
+            (coding-system-for-write 'no-conversion))
+        (with-temp-file file
+          (set-buffer-multibyte nil)
+          (insert json))
+        (message "Exported the profile to %s" file))
+    (slime-sprof--export-text file)))
+
+(defun slime-sprof--export-text (file)
+  "Write the profile, or its folded stacks, to FILE.
+See `slime-sprof-export'."
   (let* ((state (slime-sprof--state))
          (profile (slime-sprof-state-profile state))
          (connection (slime-sprof-state-connection state)))
@@ -3349,5 +3383,391 @@ see `slime-sprof-view-source'."
       (setf (slime-sprof-state-name state)
             (slime-sprof--unique-name (file-name-nondirectory file)))
       (slime-sprof--show 'tree state))))
+
+;;;;; Firefox Profiler
+;;;
+;;; The Firefox Profiler is a web application, which also displays
+;;; profiles that don't come from Firefox.  Its processed profile format
+;;; is described in <https://github.com/firefox-devtools/profiler>, in
+;;; docs-developer and src/types/profile.ts.  It upgrades profiles in
+;;; older versions of the format, so there is no need to follow it.
+
+(defcustom slime-sprof-firefox-profiler-url "https://profiler.firefox.com"
+  "Where `slime-sprof-firefox-profiler' finds the Firefox Profiler.
+The profiler runs in the browser: it reads the profile from Emacs, and
+sends it nowhere unless told to upload it."
+  :type 'string
+  :group 'slime-sprof)
+
+(defconst slime-sprof--firefox-categories
+  '((:lisp "Lisp" "yellow")
+    (:foreign "Foreign" "purple")
+    (:assembly "Assembly" "lightblue")
+    (:unknown "Other" "grey"))
+  "The categories of the kinds of functions: (KIND NAME COLOR).")
+
+(defun slime-sprof--location-file (location)
+  "Return the file of source LOCATION, as Lisp names it, or nil."
+  (pcase location
+    (`(:location (:file ,file) . ,_) file)
+    (`(:location (:buffer-and-file ,_ ,file) . ,_) file)))
+
+(defun slime-sprof--location-lines (locations)
+  "Return a vector with the line of each of LOCATIONS in its file, or nil.
+Lines are only known for the files on this machine."
+  (let ((lines (make-vector (length locations) nil))
+        (files (make-hash-table :test 'equal)))
+    (dotimes (i (length locations))
+      (let ((file (slime-sprof--location-file (aref locations i))))
+        (when file (push i (gethash file files)))))
+    (maphash
+     (lambda (file ids)
+       (let ((file (ignore-errors (slime-from-lisp-filename file))))
+         (when (and file
+                    (not (file-remote-p file))
+                    (file-readable-p file)
+                    (file-regular-p file))
+           (with-temp-buffer
+             (insert-file-contents file)
+             (dolist (i ids)
+               (let ((position (ignore-errors
+                                 (slime-location-offset (aref locations i)))))
+                 ;; Lisp says 1 when it only knows the file.
+                 (when (and position (> position 1))
+                   (aset lines i (line-number-at-pos position)))))))))
+     files)
+    lines))
+
+(defun slime-sprof--firefox-samples (profile)
+  "Return the samples of each thread of PROFILE, one by one.
+The result is a vector, indexed by thread, of lists of (STACK TIME
+CPU-TIME) in the order they were taken; times are in microseconds.  If
+Lisp did not record when they were taken, pretend that each thread was
+sampled at regular intervals, with equal stacks together."
+  (let* ((timeline (slime-sprof-profile-timeline profile))
+         (wall-times (and timeline (slime-sprof-profile-wall-times profile)))
+         (cpu-times (and wall-times (slime-sprof-profile-cpu-times profile)))
+         (interval (* 1e6 (or (slime-sprof-profile-interval profile) 0.01)))
+         (nthreads (length (slime-sprof-profile-threads profile)))
+         (threads (make-vector nthreads nil))
+         (previous (make-vector nthreads nil))
+         (i 0))
+    (cl-loop
+     for sample across (or timeline (slime-sprof-profile-samples profile))
+     for thread = (aref sample 1)
+     do (dotimes (_ (aref sample 2))
+          (let ((last (aref previous thread))
+                (time (and wall-times (aref wall-times i))))
+            (cond ((null time)
+                   (setq time (if last (+ last interval) 0)))
+                  ;; The profiler needs increasing times.
+                  ((and last (<= time last))
+                   (setq time (+ last 0.001))))
+            (aset previous thread time)
+            (push (list (aref sample 0) time
+                        (and cpu-times (aref cpu-times i)))
+                  (aref threads thread)))
+          (cl-incf i)))
+    (dotimes (thread nthreads)
+      (aset threads thread (nreverse (aref threads thread))))
+    threads))
+
+(defun slime-sprof--implementation (profile)
+  "Return the name and version of the Lisp that PROFILE is from."
+  (or (slime-sprof-profile-implementation profile) "Lisp"))
+
+(defun slime-sprof--firefox-thread (profile index samples intern lines)
+  "Return thread INDEX of PROFILE in the Firefox Profiler's format.
+SAMPLES are its samples: see `slime-sprof--firefox-samples'.  INTERN is
+a function that returns the index of a string in the profile's string
+table.  LINES are the lines of the functions' sources."
+  (let ((func-ids (make-hash-table))
+        (funcs '())
+        (resource-ids (make-hash-table :test 'equal))
+        (resources '())
+        (stack-ids (make-hash-table :test 'equal))
+        (stacks '())
+        (sample-stacks '())
+        (name (aref (slime-sprof-profile-threads profile) index))
+        (locations (slime-sprof-profile-locations profile)))
+    (cl-flet ((func-id (f)
+                (or (gethash f func-ids)
+                    (progn (push f funcs)
+                           (puthash f (hash-table-count func-ids) func-ids))))
+              (resource-id (f)
+                (let ((package (slime-sprof--function-package profile f)))
+                  (cond ((null package) -1)
+                        ((gethash package resource-ids))
+                        (t (push package resources)
+                           (puthash package (hash-table-count resource-ids)
+                                    resource-ids)))))
+              (category (f)
+                (or (cl-position (slime-sprof--function-kind profile f)
+                                 slime-sprof--firefox-categories :key #'car)
+                    (1- (length slime-sprof--firefox-categories)))))
+      (dolist (sample samples)
+        (let ((id nil))
+          (cl-loop for f across (car sample)
+                   for key = (cons id (func-id f))
+                   do (setq id (or (gethash key stack-ids)
+                                   (progn
+                                     (push key stacks)
+                                     (puthash key (hash-table-count stack-ids)
+                                              stack-ids)))))
+          (push (or id :null) sample-stacks)))
+      (setq funcs (nreverse funcs)
+            stacks (nreverse stacks))
+      (let* ((n (length funcs))
+             (nulls (make-vector n :null))
+             (zeros (make-vector n 0))
+             (falses (make-vector n :false))
+             (func-resources (vconcat (mapcar #'resource-id funcs)))
+             (func-lines (vconcat (mapcar (lambda (f)
+                                            (or (and (< f (length lines))
+                                                     (aref lines f))
+                                                :null))
+                                          funcs)))
+             (no-markers '((data . []) (name . []) (startTime . [])
+                           (endTime . []) (phase . []) (category . [])
+                           (length . 0))))
+        (setq resources (nreverse resources))
+        `((processType . "default")
+          (processStartupTime . 0)
+          (processShutdownTime . :null)
+          (registerTime . 0)
+          (unregisterTime . :null)
+          (pausedRanges . [])
+          (name . ,name)
+          (isMainThread . ,(if (equal name "main thread") t :false))
+          (processName . ,(slime-sprof--implementation profile))
+          (pid . "1")
+          (tid . ,(1+ index))
+          (nativeSymbols . ((libIndex . []) (address . []) (name . [])
+                            (functionSize . []) (length . 0)))
+          ;; Frames are functions: there is nothing to tell apart the
+          ;; calls in one.
+          (frameTable . ((address . ,(make-vector n -1))
+                         (inlineDepth . ,zeros)
+                         (category . ,(vconcat (mapcar #'category funcs)))
+                         (subcategory . ,zeros)
+                         (func . ,(vconcat (number-sequence 0 (1- n))))
+                         (nativeSymbol . ,nulls)
+                         (innerWindowID . ,zeros)
+                         (line . ,nulls)
+                         (column . ,nulls)
+                         (length . ,n)))
+          (funcTable
+           . ((isJS . ,falses)
+              (relevantForJS . ,falses)
+              (name . ,(vconcat
+                        (mapcar (lambda (f)
+                                  (funcall intern (slime-sprof--display-name
+                                                   profile f)))
+                                funcs)))
+              (resource . ,func-resources)
+              (fileName . ,(vconcat
+                            (mapcar (lambda (f)
+                                      (let ((file (and (< f (length locations))
+                                                       (slime-sprof--location-file
+                                                        (aref locations f)))))
+                                        (if file (funcall intern file) :null)))
+                                    funcs)))
+              (lineNumber . ,func-lines)
+              (columnNumber . ,nulls)
+              (length . ,n)))
+          ;; Packages are resources, which can be collapsed.
+          (resourceTable
+           . ((lib . ,(make-vector (length resources) :null))
+              (name . ,(vconcat (mapcar intern resources)))
+              (host . ,(make-vector (length resources) :null))
+              ;; 1 is a library.
+              (type . ,(make-vector (length resources) 1))
+              (length . ,(length resources))))
+          (stackTable
+           . ((frame . ,(vconcat (mapcar #'cdr stacks)))
+              (prefix . ,(vconcat (mapcar (lambda (stack)
+                                            (or (car stack) :null))
+                                          stacks)))
+              (length . ,(length stacks))))
+          (markers . ,no-markers)
+          (samples
+           . ((stack . ,(vconcat (nreverse sample-stacks)))
+              (time . ,(vconcat (mapcar (lambda (sample)
+                                          (/ (nth 1 sample) 1000.0))
+                                        samples)))
+              (weight . :null)
+              (weightType . "samples")
+              ,@(when (cl-some #'cl-third samples)
+                  `((threadCPUDelta
+                     . ,(vconcat
+                         (cl-loop for last = nil then cpu
+                                  for (_ _ cpu) in samples
+                                  collect (if (and cpu last)
+                                              (max 0 (- cpu last))
+                                            :null))))))
+              (length . ,(length samples)))))))))
+
+(defun slime-sprof--firefox-profile (state)
+  "Return STATE's profile in the Firefox Profiler's format.
+It is an object as `json-serialize' takes it.  It holds every sample,
+whatever the views show."
+  (let* ((profile (slime-sprof-state-profile state))
+         (strings '())
+         (string-ids (make-hash-table :test 'equal))
+         (lines (slime-sprof--location-lines
+                 (or (slime-sprof-profile-locations profile) [])))
+         (intern (lambda (string)
+                   (or (gethash string string-ids)
+                       (progn
+                         (push string strings)
+                         (puthash string (hash-table-count string-ids)
+                                  string-ids)))))
+         (samples (slime-sprof--firefox-samples profile))
+         ;; Leave out threads without samples.
+         (threads (cl-loop for i from 0 below (length samples)
+                           when (aref samples i) collect i)))
+    `((meta
+       . ((interval . ,(* 1000.0 (or (slime-sprof-profile-interval profile)
+                                     0.01)))
+          (startTime . ,(or (slime-sprof-profile-start-time profile) 0))
+          (processType . 0)
+          (product . ,(slime-sprof--implementation profile))
+          (stackwalk . 0)
+          (version . 31)
+          (preprocessedProfileVersion . 57)
+          (categories . ,(vconcat
+                          (mapcar (lambda (category)
+                                    `((name . ,(nth 1 category))
+                                      (color . ,(nth 2 category))
+                                      (subcategories . ["Other"])))
+                                  slime-sprof--firefox-categories)))
+          (markerSchema . [])
+          (sampleUnits . ((time . "ms") (eventDelay . "ms")
+                          (threadCPUDelta . "µs")))
+          (symbolicationNotSupported . t)
+          (usesOnlyOneStackType . t)
+          (sourceCodeIsNotOnSearchfox . t)
+          ,@(let ((selected (cl-position (slime-sprof--timeline-thread state)
+                                         threads)))
+              (when selected
+                `((initialSelectedThreads . [,selected]))))))
+      (libs . [])
+      (threads . ,(vconcat (mapcar (lambda (i)
+                                     (slime-sprof--firefox-thread
+                                      profile i (aref samples i) intern lines))
+                                   threads)))
+      ;; After the threads, which add to it.
+      (shared . ((stringArray . ,(vconcat (nreverse strings))))))))
+
+(defun slime-sprof--firefox-json (state)
+  "Return STATE's profile as JSON for the Firefox Profiler, in UTF-8.
+Tell the user if sample times are missing."
+  (let* ((profile (slime-sprof-state-profile state))
+         (timeline (slime-sprof-profile-timeline profile)))
+    (slime-sprof--fetch-locations profile
+                                  (slime-sprof-state-connection state))
+    (let* ((object (slime-sprof--firefox-profile state))
+           (json (if (fboundp 'json-serialize)
+                     (json-serialize object)
+                   (require 'json)
+                   (defvar json-null)
+                   (defvar json-false)
+                   (let ((json-null :null) (json-false :false))
+                     (json-encode object)))))
+      (cl-flet ((total (samples)
+                  (cl-loop for sample across samples sum (aref sample 2))))
+        (if (null timeline)
+            (message "Lisp did not record when samples were taken: their \
+order in the Firefox Profiler is made up")
+          (let ((skipped (- (total (slime-sprof-profile-samples profile))
+                            (total timeline))))
+            (when (> skipped 0)
+              (message "Left out %d samples whose time is unknown" skipped)))))
+      (if (multibyte-string-p json)
+          (encode-coding-string json 'utf-8 t)
+        json))))
+
+(defvar slime-sprof--firefox-server nil
+  "The process that serves the last profile opened in the Firefox Profiler.")
+
+(defun slime-sprof--firefox-reply (process request path origin json)
+  "Reply to REQUEST, received by PROCESS, with JSON if it asks for PATH.
+Only let pages from ORIGIN read it."
+  (let* ((found (string-match-p (format "\\`\\(?:GET\\|HEAD\\|OPTIONS\\) %s "
+                                        (regexp-quote path))
+                                request))
+         (body (if (and found (string-prefix-p "GET " request)) json "")))
+    (process-send-string
+     process
+     (concat (if found "HTTP/1.1 200 OK\r\n" "HTTP/1.1 404 Not Found\r\n")
+             (format "Access-Control-Allow-Origin: %s\r\n" origin)
+             ;; Chrome may ask before letting public pages fetch from
+             ;; this machine.
+             "Access-Control-Allow-Private-Network: true\r\n"
+             "Content-Type: application/json\r\n"
+             "Cache-Control: no-store\r\n"
+             (format "Content-Length: %d\r\n" (string-bytes body))
+             "Connection: close\r\n\r\n"
+             body))
+    (process-send-eof process)))
+
+(defun slime-sprof--firefox-serve (json)
+  "Serve JSON on this machine, and return its URL.
+It replaces the last one served, and is there until Emacs exits, so that
+the page can be reloaded.  The URL can't be guessed by other pages."
+  (when (process-live-p slime-sprof--firefox-server)
+    (delete-process slime-sprof--firefox-server))
+  (let* ((path (format "/%s.json"
+                       (mapconcat (lambda (_) (format "%04x" (random 65536)))
+                                  (number-sequence 1 8) "")))
+         (origin (if (string-match "\\`[^:/]+://[^/]+"
+                                   slime-sprof-firefox-profiler-url)
+                     (match-string 0 slime-sprof-firefox-profiler-url)
+                   (user-error "`slime-sprof-firefox-profiler-url' is not a \
+URL"))))
+    (setq slime-sprof--firefox-server
+          (make-network-process
+           :name "slime-sprof-firefox"
+           :server t
+           :host "127.0.0.1"
+           :service t
+           :family 'ipv4
+           :coding 'binary
+           :noquery t
+           :filter (lambda (process chunk)
+                     (let ((request (concat (process-get process 'request)
+                                            chunk)))
+                       (process-put process 'request request)
+                       (when (string-match-p "\r\n\r\n" request)
+                         (process-put process 'request nil)
+                         (slime-sprof--firefox-reply process request path
+                                                     origin json))))))
+    (format "http://127.0.0.1:%d%s"
+            (process-contact slime-sprof--firefox-server :service)
+            path)))
+
+(defun slime-sprof-firefox-profiler (&optional reload)
+  "Open the profile in the Firefox Profiler, in a web browser.
+Fetch the last profile from Lisp if called from outside a profile view,
+or with a prefix argument RELOAD.
+
+The browser gets every sample from Emacs, without the transforms and
+filters of the views, as the Firefox Profiler has its own.  The profile
+stays on this machine unless you upload it from there.
+
+See `slime-sprof-firefox-profiler-url', and to use a browser other than
+the default one, `browse-url-browser-function'.  To write a file for the
+Firefox Profiler instead, export the profile to a .json file with
+\\[slime-sprof-export]."
+  (interactive "P")
+  (slime-sprof--call-with-profile
+   reload
+   (lambda (state)
+     (browse-url
+      (format "%s/from-url/%s"
+              (string-remove-suffix "/" slime-sprof-firefox-profiler-url)
+              (url-hexify-string
+               (slime-sprof--firefox-serve
+                (slime-sprof--firefox-json state))))))))
 
 (provide 'slime-fancy-sprof)

@@ -3179,6 +3179,21 @@ Emacs 30.1 or later, and samples whose time was recorded, which
 @code{slime-sprof-start} asks for when SBCL supports it (sb-sprof's
 @code{:record-timing}).
 
+@cmditem{slime-sprof-firefox-profiler}
+Open the profile in the @uref{https://profiler.firefox.com, Firefox
+Profiler}, in a web browser.  It gets every sample, without the
+transforms and filters of the views.  Lisp packages are shown as
+libraries, so that it can collapse them.  When SBCL does not record the
+time of the samples, their order there is made up.
+
+The browser reads the profile from Emacs, and it stays on your machine
+unless you upload it from there.  The browser may ask whether to let the
+page access the local network or this device: allow it.  Safari does not
+support this.  Set @code{browse-url-browser-function}
+to use a browser other than the default one, and
+@code{slime-sprof-firefox-profiler-url} to use another copy of the
+Firefox Profiler.
+
 @cmditem{slime-sprof-load-profile}
 Load a profile saved with @code{slime-sprof-export}, with its
 transforms and filters, and show its call tree.  Its functions' sources
@@ -3240,8 +3255,12 @@ Fetch the latest profile from Lisp.
 @kbditem{E, slime-sprof-export}
 Save the profile to a file, after a report of what the views show.  It
 keeps the source locations of the functions, for viewing them after
-loading the profile.  A file name ending in @file{.folded} saves instead the stacks shown, in
-the folded stacks format of other flame graph tools.
+loading the profile.  A file name ending in @file{.folded} saves
+instead the stacks shown, in the folded stacks format of other flame
+graph tools, and one ending in @file{.json} or @file{.json.gz}, the
+whole profile in the Firefox Profiler's format.
+@kbditem{P, slime-sprof-firefox-profiler}
+Open the profile in the Firefox Profiler; see below.
 @end table
 
 Transforms rewrite the sampled stacks, and pile up, as in the Firefox
@@ -3306,8 +3325,7 @@ list.
 
 SLIME's @samp{Profiling} menu opens the call tree, as @samp{Explore
 Profile}, and loads saved profiles.  The
-views also have a
-@samp{Profile} menu in the menu bar, whose
+views also have a @samp{Profile} menu in the menu bar, whose
 @samp{Display} submenu toggles these options:
 
 @table @code
