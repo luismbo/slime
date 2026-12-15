@@ -3179,6 +3179,12 @@ Emacs 30.1 or later, and samples whose time was recorded, which
 @code{slime-sprof-start} asks for when SBCL supports it (sb-sprof's
 @code{:record-timing}).
 
+@cmditem{slime-sprof-timeline}
+Show or hide the timeline, a strip above the view that shows the CPU
+usage of each thread over time.  It needs samples whose time was
+recorded, as the stack chart does, but works in any version of Emacs;
+see below.
+
 @cmditem{slime-sprof-firefox-profiler}
 Open the profile in the @uref{https://profiler.firefox.com, Firefox
 Profiler}, in a web browser.  It gets every sample, without the
@@ -3221,6 +3227,10 @@ Show a menu of the commands, if the @code{transient} package is
 available (it is part of Emacs 28 and later).
 @item 1, 2, 3, 4
 Switch to the call tree, flame graph, function list or stack chart view.
+@kbditem{5, slime-sprof-timeline}
+Show or hide the timeline.
+@kbditem{o, slime-sprof-other-view}
+Go to the timeline, showing it if needed, or from there back to the view.
 @kbditem{|, slime-sprof-toggle-callers-callees-graphs}
 Show a function's callers and callees as flame graphs or as call
 trees.
@@ -3289,7 +3299,8 @@ Collapse direct recursive calls of the function.
 @kbditem{C, slime-sprof-collapse-package}
 Collapse consecutive frames from the function's package into one.
 @kbditem{DEL, slime-sprof-pop-transform}
-Undo the last transform; with a prefix argument, all of them.
+Undo the last transform, or if there is none, the timeline's selection
+or last zoom; with a prefix argument, all of them.
 @kbditem{B, slime-sprof-pop-to-transform}
 Go back to a step of the transforms, chosen in the minibuffer.
 @end table
@@ -3303,9 +3314,10 @@ were.
 In flame graphs and stack charts, @kbd{RET} or @kbd{mouse-1} zooms
 into a frame, @kbd{u} or @kbd{^} zooms out, @kbd{t} resets the zoom,
 @kbd{[} (or @kbd{l}) and @kbd{]} go back and forward through zooms,
-@kbd{n} and @kbd{p} move between frames, and @kbd{o} draws the flame
+@kbd{n} and @kbd{p} move between frames, and @kbd{i} draws the flame
 graph top-down (outermost frame on top, as the Firefox Profiler does) or
-bottom-up (as classic flame graphs do).
+bottom-up (as classic flame graphs do).  They are redrawn when their
+window changes width.
 
 In the call tree, @kbd{TAB} or @kbd{RET} expands or collapses a node,
 @kbd{*} expands its whole subtree, @kbd{S-TAB} cycles the whole tree
@@ -3317,11 +3329,42 @@ tree, and @kbd{M-n} and @kbd{M-p} move between search matches.  Rather
 than scroll horizontally, which would hide the numbers, a deep tree is
 shifted left as needed to show the function at point; lines of
 shallower nodes then begin with @samp{@guilsinglleft{}}.  In the function table,
-@kbd{RET} selects a function and @kbd{o} changes the sort column.
+@kbd{RET} selects a function and @kbd{O} changes the sort column.
 
-@kbd{q} quits the view, along with its callers and callees and function
-description; in the callers and callees, it goes back to the function
-list.
+The stack chart has the same time scale as the timeline, and lines up
+with it when both are shown.  Each sample stands for the time since the
+one before.  But when profiling CPU time, a thread has no samples while
+it waits, and there the chart is blank; profile with
+@code{slime-sprof-start-time} to see instead what it waited for.  It is
+also blank where a filter leaves samples out.
+
+In the timeline, clicking a time of a thread, or moving point to it,
+moves the view below to what the thread was doing then, without
+filtering anything: the call tree expands to that stack, and flame
+graphs highlight it.  The header line tells what was running, and how
+much CPU the thread used; @kbd{C-g} or @samp{[clear]} in the header line
+clears the mark.  The line of a thread is blank when it was idle.
+Profiling with @code{slime-sprof-start-time} samples idle threads
+too, and so shows what they were waiting for, and gives a grey
+background to the time when a thread did not exist.
+
+Dragging with @kbd{mouse-1}, or moving with @kbd{S-@key{left}} and
+@kbd{S-@key{right}} or after @kbd{C-SPC}, selects a time range: the views
+then show only the samples for that time, and their header lines say so.
+As in the stack chart, each sample stands for the time since the one
+before, so even a range between two samples shows what was running.
+@kbd{RET} zooms the timeline into the selection, @kbd{l}, @kbd{u} or
+@kbd{DEL} undoes the selection or goes back to the previous range, and
+@kbd{C-g} cancels the selection; the timeline's header line has buttons
+for these too, and tells the average CPU usage in the selection.
+Clicking a thread's name, or @kbd{SPC}, shows only its samples;
+@samp{[all threads]} in the header line, or @kbd{SPC} again, shows those
+of every thread.  The stack chart shows a single thread, the busiest one if
+none was selected, and the timeline then marks that one.
+
+@kbd{q} quits the view, along with its timeline, callers and callees and
+function description; in the callers and callees, it goes back to the
+function list.
 
 SLIME's @samp{Profiling} menu opens the call tree, as @samp{Explore
 Profile}, and loads saved profiles.  The
@@ -3329,6 +3372,10 @@ views also have a @samp{Profile} menu in the menu bar, whose
 @samp{Display} submenu toggles these options:
 
 @table @code
+@item slime-sprof-show-timeline
+Show the timeline above the other views (off by default).  It shows up to
+@code{slime-sprof-timeline-max-threads} threads at once, and scrolls if
+there are more.
 @item slime-sprof-flame-graph-orientation
 @code{top-down} (the default) or @code{bottom-up}.
 @item slime-sprof-downcase-names

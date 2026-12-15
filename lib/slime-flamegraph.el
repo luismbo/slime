@@ -170,18 +170,20 @@ and DEPTH is its row (0 is the outermost frame)."
 (defun slime-flamegraph--collect (node depth start total frames)
   "Lay out calltree NODE and its descendants, prepending to FRAMES.
 DEPTH is NODE's row.  START is its left edge and TOTAL the denominator,
-both in sample/byte counts.  Return (FRAMES . MAX-DEPTH)."
+both in sample/byte counts.  Return (FRAMES . MAX-DEPTH).
+A node with no entry is a gap: it takes up space but is not drawn."
   (let ((max-depth depth)
         (stack (list (list node depth start))))
     (while stack
       (pcase-let ((`(,node ,depth ,start) (pop stack)))
         (let ((child-start start))
-          (push (slime-flamegraph--frame
-                 :node node :depth depth
-                 :start (/ (float start) total)
-                 :width (/ (float (profiler-calltree-count node)) total))
-                frames)
-          (when (> depth max-depth) (setq max-depth depth))
+          (when (profiler-calltree-entry node)
+            (push (slime-flamegraph--frame
+                   :node node :depth depth
+                   :start (/ (float start) total)
+                   :width (/ (float (profiler-calltree-count node)) total))
+                  frames)
+            (when (> depth max-depth) (setq max-depth depth)))
           (dolist (child (profiler-calltree-children node))
             (push (list child (1+ depth) child-start) stack)
             (cl-incf child-start (profiler-calltree-count child))))))
@@ -242,15 +244,24 @@ The same NAME always maps to the same color, as in classic flame graphs."
   "Format COUNT as a percentage of TOTAL with ~3 significant figures."
   (format "%.3g%%" (/ (* 100.0 count) total)))
 
+(defun slime-flamegraph--format-count (count unit)
+  "Format COUNT, in UNIT: a string, or a function that formats counts."
+  (if (functionp unit)
+      (funcall unit count)
+    (concat (profiler-format-number count) " " unit)))
+
 (defun slime-flamegraph--help-echo (_window object pos)
   (let ((frame (get-text-property pos 'slime-flamegraph-frame object)))
     (when (and frame (bufferp object))
       (let* ((node (slime-flamegraph-frame-node frame))
              (count (profiler-calltree-count node))
+             (unit (buffer-local-value 'slime-flamegraph--unit object))
              (total (buffer-local-value 'slime-flamegraph--grand-total object)))
         (format "%s  —  %s (%s of total)"
                 (slime-flamegraph--entry-name (profiler-calltree-entry node))
-                (profiler-format-number count)
+                (if (functionp unit)
+                    (funcall unit count)
+                  (profiler-format-number count))
                 (slime-flamegraph--percent count total))))))
 
 ;;; Text renderer
@@ -376,7 +387,8 @@ outermost frames.")
 (defvar-local slime-flamegraph--grand-total 0
   "Total count of the whole graph.")
 (defvar-local slime-flamegraph--unit "samples"
-  "Count unit, as a string (e.g. \"samples\" or \"bytes\").")
+  "Count unit, as a string (e.g. \"samples\" or \"bytes\").
+Or a function that returns a count, its argument, as text.")
 (defvar-local slime-flamegraph--title ""
   "Short label for the data source, shown in the header.")
 (defvar-local slime-flamegraph--directory nil
@@ -388,10 +400,10 @@ outermost frames.")
   "Return the header line for the current view."
   (let* ((root slime-flamegraph--root)
          (zoomed (and root (profiler-calltree-entry root)))
-         (left (format " %s · %s %s · root: %s%s"
+         (left (format " %s · %s · root: %s%s"
                        slime-flamegraph--title
-                       (profiler-format-number slime-flamegraph--grand-total)
-                       slime-flamegraph--unit
+                       (slime-flamegraph--format-count
+                        slime-flamegraph--grand-total slime-flamegraph--unit)
                        (if zoomed
                            (slime-flamegraph--frame-display-name (profiler-calltree-entry root))
                          "all")
@@ -960,7 +972,8 @@ frames, with Help-style back/forward navigation."
                      (slime-flamegraph--resolve-source (car loc) directory)
                    (car loc))))
          (count (profiler-calltree-count node))
-         (kids (sort (copy-sequence (profiler-calltree-children node))
+         (kids (sort (cl-remove nil (profiler-calltree-children node)
+                                :key #'profiler-calltree-entry)
                      (lambda (a b) (> (profiler-calltree-count a)
                                       (profiler-calltree-count b)))))
          (self (- count (apply #'+ 0 (mapcar #'profiler-calltree-count kids))))
@@ -1033,10 +1046,10 @@ since this runs before that relocation happens."
     (when (and frame (or (null current) (equal current slime-flamegraph--last-echo)))
       (let* ((node (slime-flamegraph-frame-node frame))
              (count (profiler-calltree-count node))
-             (msg (format "%s  %s %s  (%s of total)"
+             (msg (format "%s  %s  (%s of total)"
                           (slime-flamegraph--entry-name (profiler-calltree-entry node))
-                          (profiler-format-number count)
-                          slime-flamegraph--unit
+                          (slime-flamegraph--format-count
+                           count slime-flamegraph--unit)
                           (slime-flamegraph--percent count slime-flamegraph--grand-total))))
         (setq slime-flamegraph--last-echo msg)
         (message "%s" msg)))))
@@ -1088,7 +1101,8 @@ own profiles.
 
 Keyword arguments:
 
-UNIT names the count unit (e.g. \"samples\").
+UNIT names the count unit (e.g. \"samples\"), or is a function that
+  returns a count as text, such as a duration.
 TITLE labels the data source in the header.
 BUFFER is the buffer (or buffer name) to use; it defaults to
   \"*Flamegraph: TITLE*\".  If it is already in `slime-flamegraph-mode' (or a
@@ -1100,7 +1114,8 @@ COLOR-FUNCTION, DESCRIBE-FUNCTION and FIND-SOURCE-FUNCTION set
   `slime-flamegraph-find-source-function' in this buffer.
 SORT, if nil, keeps each node's children in the order given instead of
   sorting them by decreasing count.  Children in time order draw a
-  stack chart: a timeline whose boxes are calls.
+  stack chart: a timeline whose boxes are calls.  Nodes whose entry is
+  nil leave gaps as wide as their counts.
 DISPLAY is called with the buffer to display it, before drawing, so the
   graph spans the window it lands in.  It defaults to `pop-to-buffer'.
   If nil, the buffer is drawn to fit a window already showing it, if any.

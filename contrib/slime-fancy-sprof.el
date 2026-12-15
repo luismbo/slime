@@ -156,6 +156,45 @@ with a different background, from face `slime-sprof-stripe-face'."
   :type 'integer
   :group 'slime-sprof)
 
+(defcustom slime-sprof-show-timeline nil
+  "Whether to show a timeline of each thread's CPU usage above the views.
+\\<slime-sprof-view-common-map>\\[slime-sprof-timeline] in a view toggles it.
+It needs a profile whose samples' times were recorded: see
+`slime-sprof-stack-chart'."
+  :type 'boolean
+  :group 'slime-sprof)
+
+(defcustom slime-sprof-timeline-max-threads 6
+  "The most threads that the timeline shows at once.
+It scrolls if there are more."
+  :type 'integer
+  :group 'slime-sprof)
+
+(defface slime-sprof-timeline-face
+  '((((background dark)) :foreground "#d7af00")
+    (t :foreground "#b58900"))
+  "Face for CPU usage in the timeline."
+  :group 'slime-sprof)
+
+(defface slime-sprof-timeline-absent
+  '((((background dark)) :background "#333333")
+    (t :background "#e4e4e4"))
+  "Face for the time when a thread did not exist, in the timeline."
+  :group 'slime-sprof)
+
+(defface slime-sprof-timeline-selection
+  '((((background dark)) :background "#2f4f7f")
+    (t :background "#b4d5fe"))
+  "Face for the time range selected in the timeline.
+The header lines of the views have it too, when they show only a range."
+  :group 'slime-sprof)
+
+(defface slime-sprof-spot-face
+  '((t :background "#1a56c4" :foreground "white" :weight bold))
+  "Face for the frames of a flame graph that were running at the time at
+point in the timeline."
+  :group 'slime-sprof)
+
 (defface slime-sprof-number-face
   '((t :inherit shadow))
   "Face for sample counts and percentages."
@@ -221,7 +260,7 @@ collapsed packages.  LOCATIONS, if known, is a vector of the functions'
 source locations, indexed by function id, as saved by
 `slime-sprof-export'."
   mode interval threads functions samples timeline names packages locations
-  wall-times cpu-times start-time implementation)
+  wall-times cpu-times start-time implementation internal-packages)
 
 (defun slime-sprof--parse-profile (data)
   "Make a `slime-sprof-profile' from DATA, the plist that
@@ -267,7 +306,8 @@ source locations, indexed by function id, as saved by
        :cpu-times (and (plist-get data :cpu-times)
                        (vconcat (plist-get data :cpu-times)))
        :start-time (plist-get data :start-time)
-       :implementation (plist-get data :implementation)))))
+       :implementation (plist-get data :implementation)
+       :internal-packages (plist-get data :internal-packages)))))
 
 (defun slime-sprof--function-name (profile id)
   (car (aref (slime-sprof-profile-functions profile) id)))
@@ -360,15 +400,18 @@ them, ignoring case."
 THREAD is the index of the thread shown, or nil for all of them.
 TRANSFORMS is the list of applied call tree transforms, most recent
 first.  FILTER and SEARCH are strings or nil.  SELECTED is the function
-whose callers and callees are shown.  SAMPLES and TIMELINE cache the
-transformed samples and timeline.  NAME names the profile's buffers:
+whose callers and callees are shown.  SAMPLES and CHART cache the
+transformed samples and the stack chart's.  NAME names the profile's buffers:
 see `slime-sprof--buffer-name'.  TREE is the call tree's expanded nodes
 and point, kept while other views are shown: see
-`slime-sprof--set-view'."
+`slime-sprof--set-view'.  RANGES are the time ranges zoomed into in the
+timeline, each inside the next, and PREVIEW is the one selected there,
+or nil: see `slime-sprof--range'."
   profile connection (name "profile") (tree nil)
   (thread nil) (transforms nil) (filter nil) (search nil)
   (hide-swank nil) (inverted nil) (selected nil)
-  (samples :none) (timeline :none))
+  (ranges nil) (preview nil)
+  (samples :none) (chart :none))
 
 (defvar-local slime-sprof--state nil
   "The `slime-sprof-state' of the profile shown in the current buffer.
@@ -379,7 +422,7 @@ Its default value is used where no buffer has one, as in tests.")
 (defvar-local slime-sprof--view nil
   "The kind of profile view in the current buffer, or nil.
 One of `tree', `table', `callers', `callees', `flamegraph' or
-`stack-chart'.")
+`stack-chart', or `timeline' for the strip above the others.")
 
 (defun slime-sprof--state ()
   (or slime-sprof--state
@@ -501,8 +544,8 @@ Function names are shortened to `slime-sprof-breadcrumb-name-width'."
 \(STACK . COUNT).
 ARGS is a plist with :thread, :hide-swank, :transforms (oldest first)
 and :filter, which `slime-sprof-state' documents, and :samples, a vector
-of samples to use instead of PROFILE's, such as its timeline.  The
-result keeps the order of the samples."
+of samples to use instead of PROFILE's.  The result keeps the order of
+the samples, and their COUNTs, whatever they are."
   (let* ((thread (plist-get args :thread))
          (transforms (plist-get args :transforms))
          (swank (and (plist-get args :hide-swank)
@@ -531,6 +574,78 @@ result keeps the order of the samples."
               (push (cons stack (aref sample 2)) result)))))
     (nreverse result)))
 
+(defun slime-sprof--full-range (profile)
+  "Return the time range of PROFILE's samples.
+A time range is (START . END), in microseconds since profiling started,
+START included and END not."
+  (let ((times (slime-sprof-profile-wall-times profile)))
+    (cons (cl-reduce #'min times) (1+ (cl-reduce #'max times)))))
+
+(defun slime-sprof--range (state)
+  "Return the time range whose samples STATE's views show, or nil for all."
+  (or (slime-sprof-state-preview state)
+      (car (slime-sprof-state-ranges state))))
+
+(defun slime-sprof--format-time (time &optional step)
+  "Return TIME, in microseconds, as text.
+It has the digits needed to tell apart times STEP microseconds apart."
+  (let* ((seconds (>= time 1e6))
+         (unit (if seconds 1e6 1e3))
+         (step (or step (/ (max time 1) 100.0)))
+         (digits (max 0 (min 6 (ceiling (- (- (log (/ step unit) 10))
+                                           1e-9))))))
+    (format (format "%%.%df %%s" digits) (/ time unit) (if seconds "s" "ms"))))
+
+(defun slime-sprof--range-label (profile range)
+  "Return RANGE as text, counting from the first sample of PROFILE."
+  (let* ((origin (car (slime-sprof--full-range profile)))
+         (start (- (car range) origin))
+         (end (- (cdr range) origin))
+         (unit (if (>= end 1e6) 1e6 1e3))
+         (step (/ (- end start) 20.0))
+         (text (slime-sprof--format-time end step))
+         (digits (if (string-match "\\.\\([0-9]+\\)" text)
+                     (length (match-string 1 text))
+                   0)))
+    (format (format "%%.%df–%%s" digits) (/ start unit) text)))
+
+(defun slime-sprof--thread-samples-between (profile thread range)
+  "Return the samples of THREAD of PROFILE for the time RANGE, in order.
+They are lists (STACK START END TIME), where TIME is when the sample was
+taken.  It stands for the time since `slime-sprof--sample-start', cut to
+RANGE.  So there is one even if RANGE falls between two samples, unless
+the thread was idle and not sampled.  There may be time left between a
+sample's END and the next one's START."
+  (let ((last nil) (last-cpu nil))
+    (cl-loop for (stack time cpu) across (aref (slime-sprof--thread-samples
+                                                profile)
+                                               thread)
+             for start = (max (slime-sprof--sample-start profile time cpu
+                                                         last last-cpu)
+                              (car range))
+             for end = (min time (cdr range))
+             do (setq last time last-cpu cpu)
+             when (< start end) collect (list stack start end time))))
+
+(defun slime-sprof--samples-between (profile range)
+  "Return the samples of PROFILE for the time RANGE, as a vector.
+They are like `slime-sprof-profile-samples', with those of the same
+thread and stack merged.  See `slime-sprof--thread-samples-between'."
+  (let ((result '()))
+    (dotimes (thread (length (slime-sprof-profile-threads profile)))
+      (let ((table (make-hash-table :test 'eq)))
+        (cl-loop for (stack) in (slime-sprof--thread-samples-between
+                                 profile thread range)
+                 ;; Equal stacks are the same object: see
+                 ;; `slime-sprof--parse-profile'.
+                 for same = (gethash stack table)
+                 do (if same
+                        (cl-incf (aref same 2))
+                      (let ((new (vector stack thread 1)))
+                        (puthash stack new table)
+                        (push new result))))))
+    (vconcat (nreverse result))))
+
 (defun slime-sprof--samples (&optional state)
   "Return the samples shown in STATE's views, as (STACK . COUNT) pairs."
   (let ((state (or state (slime-sprof--state))))
@@ -539,42 +654,157 @@ result keeps the order of the samples."
       (setf (slime-sprof-state-samples state)
             (slime-sprof--transform-samples
              (slime-sprof-state-profile state)
+             :samples (let ((range (slime-sprof--range state)))
+                        (and range
+                             (slime-sprof--samples-between
+                              (slime-sprof-state-profile state) range)))
              :thread (slime-sprof-state-thread state)
              :hide-swank (slime-sprof-state-hide-swank state)
              :transforms (reverse (slime-sprof-state-transforms state))
              :filter (slime-sprof-state-filter state))))))
 
+(defun slime-sprof--thread-counts (profile &optional samples)
+  "Return the number of samples of each thread of PROFILE, as a vector.
+Count those in SAMPLES, if given, rather than all."
+  (let ((counts (make-vector (length (slime-sprof-profile-threads profile))
+                             0)))
+    (cl-loop for sample across (or samples
+                                   (slime-sprof-profile-samples profile))
+             do (cl-incf (aref counts (aref sample 1)) (aref sample 2)))
+    counts))
+
+(defvar slime-sprof--thread-samples (make-hash-table :test 'eq :weakness 'key)
+  "Cache of `slime-sprof--thread-samples', by profile.")
+
+(defun slime-sprof--thread-samples (profile)
+  "Return the samples of each thread of PROFILE, a vector of vectors.
+Their elements are (STACK TIME CPU-TIME), as in
+`slime-sprof--firefox-samples'."
+  (or (gethash profile slime-sprof--thread-samples)
+      (puthash profile
+               (vconcat (mapcar #'vconcat
+                                (slime-sprof--firefox-samples profile)))
+               slime-sprof--thread-samples)))
+
+(defun slime-sprof--thread-loads (profile)
+  "Return how busy each thread of PROFILE was.
+The result is a vector of CPU times, in microseconds, or of sample
+counts if they are unknown.  When sampling by wall-clock time, idle
+threads have as many samples as busy ones."
+  (if (not (and (slime-sprof-profile-timeline profile)
+                (cl-some #'identity (slime-sprof-profile-cpu-times profile))))
+      (slime-sprof--thread-counts profile)
+    (vconcat
+     (mapcar (lambda (samples)
+               (let ((load 0) (last nil))
+                 (cl-loop for (nil nil cpu) across samples
+                          do (cl-incf load (if (and cpu last)
+                                               (max 0 (- cpu last))
+                                             1))
+                             (setq last cpu))
+                 load))
+             (slime-sprof--thread-samples profile)))))
+
 (defun slime-sprof--timeline-thread (state)
   "Return the thread whose timeline STATE's stack chart shows.
-That is the thread selected, or else the one with the most samples."
+That is the thread selected, or else the busiest one."
   (or (slime-sprof-state-thread state)
       (let* ((profile (slime-sprof-state-profile state))
-             (counts (make-vector (length (slime-sprof-profile-threads profile))
-                                  0)))
-        (cl-loop for sample across (slime-sprof-profile-samples profile)
-                 do (cl-incf (aref counts (aref sample 1)) (aref sample 2)))
+             (counts (slime-sprof--thread-loads profile)))
         (cl-loop with best = 0
                  for i from 0 below (length counts)
                  when (> (aref counts i) (aref counts best)) do (setq best i)
                  finally return best))))
 
-(defun slime-sprof--timeline (&optional state)
-  "Return the timeline shown in STATE's stack chart, as (STACK . COUNT)
-pairs in the order the samples were taken.  Only the samples of
-`slime-sprof--timeline-thread' are included."
-  (let ((state (or state (slime-sprof--state))))
-    (if (not (eq (slime-sprof-state-timeline state) :none))
-        (slime-sprof-state-timeline state)
-      (setf (slime-sprof-state-timeline state)
-            (let ((profile (slime-sprof-state-profile state)))
-              (and (slime-sprof-profile-timeline profile)
-                   (slime-sprof--transform-samples
-                    profile
-                    :samples (slime-sprof-profile-timeline profile)
-                    :thread (slime-sprof--timeline-thread state)
-                    :hide-swank (slime-sprof-state-hide-swank state)
-                    :transforms (reverse (slime-sprof-state-transforms state))
-                    :filter (slime-sprof-state-filter state))))))))
+(defvar slime-sprof--usual-gaps (make-hash-table :test 'eq :weakness 'key)
+  "Cache of `slime-sprof--usual-gap', by profile.")
+
+(defun slime-sprof--usual-gap (profile)
+  "Return the usual time between a running thread's samples in PROFILE.
+It can be longer than the interval asked for, as timers are coarse.
+This is the lower quartile over all threads, as those that seldom run
+may have no samples for long."
+  (or (gethash profile slime-sprof--usual-gaps)
+      (puthash profile
+               (let ((gaps '()))
+                 (cl-loop for samples across (slime-sprof--thread-samples
+                                              profile)
+                          do (cl-loop for last = nil then time
+                                      for (nil time) across samples
+                                      when last do (push (- time last) gaps)))
+                 (if gaps
+                     (nth (/ (length gaps) 4) (sort gaps #'<))
+                   (* 1e6 (or (slime-sprof-profile-interval profile) 0.01))))
+               slime-sprof--usual-gaps)))
+
+(defun slime-sprof--times-known-p (profile)
+  "Whether Lisp recorded when PROFILE's samples were taken."
+  (and (slime-sprof-profile-timeline profile)
+       (> (length (slime-sprof-profile-wall-times profile)) 0)))
+
+(defun slime-sprof--sample-start (profile time cpu last last-cpu)
+  "Return the start of the time that a sample of a thread stands for.
+TIME and CPU are the sample's times and LAST and LAST-CPU those of the
+thread's previous sample, or nil.
+
+That is the time since the previous sample.  But unless PROFILE was
+sampled by wall-clock time, a thread that waits has no samples, so after
+too long without them, it is only the CPU time used since."
+  (let ((usual (slime-sprof--usual-gap profile)))
+    (cond ((null last) (- time usual))
+          ((or (eq (slime-sprof-profile-mode profile) :time)
+               (<= (- time last) (* 3 usual)))
+           last)
+          (t (max last
+                  (- time (max usual
+                               ;; Samples of allocation say nothing of
+                               ;; what ran before.
+                               (if (and cpu last-cpu
+                                        (not (eq (slime-sprof-profile-mode
+                                                  profile)
+                                                 :alloc)))
+                                   (- cpu last-cpu)
+                                 0))))))))
+
+(defun slime-sprof--thread-lifetime (profile thread)
+  "Return the time range when THREAD of PROFILE existed, or nil if unknown.
+Only sampling by wall-clock time tells, as it samples idle threads too."
+  (let* ((samples (aref (slime-sprof--thread-samples profile) thread))
+         (n (length samples)))
+    (when (and (eq (slime-sprof-profile-mode profile) :time) (> n 0))
+      (let* ((full (slime-sprof--full-range profile))
+             (first (nth 1 (aref samples 0)))
+             (last (nth 1 (aref samples (1- n))))
+             ;; Samples may come a little late.
+             (slack (* 5 (slime-sprof--usual-gap profile))))
+        (cons (if (<= (- first (car full)) slack) (car full) first)
+              (if (<= (- (cdr full) last) slack) (cdr full) last))))))
+
+(defun slime-sprof--chart-range (state)
+  "Return the time range that STATE's stack chart shows."
+  (or (slime-sprof--range state)
+      (slime-sprof--full-range (slime-sprof-state-profile state))))
+
+(defun slime-sprof--chart-samples (state)
+  "Return the samples shown in STATE's stack chart, in order.
+They are those of `slime-sprof--timeline-thread', as a list of
+\(STACK START END TIME): see `slime-sprof--thread-samples-between'."
+  (if (not (eq (slime-sprof-state-chart state) :none))
+      (slime-sprof-state-chart state)
+    (setf (slime-sprof-state-chart state)
+          (let* ((profile (slime-sprof-state-profile state))
+                 (thread (slime-sprof--timeline-thread state))
+                 (samples (slime-sprof--thread-samples-between
+                           profile thread (slime-sprof--chart-range state))))
+            (slime-sprof--transform-samples
+             profile
+             :samples (vconcat (mapcar (lambda (sample)
+                                         (vector (car sample) thread
+                                                 (cdr sample)))
+                                       samples))
+             :hide-swank (slime-sprof-state-hide-swank state)
+             :transforms (reverse (slime-sprof-state-transforms state))
+             :filter (slime-sprof-state-filter state))))))
 
 (defun slime-sprof--samples-total (samples)
   (let ((total 0))
@@ -588,8 +818,12 @@ pairs in the order the samples were taken.  Only the samples of
                (:copier nil))
   "A call tree node.  FUNC is a function id (nil at the root), TOTAL
 the samples with the node on the stack, SELF those where it is the
-innermost frame, and CHILDREN a list sorted by decreasing TOTAL."
-  func parent (total 0) (self 0) children)
+innermost frame, and CHILDREN a list sorted by decreasing TOTAL.
+
+In a stack chart, a node is a call from time START to END, TOTAL is the
+time between them, and CHILDREN are in order.  Those with no FUNC are
+gaps between the calls."
+  func parent (total 0) (self 0) children start end)
 
 (defun slime-sprof--node-child (node f)
   "Return the child of NODE for function F, making it if needed.
@@ -676,45 +910,68 @@ Each sample with F on its stack is counted from F's outermost frame."
             when i collect (cons (cl-subseq stack 0 (1+ i)) count))
    t))
 
-(defun slime-sprof--stack-chart-tree (samples)
-  "Build the call tree of a stack chart from SAMPLES, in time order.
-SAMPLES is a list of (STACK . COUNT).  Consecutive samples share the
-nodes of the frames their stacks have in common, so each node is one
-call, and children are kept in the order they were called."
+(defun slime-sprof--stack-chart-tree (samples range)
+  "Build the call tree of a stack chart of the time RANGE.
+SAMPLES are as returned by `slime-sprof--chart-samples'.  Samples with
+no time between them share the nodes of the frames their stacks have in
+common, so each node is one call.  Return (ROOT . LEAVES), where LEAVES
+is a list of (TIME . NODE) with the innermost node of each sample."
   (let ((root (slime-sprof--make-node nil nil))
-        (path (vector)))
-    (dolist (sample samples)
-      (let* ((stack (car sample))
-             (count (cdr sample))
-             (n (length stack))
-             (common 0))
-        (while (and (< common n) (< common (length path))
-                    (eql (aref stack common)
-                         (slime-sprof-node-func (aref path common))))
-          (setq common (1+ common)))
-        (when (< common n)
-          (let ((nodes (make-vector n nil)))
-            (dotimes (k common) (aset nodes k (aref path k)))
-            (cl-loop for k from common below n
-                     for parent = (if (zerop k) root (aref nodes (1- k)))
-                     for node = (slime-sprof--make-node (aref stack k) parent)
-                     do (push node (slime-sprof-node-children parent))
-                        (aset nodes k node))
-            (setq path nodes)))
-        (when (< n (length path))
-          (setq path (cl-subseq path 0 n)))
-        (cl-incf (slime-sprof-node-total root) count)
-        (cl-loop for node across path
-                 do (cl-incf (slime-sprof-node-total node) count))
-        (cl-incf (slime-sprof-node-self (aref path (1- n))) count)))
-    (let ((todo (list root)))
-      (while todo
-        (let ((node (pop todo)))
-          (setf (slime-sprof-node-children node)
-                (nreverse (slime-sprof-node-children node)))
-          (dolist (child (slime-sprof-node-children node))
-            (push child todo)))))
-    root))
+        (nodes '())
+        (leaves '())
+        (path [])
+        (last nil))
+    (setf (slime-sprof-node-start root) (car range)
+          (slime-sprof-node-end root) (cdr range))
+    (cl-flet ((add (f parent start)
+                ;; Children are reversed for now.
+                (let* ((previous (car (slime-sprof-node-children parent)))
+                       (free (if previous
+                                 (slime-sprof-node-end previous)
+                               (slime-sprof-node-start parent))))
+                  (when (> start free)
+                    (let ((gap (slime-sprof--make-node nil parent)))
+                      (setf (slime-sprof-node-start gap) free
+                            (slime-sprof-node-end gap) start)
+                      (push gap (slime-sprof-node-children parent))
+                      (push gap nodes))))
+                (when f
+                  (let ((node (slime-sprof--make-node f parent)))
+                    (setf (slime-sprof-node-start node) start)
+                    (push node (slime-sprof-node-children parent))
+                    (push node nodes)
+                    node))))
+      (cl-loop
+       for (stack start end time) in samples
+       do (let ((n (length stack))
+                (common 0))
+            (when (eql start last)
+              (while (and (< common n) (< common (length path))
+                          (eql (aref stack common)
+                               (slime-sprof-node-func (aref path common))))
+                (setq common (1+ common))))
+            (unless (= common n (length path))
+              (let ((new (make-vector n nil)))
+                (dotimes (k n)
+                  (aset new k
+                        (if (< k common)
+                            (aref path k)
+                          (add (aref stack k)
+                               (if (zerop k) root (aref new (1- k)))
+                               start))))
+                (setq path new)))
+            (cl-loop for node across path
+                     do (setf (slime-sprof-node-end node) end))
+            (push (cons time (aref path (1- n))) leaves)
+            (setq last end)))
+      ;; What is left after the last sample.
+      (add nil root (cdr range)))
+    (dolist (node (cons root nodes))
+      (setf (slime-sprof-node-total node) (- (slime-sprof-node-end node)
+                                             (slime-sprof-node-start node))
+            (slime-sprof-node-children node)
+            (nreverse (slime-sprof-node-children node))))
+    (cons root (nreverse leaves))))
 
 (defun slime-sprof--function-table (samples nfunctions)
   "Return (SELF . TOTAL), two vectors of sample counts by function id.
@@ -776,10 +1033,11 @@ view; otherwise use the current buffer's."
 ;;; table, flame graph or stack chart) changes in place, as tabs would.
 ;;; Beside the function table, two more buffers show the callers and
 ;;; callees of a function when asked to; showing a view again kills them.
+;;; One more buffer, above the others, shows the timeline.
 
 (defun slime-sprof--buffer-name (state &optional part)
   "Return the name of STATE's main buffer, or of its PART buffer.
-PART is `callers' or `callees'."
+PART is `callers', `callees' or `timeline'."
   (if part
       (format "*slime-sprof: %s · %s*" (slime-sprof-state-name state) part)
     (format "*slime-sprof: %s*" (slime-sprof-state-name state))))
@@ -810,6 +1068,7 @@ fetched last time from the same Lisp, now shows STATE, from scratch."
     (with-current-buffer buffer
       (unless (eq old state)
         (when (and old (null part))
+          (slime-sprof--strip-delete old)
           (dolist (part '(callers callees))
             (let ((side (get-buffer (slime-sprof--buffer-name old part))))
               (when side (slime-sprof--kill-side side)))))
@@ -831,6 +1090,9 @@ fetched last time from the same Lisp, now shows STATE, from scratch."
 
 (defvar slime-sprof--expanded)
 (defvar slime-sprof--tree-target)
+(defvar slime-sprof--chart-layout)
+(defvar slime-sprof--strip-columns)
+(defvar slime-sprof--strip-label-width)
 
 (defun slime-sprof--set-view (view)
   "Make the current buffer show VIEW, changing its major mode if needed.
@@ -846,6 +1108,8 @@ shown, and restored unless transforms changed in between."
                   (slime-sprof-state-inverted state)
                   (copy-hash-table slime-sprof--expanded)
                   (slime-sprof--tree-key-at-point))))
+    (when (and (not (eq view 'stack-chart)) slime-sprof--chart-layout)
+      (slime-sprof--chart-set-layout nil))
     (pcase view
       ((or `tree `callers `callees)
        (unless (and (derived-mode-p 'slime-sprof-tree-mode)
@@ -891,12 +1155,15 @@ the main buffer."
     (with-current-buffer buffer
       (slime-sprof--set-view view)
       (slime-sprof--refresh))
+    (slime-sprof--strip-show state)
     buffer))
 
 ;;;;; Common view commands
 
 (defun slime-sprof--escape (string)
-  (replace-regexp-in-string "%" "%%" string t t))
+  ;; Keep the text properties.
+  (replace-regexp-in-string "%" (lambda (match) (concat match match))
+                            string t t))
 
 (defvar slime-sprof-breadcrumb-map
   (let ((map (make-sparse-keymap)))
@@ -907,13 +1174,14 @@ the main buffer."
 
 (defun slime-sprof--header-menu (label menu)
   "Return LABEL, for the header line, as a button for MENU when clicked.
-MENU is `view' or `thread'."
+MENU is `view', `thread' or `range'."
   (propertize label
               'slime-sprof-crumb menu
               'mouse-face 'highlight
-              'help-echo (if (eq menu 'view)
-                             "mouse-1: switch views"
-                           "mouse-1: choose a thread")
+              'help-echo (pcase menu
+                           (`view "mouse-1: switch views")
+                           (`thread "mouse-1: choose a thread")
+                           (`range "mouse-1: choose a time range"))
               'local-map slime-sprof-breadcrumb-map))
 
 (defun slime-sprof--view-menu ()
@@ -922,7 +1190,7 @@ The current one is marked."
   (let* ((state (slime-sprof--state))
          (inverted (slime-sprof-state-inverted state))
          (graphs (slime-sprof--flamegraph-available-p))
-         (timed (slime-sprof-profile-timeline
+         (timed (slime-sprof--times-known-p
                  (slime-sprof-state-profile state))))
     (cl-labels ((item (label command current &optional (active t))
                   (vector label command
@@ -950,7 +1218,14 @@ The current one is marked."
             (item "Function list" 'slime-sprof-function-list
                   (memq slime-sprof--view '(table callers callees)))
             (item "Stack chart" 'slime-sprof-stack-chart
-                  (eq slime-sprof--view 'stack-chart) (and graphs timed))))))
+                  (eq slime-sprof--view 'stack-chart) (and graphs timed))
+            "--"
+            (vector "Timeline" 'slime-sprof-timeline
+                    :style 'toggle
+                    :selected (and (get-buffer-window
+                                    (slime-sprof--buffer-name state 'timeline))
+                                   t)
+                    :active (and timed t))))))
 
 (defun slime-sprof--show-tree (inverted)
   "Show the call tree, INVERTED or not."
@@ -967,10 +1242,7 @@ The current one is marked."
 THREAD is nil for all of them."
   (let* ((profile (slime-sprof--profile))
          (threads (slime-sprof-profile-threads profile))
-         (counts (make-vector (length threads) 0)))
-    (cl-loop for sample across (slime-sprof-profile-samples profile)
-             do (aset counts (aref sample 1)
-                      (+ (aref counts (aref sample 1)) (aref sample 2))))
+         (counts (slime-sprof--thread-counts profile)))
     (cons (cons "All threads" nil)
           (cl-loop for i below (length threads)
                    collect (cons (format "%d: %s (%d samples)" i
@@ -996,6 +1268,44 @@ The one shown is marked; a stack chart always shows a single thread."
                             :style 'radio
                             :selected (eql (cdr choice) current)))
                   (slime-sprof--thread-choices)))))
+
+(defun slime-sprof--range-menu ()
+  "Return the menu of time ranges to go back to, for the header line."
+  (let* ((state (slime-sprof--state))
+         (profile (slime-sprof-state-profile state))
+         (ranges (slime-sprof-state-ranges state)))
+    `("Time range"
+      ["Whole profile" (slime-sprof--set-ranges nil)]
+      ,@(reverse
+         (cl-loop for tail on ranges
+                  collect (vector (slime-sprof--range-label profile (car tail))
+                                  `(slime-sprof--set-ranges ',tail))))
+      ,@(and (slime-sprof-state-preview state)
+             (list (vector (concat "Zoom into "
+                                   (slime-sprof--range-label
+                                    profile (slime-sprof-state-preview state)))
+                           `(slime-sprof--set-ranges
+                             ',(cons (slime-sprof-state-preview state)
+                                     ranges))))))))
+
+(defun slime-sprof--set-ranges (ranges)
+  "Show only the samples in the first of RANGES, or all if it is nil.
+See `slime-sprof-state-ranges'."
+  (let ((state (slime-sprof--state)))
+    (setf (slime-sprof-state-preview state) nil
+          (slime-sprof-state-ranges state) ranges)
+    (slime-sprof--invalidate)))
+
+(defun slime-sprof--pop-range ()
+  "Undo the timeline's selection, or else its last zoom.
+Return nil if there was neither."
+  (let ((state (slime-sprof--state)))
+    (cond ((slime-sprof-state-preview state)
+           (slime-sprof--set-ranges (slime-sprof-state-ranges state))
+           t)
+          ((slime-sprof-state-ranges state)
+           (slime-sprof--set-ranges (cdr (slime-sprof-state-ranges state)))
+           t))))
 
 (defun slime-sprof--header-setting (label change clear verb)
   "Return LABEL, a setting, for the header line, followed by a button.
@@ -1024,7 +1334,7 @@ KEEP is the number of transforms to keep, or `menu' to choose one."
               'local-map slime-sprof-breadcrumb-map))
 
 (defun slime-sprof--breadcrumbs (state &optional width thread)
-  "Return the description of STATE's thread, transforms and filters.
+  "Return the description of STATE's thread, time range, transforms and filters.
 Each transform is a breadcrumb that can be clicked to go back to it.
 If WIDTH is given and the breadcrumbs are longer, the middle ones are
 replaced by an ellipsis that offers them in a menu, as in the Firefox
@@ -1043,7 +1353,18 @@ Profiler.  THREAD, if given, is the thread to name instead of STATE's."
                  (if thread
                      (aref (slime-sprof-profile-threads profile) thread)
                    "all threads")
-                 'thread)))
+                 'thread)
+                (let ((range (slime-sprof--range state)))
+                  (if range
+                      (concat " · "
+                              (propertize
+                               (slime-sprof--header-menu
+                                (concat "only "
+                                        (slime-sprof--range-label profile
+                                                                  range))
+                                'range)
+                               'face 'slime-sprof-timeline-selection))
+                    ""))))
          (crumbs (cl-loop for transform
                           in (reverse (slime-sprof-state-transforms state))
                           for keep from 1
@@ -1236,6 +1557,7 @@ filter or the search."
         (`menu (call-interactively 'slime-sprof-pop-to-transform))
         (`view (popup-menu (slime-sprof--view-menu) event))
         (`thread (popup-menu (slime-sprof--thread-menu) event))
+        (`range (popup-menu (slime-sprof--range-menu) event))
         (`filter (call-interactively 'slime-sprof-filter))
         (`clear-filter (slime-sprof-filter ""))
         (`search (call-interactively 'slime-sprof-search))
@@ -1255,7 +1577,7 @@ filter or the search."
   "Forget the cached samples and update every profile view."
   (let ((state (slime-sprof--state)))
     (setf (slime-sprof-state-samples state) :none
-          (slime-sprof-state-timeline state) :none))
+          (slime-sprof-state-chart state) :none))
   (slime-sprof--refresh-all))
 
 (defun slime-sprof--refresh-all (&optional all)
@@ -1270,6 +1592,7 @@ filter or the search."
     (`tree (slime-sprof--tree-refresh))
     ((or `callers `callees) (slime-sprof--side-refresh))
     (`table (slime-sprof--table-refresh))
+    (`timeline (slime-sprof--strip-refresh))
     ((or `flamegraph `stack-chart) (slime-sprof--flamegraph-refresh))))
 
 (defun slime-sprof--context ()
@@ -1402,12 +1725,17 @@ through other functions."
            (slime-sprof--package-function profile package)))))
 
 (defun slime-sprof-pop-transform (&optional all)
-  "Undo the last call tree transform, or with prefix argument ALL, all."
+  "Undo the last call tree transform, or if there is none, time range.
+With prefix argument ALL, undo all of them."
   (interactive "P")
   (let ((state (slime-sprof--state)))
-    (cond ((null (slime-sprof-state-transforms state))
-           (message "No transforms"))
-          (all (slime-sprof--pop-to 0))
+    (cond (all
+           (slime-sprof--pop-to 0)
+           (when (slime-sprof--range state)
+             (slime-sprof--set-ranges nil)))
+          ((null (slime-sprof-state-transforms state))
+           (or (slime-sprof--pop-range)
+               (message "No transforms")))
           (t (slime-sprof--pop-to
               (1- (length (slime-sprof-state-transforms state))))))))
 
@@ -1473,17 +1801,17 @@ function list."
      (lambda (state)
        (slime-sprof--show
         (if (and (eq view 'stack-chart)
-                 (null (slime-sprof-profile-timeline
-                        (slime-sprof-state-profile state))))
+                 (not (slime-sprof--times-known-p
+                       (slime-sprof-state-profile state))))
             'tree
           view)
         state)))))
 
 (defun slime-sprof-quit (&optional kill)
   "Quit the profile view, and the windows that came with it.
-Those are a function's callers and callees, and the last function
-description; their buffers are killed.  With prefix argument KILL, kill
-the view's buffer too.
+Those are its timeline, a function's callers and callees, and the last
+function description; their buffers are killed.  With prefix argument
+KILL, kill the view's buffer too.
 
 From the callers or callees, quit just those, for the function list."
   (interactive "P")
@@ -1504,6 +1832,7 @@ From the callers or callees, quit just those, for the function list."
       (when (slime-sprof-state-selected state)
         (setf (slime-sprof-state-selected state) nil)
         (slime-sprof--refresh))
+      (slime-sprof--strip-delete state)
       (quit-window kill))))
 
 (defun slime-sprof-copy-function-name ()
@@ -1674,7 +2003,9 @@ and no Lisp to ask")))))
             ("1" "call tree" slime-sprof-call-tree)
             ("2" "flame graph" slime-sprof-flame-graph)
             ("3" "function list" slime-sprof-function-list)
-            ("4" "stack chart" slime-sprof-stack-chart)]
+            ("4" "stack chart" slime-sprof-stack-chart)
+            ("5" "timeline on or off" slime-sprof-timeline)
+            ("o" "go to timeline or back" slime-sprof-other-view)]
            ["Stacks shown"
             ("/" "filter..." slime-sprof-filter)
             ("s" "search..." slime-sprof-search)
@@ -1710,7 +2041,7 @@ and no Lisp to ask")))))
            ["Function list"
             :if slime-sprof--menu-table-p
             ("RET" "callers and callees" slime-sprof-table-select)
-            ("o" "sort by next column" slime-sprof-table-cycle-sort)]
+            ("O" "sort by next column" slime-sprof-table-cycle-sort)]
            ["Flame graph: zoom"
             :if slime-sprof--menu-flamegraph-p
             ("RET" "into frame" slime-flamegraph-zoom)
@@ -1718,7 +2049,7 @@ and no Lisp to ask")))))
             ("t" "reset" slime-flamegraph-zoom-reset)
             ("[" "back" slime-flamegraph-back)
             ("]" "forward" slime-flamegraph-forward)
-            ("o" "top-down/bottom-up" slime-sprof-flame-graph-toggle-orientation)]
+            ("i" "top-down/bottom-up" slime-sprof-flame-graph-toggle-orientation)]
            ["Flame graph: frames"
             :if slime-sprof--menu-flamegraph-p
             ("n" "next" slime-flamegraph-next :transient t)
@@ -1776,6 +2107,8 @@ Use a transient menu if available, otherwise read one key of
     (define-key map "2" 'slime-sprof-flame-graph)
     (define-key map "3" 'slime-sprof-function-list)
     (define-key map "4" 'slime-sprof-stack-chart)
+    (define-key map "5" 'slime-sprof-timeline)
+    (define-key map "o" 'slime-sprof-other-view)
     (define-key map "|" 'slime-sprof-toggle-callers-callees-graphs)
     (define-key map "E" 'slime-sprof-export)
     (define-key map "P" 'slime-sprof-firefox-profiler)
@@ -1790,11 +2123,11 @@ Use a transient menu if available, otherwise read one key of
     (define-key map (kbd "M-.") 'slime-sprof-view-source)
     (define-key map "D" 'slime-sprof-disassemble)
     (define-key map "G" 'slime-sprof-reload)
+    (define-key map "q" 'slime-sprof-quit)
     (define-key map "h" 'describe-mode)
     ;; The transforms, on the Firefox Profiler's keys.
     (cl-loop for key in '("f" "F" "m" "M" "d" "c" "r" "R" "C")
              do (define-key map key (lookup-key slime-sprof-transform-map key)))
-    (define-key map "q" 'slime-sprof-quit)
     map)
   "Keys shared by every profile view, flame graphs and stack charts included.
 In flame graphs, they take precedence over `slime-flamegraph-mode''s:
@@ -2445,7 +2778,7 @@ fetch the profile from Lisp first."
     (define-key map "[" 'slime-flamegraph-back)
     (define-key map "]" 'slime-flamegraph-forward)
     (define-key map "^" 'slime-flamegraph-zoom-out)
-    (define-key map "o" 'slime-sprof-flame-graph-toggle-orientation)
+    (define-key map "i" 'slime-sprof-flame-graph-toggle-orientation)
     map)
   "Keymap of `slime-sprof-flamegraph-mode'.
 It adds the keys shared by the profile views to flame graphs and stack
@@ -2460,7 +2793,71 @@ zooms.  \\`n' and \\`p' move between frames.
 
 \\{slime-sprof-flamegraph-mode-map}"
   :lighter " slprof"
-  :keymap slime-sprof-flamegraph-mode-map)
+  :keymap slime-sprof-flamegraph-mode-map
+  (dolist (hook '(window-size-change-functions window-buffer-change-functions))
+    (if slime-sprof-flamegraph-mode
+        (add-hook hook #'slime-sprof--graph-resized nil t)
+      (remove-hook hook #'slime-sprof--graph-resized t))))
+
+(defvar slime-flamegraph--frame-positions)
+(defvar slime-sprof--chart-layout)
+(defvar slime-sprof--spot-nodes)
+(declare-function slime-flamegraph--draw "lib/slime-flamegraph"
+                  (&optional point))
+
+(defvar-local slime-sprof--graph-width nil
+  "The width, in pixels, of the window that the graph was drawn for.")
+
+(defun slime-sprof--graph-window-width ()
+  "Return the width of the window that graphs are drawn for, or nil."
+  (let ((window (get-buffer-window nil t)))
+    (and window (window-body-width window t))))
+
+(defun slime-sprof--graph-redraw ()
+  "Draw the current buffer's graph again, to fit its window.
+Keep its zoom, point, scrolling and highlighted frames."
+  (let ((node (slime-flamegraph-node-at-point))
+        (starts (mapcar (lambda (window)
+                          (cons window (line-number-at-pos
+                                        (window-start window))))
+                        (get-buffer-window-list nil nil t))))
+    (slime-flamegraph--draw (point))
+    (setq slime-sprof--graph-width (slime-sprof--graph-window-width))
+    (when slime-sprof--spot-nodes
+      (slime-sprof--graph-show-node slime-sprof--spot-nodes))
+    ;; Narrow frames are not drawn, so positions change.  If the one at
+    ;; point is gone, go to its nearest caller.
+    (let ((pos nil))
+      (while (and node (not pos))
+        (setq pos (cl-find node slime-flamegraph--frame-positions
+                           :key (lambda (pos)
+                                  (save-excursion
+                                    (goto-char pos)
+                                    (slime-flamegraph-node-at-point))))
+              node (profiler-calltree-parent node)))
+      (when pos (goto-char pos)))
+    (cl-loop for (window . line) in starts
+             do (set-window-point window (point))
+                (set-window-start window
+                                  (save-excursion
+                                    (goto-char (point-min))
+                                    (forward-line (1- line))
+                                    (point))
+                                  t))))
+
+(defun slime-sprof--graph-resized (window)
+  "Redraw the graph in WINDOW if the window's width changed."
+  (when (windowp window)
+    (with-current-buffer (window-buffer window)
+      (when (and slime-sprof-flamegraph-mode
+                 (eq window (get-buffer-window nil t)))
+        ;; Under the timeline, a chart is as wide as it.
+        (when (eq slime-sprof--view 'stack-chart)
+          (slime-sprof--chart-align slime-sprof--state))
+        (unless (or slime-sprof--chart-layout
+                    (eql slime-sprof--graph-width
+                         (slime-sprof--graph-window-width)))
+          (slime-sprof--graph-redraw))))))
 
 (defun slime-sprof--calltree-function (node)
   "Return the function id of NODE, a `profiler-calltree' node."
@@ -2473,8 +2870,10 @@ shown may not be the functions' own."
   (or (get-text-property 0 'slime-sprof-function entry)
       (gethash entry (slime-sprof-profile-names (slime-sprof--profile)))))
 
-(defun slime-sprof--calltree (root)
-  "Convert the call tree ROOT into a `profiler-calltree', for flame graphs."
+(defun slime-sprof--calltree (root &optional table)
+  "Convert the call tree ROOT into a `profiler-calltree', for flame graphs.
+Nodes with no function become entries of nil: gaps.  If TABLE, a hash
+table, is given, add each node to it, with what it became."
   (require 'profiler)
   (let* ((profile (slime-sprof--profile))
          (top (profiler-make-calltree))
@@ -2485,10 +2884,13 @@ shown may not be the functions' own."
         (dolist (child (slime-sprof-node-children node))
           (let ((c (profiler-make-calltree
                     :entry (let ((f (slime-sprof-node-func child)))
-                             (propertize (slime-sprof--display-name profile f)
-                                         'slime-sprof-function f))
+                             (and f
+                                  (propertize
+                                   (slime-sprof--display-name profile f)
+                                   'slime-sprof-function f)))
                     :count (slime-sprof-node-total child)
                     :parent calltree)))
+            (when table (puthash child c table))
             (push c children)
             (push (cons child c) todo)))
         (setf (profiler-calltree-children calltree) (nreverse children))))
@@ -2523,17 +2925,23 @@ frames that do not match the search, if any, are grey."
               ((eq (slime-sprof--function-kind profile f) :unknown)
                "#b8b8b8"))))))
 
+(defvar slime-sprof--chart-leaves)
+
 (defun slime-sprof--flamegraph-refresh ()
   "Rebuild and redraw the flame graph or stack chart in the current buffer."
   (let* ((state (slime-sprof--state))
          (selected (slime-sprof-state-selected state))
          (view slime-sprof--view)
          (profile (slime-sprof--profile))
+         (chart (and (eq view 'stack-chart)
+                     (slime-sprof--stack-chart-tree
+                      (slime-sprof--chart-samples state)
+                      (slime-sprof--chart-range state))))
+         (chart-nodes (and chart (make-hash-table :test 'eq)))
          (root (pcase view
                  (`flamegraph (slime-sprof--build-tree
                                (slime-sprof--samples state)))
-                 (`stack-chart (slime-sprof--stack-chart-tree
-                                (slime-sprof--timeline state)))
+                 (`stack-chart (car chart))
                  (`callers (if selected
                                (slime-sprof--callers-tree
                                 (slime-sprof--samples state) selected)
@@ -2548,10 +2956,11 @@ frames that do not match the search, if any, are grey."
          ;; Leave room for what slime-flamegraph adds to the title.
          (width (and window (- (window-total-width window) 36))))
     (slime-flamegraph-show
-     (slime-sprof--calltree root)
+     (slime-sprof--calltree root chart-nodes)
      :buffer (current-buffer)
      :display nil
-     :sort (not (eq view 'stack-chart))
+     :sort (not chart)
+     :unit (if chart #'slime-sprof--format-time "samples")
      :title (pcase view
               (`flamegraph
                (concat (slime-sprof--header-menu "Flame graph" 'view) " · "
@@ -2560,8 +2969,11 @@ frames that do not match the search, if any, are grey."
               (`stack-chart
                (concat (slime-sprof--header-menu "Stack chart" 'view) " · "
                        (slime-sprof--breadcrumbs
-                        state (and width (- width 14))
-                        (slime-sprof--timeline-thread state))))
+                        state (and width (- width 34))
+                        (slime-sprof--timeline-thread state))
+                       (if (slime-sprof--chart-gaps-p root)
+                           (propertize " · gaps: no samples" 'face 'shadow)
+                         "")))
               (`callers (format "Callers of %s" selected-name))
               (`callees (format "Callees of %s" selected-name)))
      :orientation (pcase view
@@ -2580,6 +2992,16 @@ frames that do not match the search, if any, are grey."
     (setq slime-sprof--view view
           slime-buffer-connection (slime-sprof-state-connection state))
     (slime-sprof-flamegraph-mode 1)
+    (setq slime-sprof--spot-nodes nil
+          slime-sprof--graph-width (slime-sprof--graph-window-width))
+    (when chart
+      (setq slime-sprof--chart-leaves
+            (mapcar (lambda (leaf)
+                      (cons (car leaf) (gethash (cdr leaf) chart-nodes)))
+                    (cdr chart)))
+      (slime-sprof--chart-align state))
+    (when (memq view '(flamegraph stack-chart))
+      (slime-sprof--graph-show-node (slime-sprof--graph-spot-nodes state) t))
     (when (eq slime-flamegraph-orientation 'bottom-up)
       (let ((window (get-buffer-window (current-buffer))))
         (when window
@@ -2612,12 +3034,70 @@ fetch the profile from Lisp first.  This needs Emacs 30.1 or later."
 
 ;;;;; Stack chart view
 
+(defvar-local slime-sprof--chart-leaves nil
+  "The innermost node of each sample in the stack chart drawn.
+A list of (TIME . NODE) in order, where NODE is a `profiler-calltree'.")
+
+(defvar-local slime-sprof--chart-layout nil
+  "The (MARGIN . COLUMNS) that the stack chart is drawn with, or nil.
+See `slime-sprof--chart-align'.")
+
+(defvar slime-flamegraph-width)
+
+(defun slime-sprof--chart-gaps-p (root)
+  "Whether the stack chart ROOT has gaps worth mentioning."
+  (> (cl-loop for child in (slime-sprof-node-children root)
+              unless (slime-sprof-node-func child)
+              sum (slime-sprof-node-total child))
+     (* 0.01 (slime-sprof-node-total root))))
+
+(defun slime-sprof--chart-set-layout (layout)
+  "Give the current buffer's stack chart the LAYOUT (MARGIN . COLUMNS).
+MARGIN is the width of its left margin.  If LAYOUT is nil, the chart has
+no margin and is as wide as its window."
+  (setq slime-sprof--chart-layout layout)
+  (setq-local left-margin-width (or (car layout) 0))
+  (dolist (window (get-buffer-window-list nil nil t))
+    (set-window-margins window (car layout) (cdr (window-margins window))))
+  (if layout
+      (setq-local slime-flamegraph-width (cdr layout))
+    (kill-local-variable 'slime-flamegraph-width)))
+
+(defun slime-sprof--chart-align (state)
+  "Line up STATE's stack chart, if it is shown, with the timeline above."
+  (let* ((chart (get-buffer (slime-sprof--buffer-name state)))
+         (strip (get-buffer (slime-sprof--buffer-name state 'timeline)))
+         (window (and chart (get-buffer-window chart t)))
+         (above (and strip (get-buffer-window strip t))))
+    (when (and window
+               (eq (buffer-local-value 'slime-sprof--view chart) 'stack-chart)
+               (with-current-buffer chart
+                 (derived-mode-p 'slime-flamegraph-mode)))
+      (let* ((columns (and above
+                           (= (window-total-width window)
+                              (window-total-width above))
+                           (buffer-local-value 'slime-sprof--strip-columns
+                                               strip)))
+             (layout (and columns (> columns 0)
+                          (cons (buffer-local-value
+                                 'slime-sprof--strip-label-width strip)
+                                columns))))
+        (with-current-buffer chart
+          (unless (equal layout slime-sprof--chart-layout)
+            (slime-sprof--chart-set-layout layout)
+            (slime-sprof--graph-redraw)))))))
+
 (defun slime-sprof-stack-chart (&optional reload)
   "Show the stack chart of the last profile, as in the Firefox Profiler.
 The stack chart is a timeline of one thread: each box is a call, as wide
-as the samples it lasted, under its caller.  It shows the selected
-thread (see `slime-sprof-select-thread'), or else the one with the most
-samples.  The x-axis counts samples, not time.
+as the time it lasted, under its caller.  It shows the selected thread
+(see `slime-sprof-select-thread'), or else the busiest one.  Under the
+timeline (\\<slime-sprof-view-common-map>\\[slime-sprof-timeline]), it lines up with it.
+
+A sample stands for the time since the one before.  But when profiling
+CPU time, a thread has no samples while it waits, and there the chart is
+blank.  Profile with \\[slime-sprof-start-time] to see what it
+was waiting for.  It is also blank where samples were filtered out.
 
 The stack chart needs to know when each sample was taken, which SBCL's
 sb-sprof records only if profiling started with :record-timing, as
@@ -2631,7 +3111,7 @@ fetch the profile from Lisp first.  This needs Emacs 30.1 or later."
   (slime-sprof--call-with-profile
    reload
    (lambda (state)
-     (unless (slime-sprof-profile-timeline (slime-sprof-state-profile state))
+     (unless (slime-sprof--times-known-p (slime-sprof-state-profile state))
        (user-error "%s" (substitute-command-keys "\
 The stack chart needs to know when samples were taken: profile with \
 \\[slime-sprof-start] (or sb-sprof's :record-timing), in a Lisp that \
@@ -2716,8 +3196,11 @@ Interactively, describe the function at point."
           (insert (format "Total: %d samples (%.1f%%)\nSelf:  %d samples (%.1f%%)\n"
                           total (slime-sprof--percent total grand-total)
                           self (slime-sprof--percent self grand-total)))
-          (when (slime-sprof-state-transforms state)
-            (insert "\nThese counts are after the transforms: "
+          (when (or (slime-sprof-state-transforms state)
+                    (slime-sprof--range state))
+            (insert (if (slime-sprof-state-transforms state)
+                        "\nThese counts are after the transforms: "
+                      "\nThese counts are for a time range: ")
                     (slime-sprof--breadcrumbs state) "\n"))
           (insert "\nCallers, as a share of its total samples:\n")
           (top (slime-sprof--callers-tree samples f))
@@ -2746,7 +3229,7 @@ Interactively, describe the function at point."
     (define-key map (kbd "RET") 'slime-sprof-table-select)
     (define-key map (kbd "SPC") 'slime-sprof-table-select)
     (define-key map [mouse-2] 'slime-sprof-table-mouse-select)
-    (define-key map "o" 'slime-sprof-table-cycle-sort)
+    (define-key map "O" 'slime-sprof-table-cycle-sort)
     (define-key map (kbd "TAB") 'next-line)
     (define-key map [backtab] 'previous-line)
     (define-key map "g" 'slime-sprof-table-redisplay)
@@ -2942,7 +3425,7 @@ main buffer's window."
            (main (get-buffer-window (slime-sprof--state-buffer state))))
       (setf (slime-sprof-state-selected state) f)
       (when (and main (eq slime-sprof--state state)
-                 (memq slime-sprof--view '(callers callees)))
+                 (memq slime-sprof--view '(callers callees timeline)))
         (select-window main)))
     (cl-destructuring-bind (table callers callees)
         (slime-sprof--callers-callees-buffers (slime-sprof--state))
@@ -2955,7 +3438,9 @@ main buffer's window."
                                         'slime-sprof-function f)))
             (when pos
               (goto-char pos)
-              (set-window-point window pos))))))))
+              (set-window-point window pos)))))
+      (slime-sprof--strip-show (buffer-local-value 'slime-sprof--state
+                                                   table)))))
 
 (defun slime-sprof--side-graphs-p ()
   "Whether callers and callees are shown as flame graphs."
@@ -3052,6 +3537,1128 @@ fetch the profile from Lisp first."
          (when f
            (slime-sprof--table-goto-function f)))))))
 
+;;;;; Timeline
+;;;
+;;; As in the Firefox Profiler, a strip above the other views shows each
+;;; thread's CPU usage over time, if Lisp recorded when the samples were
+;;; taken.  Selecting a time range in it previews the range: the views
+;;; show only its samples.  Zooming into the selection commits it, and
+;;; the strip shows just that range, where one can select again.
+;;;
+;;; Each thread is a line, and each column of it a slice of time, so
+;;; that point is always at a thread and a time.  Moving it, by clicking
+;;; or with the usual keys, marks that spot: this filters nothing, but
+;;; moves the views to what the thread was doing then.  Scrolling moves
+;;; point too, but not the spot.
+
+(defvar-local slime-sprof--strip-columns 0
+  "The number of columns, that is slices of time, in the timeline.")
+
+(defvar-local slime-sprof--strip-label-width 0
+  "The column where the timeline's slices start, after the thread names.")
+
+(defvar-local slime-sprof--strip-usage nil
+  "Cache of the timeline's CPU usage: (KEY . USAGE).
+KEY is the arguments of `slime-sprof--cpu-usage', whose value USAGE is.")
+
+(defvar-local slime-sprof--strip-anchor nil
+  "The slice where the selection being made with the keyboard starts.")
+
+(defvar-local slime-sprof--strip-overlays nil
+  "The overlays that show the timeline's selection.")
+
+(defvar-local slime-sprof--strip-position nil
+  "Where point was after the last command, as (THREAD SLICE).")
+
+(defvar-local slime-sprof--strip-spot nil
+  "The spot marked in the timeline, as (THREAD . TIME-RANGE), or nil.")
+
+(defvar-local slime-sprof--strip-spot-overlay nil
+  "The overlay that shows the spot.")
+
+(defvar-local slime-sprof--strip-spot-label nil
+  "What the spot's thread was doing then, for the header line.")
+
+(defvar-local slime-sprof--strip-spot-usage nil
+  "The share of a CPU that the spot's thread used then.")
+
+(defvar-local slime-sprof--strip-preview-usage nil
+  "Cache of the CPU usage in the selected time range: (KEY . USAGE).
+KEY is the arguments of `slime-sprof--average-usage'.")
+
+(defvar-local slime-sprof--strip-extend-anchor nil
+  "The slice where the selection made with shifted arrow keys starts.")
+
+(defvar slime-sprof--strip-timer nil
+  "Timer that updates the views after the timeline's selection changes.")
+
+(defconst slime-sprof--strip-bars " ▁▂▃▄▅▆▇"
+  "Characters for CPU usage, from none to all of a CPU.
+The full block is not one, to keep the lines of two busy threads apart.")
+
+(defun slime-sprof--cpu-usage (profile range columns)
+  "Return how busy PROFILE's threads were in RANGE, split in COLUMNS slices.
+The result is a vector, indexed by thread, of vectors with the share of
+each slice that the thread spent running, from 0.0 to 1.0.
+
+The CPU time between two samples of a thread is spread evenly over the
+time that the second one stands for: see `slime-sprof--sample-start'.
+A thread's first sample stands for one sampling interval."
+  (let* ((threads (slime-sprof--thread-samples profile))
+         (interval (* 1e6 (or (slime-sprof-profile-interval profile) 0.01)))
+         (start (float (car range)))
+         (slice (/ (- (cdr range) start) columns))
+         (usage (make-vector (length threads) nil)))
+    (dotimes (thread (length threads))
+      (let ((slices (make-vector columns 0.0))
+            (last-time nil) (last-cpu nil))
+        (cl-loop
+         for (nil time cpu) across (aref threads thread)
+         do (let* ((from (float (if last-time
+                                        (slime-sprof--sample-start
+                                         profile time cpu last-time last-cpu)
+                                      (- time interval))))
+                   (elapsed (- time from))
+                   (ran (if (and cpu last-cpu)
+                            (max 0 (- cpu last-cpu))
+                          (min elapsed interval))))
+              (when (and (> elapsed 0) (> time start) (< from (cdr range)))
+                (let ((share (min 1.0 (/ ran elapsed))))
+                  (cl-loop
+                   for i from (max 0 (floor (- from start) slice))
+                   to (min (1- columns) (floor (- time start) slice))
+                   for left = (+ start (* i slice))
+                   for overlap = (- (min time (+ left slice)) (max from left))
+                   when (> overlap 0)
+                   do (aset slices i (min 1.0 (+ (aref slices i)
+                                                 (* share (/ overlap
+                                                             slice))))))))
+              (setq last-time time
+                    last-cpu cpu)))
+        (aset usage thread slices)))
+    usage))
+
+(defun slime-sprof--average-usage (profile range thread)
+  "Return the average CPU usage of THREAD of PROFILE in the time RANGE.
+It is 1.0 for a whole CPU.  If THREAD is nil, add up every thread's."
+  (let ((usage (slime-sprof--cpu-usage profile range 1)))
+    (if thread
+        (aref (aref usage thread) 0)
+      (cl-loop for slices across usage sum (aref slices 0)))))
+
+(defun slime-sprof--strip-shown-range ()
+  "Return the time range that the timeline shows."
+  (let ((state (slime-sprof--state)))
+    (or (car (slime-sprof-state-ranges state))
+        (slime-sprof--full-range (slime-sprof-state-profile state)))))
+
+;;; Modes and keys
+
+(defvar slime-sprof-timeline-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [down-mouse-1] 'slime-sprof-timeline-mouse-select)
+    (define-key map [mouse-1] 'ignore)
+    (define-key map [drag-mouse-1] 'ignore)
+    (define-key map [double-mouse-1] 'ignore)
+    (define-key map [triple-mouse-1] 'ignore)
+    (define-key map (kbd "C-SPC") 'slime-sprof-timeline-mark)
+    (define-key map (kbd "C-@") 'slime-sprof-timeline-mark)
+    (define-key map (kbd "C-g") 'slime-sprof-timeline-cancel)
+    (define-key map (kbd "RET") 'slime-sprof-timeline-zoom)
+    (define-key map "u" 'slime-sprof-timeline-zoom-out)
+    (define-key map "l" 'slime-sprof-timeline-zoom-out)
+    (define-key map "^" 'slime-sprof-timeline-zoom-out)
+    (define-key map (kbd "DEL") 'slime-sprof-timeline-zoom-out)
+    (define-key map [backspace] 'slime-sprof-timeline-zoom-out)
+    (define-key map [delete] 'slime-sprof-timeline-zoom-out)
+    (define-key map [deletechar] 'slime-sprof-timeline-zoom-out)
+    (define-key map (kbd "SPC") 'slime-sprof-timeline-select-thread)
+    (define-key map [S-left] 'slime-sprof-timeline-extend-backward)
+    (define-key map [S-right] 'slime-sprof-timeline-extend-forward)
+    (define-key map "n" 'next-line)
+    (define-key map "p" 'previous-line)
+    (define-key map "T" 'slime-sprof-select-thread)
+    (define-key map "/" 'slime-sprof-filter)
+    (define-key map "s" 'slime-sprof-search)
+    (define-key map "H" 'slime-sprof-toggle-swank-frames)
+    (define-key map "5" 'slime-sprof-timeline)
+    (define-key map "o" 'slime-sprof-other-view)
+    (define-key map "q" 'slime-sprof-timeline)
+    (dolist (key '("1" "2" "3" "4" "|" "E" "L" "P" "G" "B" "?"))
+      (define-key map key 'slime-sprof-timeline-run-in-view))
+    map)
+  "Keymap of `slime-sprof-timeline-mode'.")
+
+(define-derived-mode slime-sprof-timeline-mode special-mode "slprof-timeline"
+  "Mode for the timeline: the CPU usage of each thread over time.
+
+A thread's line is blank when it was idle, and has another background
+when the thread did not exist, if the profile is of wall-clock time.
+
+Click a time, or move point to it, to see what the thread was doing
+then: the call tree, function table or graph below moves to it, without
+filtering anything.  The header line tells how much CPU the thread used.
+\\`C-g' clears this mark, and so does [clear] in the header line.
+
+Drag with \\`mouse-1' to select a time range, or use \\`S-<left>' and
+\\`S-<right>', or press \\`C-SPC' and move: the profile views then show
+only the samples taken in it, and their header lines say so.  \\`RET'
+zooms into the selection, \\`l', \\`u' or \\`DEL' undoes it or goes back
+to the previous range, and \\`C-g' cancels it.  The zooms in the header
+line can be clicked to go back to them.
+
+Click a thread's name, or press \\`SPC' on it, to show only its samples.
+[all threads] in the header line, or \\`SPC' again, shows those of every
+thread.  The stack chart shows a single thread, which is then the one
+marked here, and clicking a time of another thread shows that one.
+
+The views' keys \\`1' to \\`4' also work here, \\`o' goes to the view and back, and
+\\`5' or \\`q' hides the timeline.
+
+\\{slime-sprof-timeline-mode-map}"
+  (setq truncate-lines t
+        buffer-undo-list t
+        mode-line-format nil
+        window-size-fixed 'height
+        header-line-format '(:eval (slime-sprof--strip-header-line)))
+  (setq-local auto-hscroll-mode nil)
+  (add-hook 'post-command-hook #'slime-sprof--strip-post-command nil t)
+  (add-hook 'window-size-change-functions #'slime-sprof--strip-resized nil t)
+  (add-hook 'window-configuration-change-hook
+            #'slime-sprof--strip-check-later nil t))
+
+(defvar slime-sprof-timeline-header-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [header-line mouse-1] 'slime-sprof-timeline-header-click)
+    (define-key map [header-line mouse-2] 'slime-sprof-timeline-header-click)
+    map)
+  "Keymap of the buttons in the timeline's header line.")
+
+(defun slime-sprof--strip-button (label action help &optional face)
+  "Return LABEL as a button of the timeline's header line.
+ACTION is `zoom', `all-threads', `clear-spot', or the number of zooms to
+keep, undoing the selection."
+  (propertize label
+              'slime-sprof-timeline-action action
+              'face face
+              'mouse-face 'highlight
+              'help-echo (concat "mouse-1: " help)
+              'local-map slime-sprof-timeline-header-map))
+
+(defun slime-sprof-timeline-header-click (event)
+  "Do what the button clicked on in the timeline's header line says."
+  (interactive "e")
+  (let* ((posn (event-start event))
+         (string (posn-string posn))
+         (action (and string
+                      (get-text-property (cdr string)
+                                         'slime-sprof-timeline-action
+                                         (car string)))))
+    (with-selected-window (posn-window posn)
+      (setq slime-sprof--strip-anchor nil)
+      (cond ((eq action 'zoom) (slime-sprof-timeline-zoom))
+            ((eq action 'all-threads) (slime-sprof--set-thread nil))
+            ((eq action 'clear-spot) (slime-sprof--strip-clear-spot))
+            ((integerp action)
+             (slime-sprof--set-ranges
+              (last (slime-sprof-state-ranges (slime-sprof--state))
+                    action)))))))
+
+(defun slime-sprof--strip-header-line ()
+  "Return the timeline's header line: zooms, thread, selection and spot."
+  (if (null slime-sprof--state)
+      ""
+    (let* ((state slime-sprof--state)
+           (profile (slime-sprof-state-profile state))
+           (full (slime-sprof--full-range profile))
+           (ranges (slime-sprof-state-ranges state))
+           (preview (slime-sprof-state-preview state))
+           (thread (slime-sprof-state-thread state))
+           (spot slime-sprof--strip-spot))
+      (concat
+       (propertize " " 'display '(space :align-to 0))
+       (slime-sprof--escape
+        (concat
+         (propertize "Timeline" 'face 'slime-sprof-column-title-face)
+         " · "
+         (slime-sprof--strip-button
+          (slime-sprof--format-time (- (cdr full) (car full)))
+          0 "show the whole profile")
+         (cl-loop for range in (reverse ranges)
+                  for keep from 1
+                  concat " › "
+                  concat (slime-sprof--strip-button
+                          (slime-sprof--range-label profile range)
+                          keep "go back to this range"))
+         (and (or ranges preview)
+              (concat " "
+                      (slime-sprof--strip-button
+                       "[reset]" 0 "undo the zooms and the selection"
+                       'link)))
+         ;; The stack chart cannot show them all.
+         (and thread (not (slime-sprof--strip-chart-p state))
+              (concat
+               "  "
+               (propertize (slime-sprof--abbreviate
+                            (aref (slime-sprof-profile-threads profile) thread)
+                            20)
+                           'face 'bold)
+               " "
+               (slime-sprof--strip-button "[all threads]" 'all-threads
+                                          "show the samples of every thread"
+                                          'link)))
+         (and preview
+              (concat
+               "  "
+               (propertize (format "selected %s (%s), %s"
+                                   (slime-sprof--range-label profile preview)
+                                   (slime-sprof--format-time
+                                    (- (cdr preview) (car preview)))
+                                   (slime-sprof--format-usage
+                                    (slime-sprof--strip-preview-usage)))
+                           'face 'slime-sprof-timeline-selection)
+               " "
+               (slime-sprof--strip-button "[zoom]" 'zoom
+                                          "zoom into the selection" 'link)
+               " "
+               (slime-sprof--strip-button "[clear]" (length ranges)
+                                          "undo the selection" 'link)))
+         (and spot
+              (concat
+               "  at "
+               (slime-sprof--range-label profile (cdr spot))
+               " "
+               (slime-sprof--strip-button "[clear]" 'clear-spot
+                                          "clear this mark" 'link)
+               " "
+               (slime-sprof--format-usage slime-sprof--strip-spot-usage)
+               ", "
+               slime-sprof--strip-spot-label))))))))
+
+(defun slime-sprof--format-usage (usage)
+  "Return USAGE, a share of a CPU, for the header line."
+  (format "%d%% CPU" (round (* 100 usage))))
+
+(defun slime-sprof--strip-preview-usage ()
+  "Return the average CPU usage in the selected time range.
+It is that of the thread shown, or of all threads together."
+  (let* ((state (slime-sprof--state))
+         (key (list (slime-sprof-state-profile state)
+                    (slime-sprof-state-preview state)
+                    (slime-sprof--strip-thread state))))
+    (unless (equal key (car slime-sprof--strip-preview-usage))
+      (setq slime-sprof--strip-preview-usage
+            (cons key (apply #'slime-sprof--average-usage key))))
+    (cdr slime-sprof--strip-preview-usage)))
+
+;;; Drawing
+
+(defun slime-sprof--strip-threads (profile)
+  "Return PROFILE's threads in the order the timeline shows them:
+the busiest ones first."
+  (let ((counts (slime-sprof--thread-loads profile)))
+    (sort (number-sequence 0 (1- (length counts)))
+          (lambda (a b) (> (aref counts a) (aref counts b))))))
+
+(defun slime-sprof--strip-chart-p (state)
+  "Return true if one of STATE's views is the stack chart."
+  (cl-some (lambda (buffer)
+             (eq (buffer-local-value 'slime-sprof--view buffer) 'stack-chart))
+           (slime-sprof--buffers state)))
+
+(defun slime-sprof--strip-thread (state)
+  "Return the thread that STATE's views show, or nil if they show all.
+The stack chart always shows a single one, even if none was selected."
+  (if (slime-sprof--strip-chart-p state)
+      (slime-sprof--timeline-thread state)
+    (slime-sprof-state-thread state)))
+
+(defun slime-sprof--strip-ruler (profile range columns)
+  "Return a ruler for RANGE of PROFILE, split in COLUMNS slices."
+  (let* ((origin (car (slime-sprof--full-range profile)))
+         (start (- (car range) origin))
+         (length (- (cdr range) (car range)))
+         (slice (/ length (float columns)))
+         ;; The first of 1, 2, 5, 10... µs at least 12 columns wide.
+         (step (cl-loop for unit = 1 then (* unit 10)
+                        thereis (cl-loop for n in '(1 2 5)
+                                         when (>= (* n unit) (* 12 slice))
+                                         return (* n unit))))
+         (ruler ""))
+    (cl-loop for time from (* step (ceiling start step)) by step
+             for column = (floor (- time start) slice)
+             while (< column columns)
+             do (let ((label (concat "╷" (slime-sprof--format-time time step))))
+                  (when (<= (+ column (length label)) columns)
+                    (setq ruler (concat ruler
+                                        (make-string (- column (length ruler))
+                                                     ?\s)
+                                        label)))))
+    ruler))
+
+(defun slime-sprof--window-columns (window)
+  "Return how many characters fit in a line of WINDOW."
+  (if (fboundp 'window-max-chars-per-line)
+      (window-max-chars-per-line window)
+    ;; Emacs 24.  Terminals need a column for the continuation glyph.
+    (- (window-width window) (if (display-graphic-p) 0 1))))
+
+(defun slime-sprof--strip-refresh ()
+  "Redraw the timeline in the current buffer."
+  (let* ((state (slime-sprof--state))
+         (profile (slime-sprof-state-profile state))
+         (range (slime-sprof--strip-shown-range))
+         (names (slime-sprof-profile-threads profile))
+         (window (get-buffer-window nil t))
+         (label-width (min 20 (1+ (cl-loop for name across names
+                                           maximize (string-width name)))))
+         (columns (max 10 (- (if window
+                                 (slime-sprof--window-columns window)
+                               80)
+                             label-width 1)))
+         (key (list profile range columns))
+         (selected (slime-sprof--strip-thread state))
+         (line (line-number-at-pos))
+         (column (current-column))
+         (new (= (buffer-size) 0))
+         (inhibit-read-only t)
+         ;; Drawing is not editing: leave the region alone.
+         (deactivate-mark nil))
+    (unless (equal key (car slime-sprof--strip-usage))
+      (setq slime-sprof--strip-usage
+            (cons key (slime-sprof--cpu-usage profile range columns))))
+    (setq slime-sprof--strip-columns columns
+          slime-sprof--strip-label-width label-width)
+    (erase-buffer)
+    (insert (propertize (concat (make-string label-width ?\s)
+                                (slime-sprof--strip-ruler profile range columns))
+                        'face 'shadow))
+    (dolist (thread (slime-sprof--strip-threads profile))
+      (let ((shown (or (null selected) (eql selected thread)))
+            (from (1+ (point))))
+        (insert "\n"
+                (propertize (truncate-string-to-width
+                             (concat (truncate-string-to-width
+                                      (aref names thread) (1- label-width)
+                                      nil nil "…")
+                                     " ")
+                             label-width nil ?\s)
+                            'face (cond ((eql selected thread) 'bold)
+                                        ((not shown) 'shadow)))
+                (cl-loop
+                 with life = (slime-sprof--thread-lifetime profile thread)
+                 with slice = (/ (- (cdr range) (car range)) (float columns))
+                 for share across (aref (cdr slime-sprof--strip-usage) thread)
+                 for time from (car range) by slice
+                 concat
+                 (cond ((>= share 0.01)
+                        (propertize
+                         (string (aref slime-sprof--strip-bars
+                                       (max 1 (round (* 7 share)))))
+                         'face (if shown 'slime-sprof-timeline-face 'shadow)))
+                       ((and life (or (<= (+ time slice) (car life))
+                                      (>= time (cdr life))))
+                        (propertize " " 'face 'slime-sprof-timeline-absent))
+                       (t " "))))
+        (add-text-properties
+         from (point)
+         (list 'slime-sprof-thread thread
+               'help-echo (format "%s\n\
+mouse-1: on the name, show only this thread\n\
+mouse-1: on a time, show what was running\n\
+drag mouse-1: select a time range" (aref names thread))))))
+    (goto-char (point-min))
+    (forward-line (if new 1 (1- line)))
+    (move-to-column (if new label-width column))
+    (slime-sprof--strip-clamp-point)
+    (when slime-sprof--strip-position
+      (setq slime-sprof--strip-position (slime-sprof--strip-position)))
+    (dolist (window (get-buffer-window-list nil nil t))
+      (set-window-hscroll window 0)
+      (set-window-point window (point)))
+    (slime-sprof--strip-draw-selection)
+    (slime-sprof--strip-update-spot)
+    (slime-sprof--chart-align state)))
+
+(defun slime-sprof--strip-range-slices (range)
+  "Return the slices of the time RANGE, as (FIRST . END)."
+  (let* ((shown (slime-sprof--strip-shown-range))
+         (slice (/ (- (cdr shown) (car shown))
+                   (float slime-sprof--strip-columns)))
+         (first (round (- (car range) (car shown)) slice)))
+    (cons first (max (1+ first)
+                     (round (- (cdr range) (car shown)) slice)))))
+
+(defun slime-sprof--strip-draw-selection ()
+  "Highlight the selected time range in the timeline."
+  (mapc #'delete-overlay slime-sprof--strip-overlays)
+  (setq slime-sprof--strip-overlays nil)
+  (let ((preview (slime-sprof-state-preview (slime-sprof--state))))
+    (when preview
+      (cl-destructuring-bind (first . end)
+          (slime-sprof--strip-range-slices preview)
+        (save-excursion
+          (goto-char (point-min))
+          (while (and (= (forward-line 1) 0) (not (eobp)))
+            (let* ((start (+ (point) slime-sprof--strip-label-width))
+                   (overlay (make-overlay
+                             (+ start first)
+                             (min (line-end-position) (+ start end)))))
+              (overlay-put overlay 'face 'slime-sprof-timeline-selection)
+              (push overlay slime-sprof--strip-overlays))))))))
+
+(defun slime-sprof--strip-resized (window)
+  "Redraw the timeline if WINDOW, which shows it, changed width."
+  (when (windowp window)
+    (with-current-buffer (window-buffer window)
+      (when (and (eq slime-sprof--view 'timeline)
+                 (/= (max 10 (- (slime-sprof--window-columns window)
+                                slime-sprof--strip-label-width 1))
+                     slime-sprof--strip-columns))
+        (slime-sprof--strip-refresh)))))
+
+;;; Windows
+
+(defun slime-sprof--strip-window-target (state)
+  "Return the window above which to show STATE's timeline, or nil.
+It is the smallest one that holds every other window showing STATE's
+profile: with callers and callees, the parent of all three."
+  (let* ((main (get-buffer-window (slime-sprof--buffer-name state)))
+         (windows (cl-remove-if-not
+                   #'identity
+                   (mapcar (lambda (part)
+                             (get-buffer-window
+                              (slime-sprof--buffer-name state part)))
+                           '(callers callees))))
+         (target main))
+    (cl-flet ((inside-p (window)
+                (while (and window (not (eq window target)))
+                  (setq window (window-parent window)))
+                window))
+      (while (and target (not (cl-every #'inside-p windows)))
+        (setq target (window-parent target))))
+    (or target main)))
+
+(defun slime-sprof--strip-show (state)
+  "Show STATE's timeline above its other views, if it should be shown.
+Do nothing if there is no room."
+  (when (and slime-sprof-show-timeline
+             (slime-sprof--times-known-p
+                  (slime-sprof-state-profile state)))
+    (let* ((buffer (slime-sprof--state-buffer state 'timeline))
+           (window (get-buffer-window buffer))
+           (target (slime-sprof--strip-window-target state))
+           (nthreads (length (slime-sprof-profile-threads
+                              (slime-sprof-state-profile state))))
+           ;; The header line and the ruler take one line each.
+           (height (+ 2 (min nthreads slime-sprof-timeline-max-threads))))
+      (with-current-buffer buffer
+        (unless (derived-mode-p 'slime-sprof-timeline-mode)
+          (slime-sprof-timeline-mode))
+        (setq slime-sprof--view 'timeline
+              slime-buffer-connection (slime-sprof-state-connection state)))
+      (when (and (null window) target
+                 (>= (window-total-height target) (+ height 6)))
+        (setq window (let ((window-min-height 2)
+                           ;; So that TARGET gets the space back later.
+                           (window-combination-limit t))
+                       (ignore-errors
+                         (split-window target (- height) 'above))))
+        (when window
+          (set-window-buffer window buffer)
+          ;; Like the graphs, to line up with them.
+          (set-window-fringes window 0 nil)
+          (set-window-dedicated-p window t)))
+      (with-current-buffer buffer
+        (slime-sprof--strip-refresh))
+      window)))
+
+(defun slime-sprof--strip-delete (state)
+  "Remove STATE's timeline from the screen."
+  (let ((buffer (get-buffer (slime-sprof--buffer-name state 'timeline))))
+    (when buffer
+      (with-current-buffer buffer
+        (slime-sprof--strip-clear-spot))
+      (dolist (window (get-buffer-window-list buffer nil t))
+        (if (window-deletable-p window)
+            (ignore-errors (delete-window window))
+          (set-window-dedicated-p window nil)
+          (switch-to-prev-buffer window 'kill)))
+      (kill-buffer buffer)
+      (slime-sprof--chart-align state))))
+
+(defun slime-sprof--strip-check-later ()
+  "Remove the current buffer's timeline soon if it is left on its own."
+  ;; Not now: this may be in the middle of a change of windows.
+  (run-with-timer 0 nil #'slime-sprof--strip-check (current-buffer)))
+
+(defun slime-sprof--strip-check (buffer)
+  "Remove the timeline in BUFFER unless its profile's view is shown too."
+  (when (buffer-live-p buffer)
+    (let ((state (buffer-local-value 'slime-sprof--state buffer)))
+      (when (and state
+                 (get-buffer-window buffer t)
+                 (not (cl-some (lambda (other)
+                                 (and (not (eq other buffer))
+                                      (get-buffer-window other t)))
+                               (slime-sprof--buffers state))))
+        (slime-sprof--strip-delete state)))))
+
+(defun slime-sprof-timeline ()
+  "Show or hide the timeline, a strip above the profile view.
+It shows each thread's CPU usage over time.  See
+`slime-sprof-timeline-mode' for what it does, and
+`slime-sprof-show-timeline' to show it by default."
+  (interactive)
+  (let* ((state (slime-sprof--state))
+         (strip (get-buffer (slime-sprof--buffer-name state 'timeline))))
+    (if (and strip (get-buffer-window strip))
+        (progn
+          (setq slime-sprof-show-timeline nil)
+          (when (eq (current-buffer) strip)
+            (slime-sprof--strip-select-view))
+          (slime-sprof--strip-delete state)
+          ;; Without the timeline, a selection would be hard to undo.
+          (when (slime-sprof-state-preview state)
+            (slime-sprof--set-ranges (slime-sprof-state-ranges state))))
+      (unless (slime-sprof--times-known-p
+                  (slime-sprof-state-profile state))
+        (user-error "%s" (substitute-command-keys "\
+The timeline needs to know when samples were taken: profile with \
+\\[slime-sprof-start] (or sb-sprof's :record-timing), in a Lisp that \
+supports it")))
+      (setq slime-sprof-show-timeline t)
+      (select-window (or (slime-sprof--strip-show state)
+                         (user-error "No room for the timeline"))))))
+
+(defun slime-sprof--strip-select-view ()
+  "Select the window of the view under the timeline."
+  (let ((window (get-buffer-window
+                 (slime-sprof--buffer-name (slime-sprof--state)))))
+    (unless window
+      (user-error "The profile's view is not shown"))
+    (select-window window)
+    (set-buffer (window-buffer window))))
+
+(defun slime-sprof-other-view ()
+  "Select the timeline, or in the timeline, the view under it.
+Show the timeline if it is not."
+  (interactive)
+  (if (eq slime-sprof--view 'timeline)
+      (slime-sprof--strip-select-view)
+    (let ((window (get-buffer-window
+                   (slime-sprof--buffer-name (slime-sprof--state) 'timeline))))
+      (if window
+          (select-window window)
+        (slime-sprof-timeline)))))
+
+(defun slime-sprof-timeline-run-in-view ()
+  "Run this key's command in the view under the timeline."
+  (interactive)
+  (let ((keys (this-command-keys-vector)))
+    (slime-sprof--strip-select-view)
+    (let ((command (key-binding keys)))
+      (when command
+        (setq this-command command)
+        (call-interactively command)))))
+
+;;; Selecting time and threads
+
+(defun slime-sprof--strip-clamp-point ()
+  "Move point to the nearest slice of a thread."
+  (let ((column (min (max (current-column) slime-sprof--strip-label-width)
+                     (+ slime-sprof--strip-label-width
+                        slime-sprof--strip-columns -1))))
+    (when (= (line-number-at-pos) 1)
+      (forward-line 1))
+    (move-to-column column)))
+
+(defun slime-sprof--strip-slice-at-point ()
+  "Return the index of the slice of time at point."
+  (let ((slice (- (current-column) slime-sprof--strip-label-width)))
+    (and (<= 0 slice) (< slice slime-sprof--strip-columns)
+         slice)))
+
+(defun slime-sprof--strip-position ()
+  "Return the thread and the slice at point, as (THREAD SLICE)."
+  (list (get-text-property (point) 'slime-sprof-thread)
+        (slime-sprof--strip-slice-at-point)))
+
+(defun slime-sprof--strip-slices-range (a b)
+  "Return the time range from slice A to slice B, in either order."
+  (let* ((range (slime-sprof--strip-shown-range))
+         (slice (/ (- (cdr range) (car range))
+                   (float slime-sprof--strip-columns))))
+    (cons (+ (car range) (* (min a b) slice))
+          (+ (car range) (* (1+ (max a b)) slice)))))
+
+(defun slime-sprof--set-preview (range)
+  "Select the time RANGE in the timeline, or nothing if it is nil.
+The views follow after a short pause."
+  (let ((state (slime-sprof--state)))
+    (unless (equal range (slime-sprof-state-preview state))
+      (setf (slime-sprof-state-preview state) range)
+      (slime-sprof--strip-clear-spot)
+      (slime-sprof--strip-draw-selection)
+      (force-mode-line-update)
+      (slime-sprof--strip-cancel-update)
+      (setq slime-sprof--strip-timer
+            (run-with-idle-timer 0.15 nil #'slime-sprof--strip-update-views
+                                 (current-buffer))))))
+
+(defun slime-sprof--strip-cancel-update ()
+  (when slime-sprof--strip-timer
+    (cancel-timer slime-sprof--strip-timer)
+    (setq slime-sprof--strip-timer nil)))
+
+(defun slime-sprof--strip-update-views (buffer)
+  "Make the views show the time range selected in BUFFER's timeline."
+  (slime-sprof--strip-cancel-update)
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (let ((deactivate-mark nil))
+        (slime-sprof--invalidate)))))
+
+(defun slime-sprof--strip-post-command ()
+  "Keep point on the threads, and mark the spot it moved to.
+If a selection is being made, extend it instead.  Scrolling may move
+point, but is not to mark anything."
+  (when (eq slime-sprof--view 'timeline)
+    (slime-sprof--strip-clamp-point)
+    (let ((position (slime-sprof--strip-position)))
+      (unless (equal position slime-sprof--strip-position)
+        (cond ((and (symbolp this-command)
+                    (string-match-p "scroll" (symbol-name this-command))))
+              (slime-sprof--strip-anchor
+               (slime-sprof--set-preview
+                (slime-sprof--strip-slices-range slime-sprof--strip-anchor
+                                                 (nth 1 position))))
+              ((memq this-command '(slime-sprof-timeline-extend-forward
+                                    slime-sprof-timeline-extend-backward)))
+              ;; Not when the timeline was just shown.
+              (slime-sprof--strip-position
+               (slime-sprof--strip-follow-later)))
+        (setq slime-sprof--strip-position position)))))
+
+;;; Moving the views to what was running at point
+
+(defvar slime-sprof--strip-follow-timer nil
+  "Timer that moves the views to what was running at the timeline's point.")
+
+(defun slime-sprof--strip-follow-later ()
+  "Call `slime-sprof--strip-follow' after a short pause."
+  (slime-sprof--strip-cancel-follow)
+  (setq slime-sprof--strip-follow-timer
+        (run-with-idle-timer 0.05 nil #'slime-sprof--strip-follow
+                             (current-buffer))))
+
+(defun slime-sprof--strip-cancel-follow ()
+  (when slime-sprof--strip-follow-timer
+    (cancel-timer slime-sprof--strip-follow-timer)
+    (setq slime-sprof--strip-follow-timer nil)))
+
+(defun slime-sprof--sample-at (profile thread range)
+  "Return the sample of THREAD that tells what it did in the time RANGE.
+As in the stack chart, a sample stands for the time that led to it, from
+`slime-sprof--sample-start'.  Return the one that stands for the middle
+of RANGE, or else for most of it, or nil if the thread was idle.  The
+sample is (STACK TIME CPU-TIME)."
+  (let ((middle (/ (+ (car range) (cdr range)) 2.0))
+        (last nil) (last-cpu nil)
+        (best nil) (most 0))
+    (cl-loop for sample across (aref (slime-sprof--thread-samples profile)
+                                     thread)
+             for (nil time cpu) = sample
+             for start = (slime-sprof--sample-start profile time cpu
+                                                    last last-cpu)
+             for overlap = (- (min time (cdr range)) (max start (car range)))
+             do (setq last time last-cpu cpu)
+             when (and (< start middle) (<= middle time)) return sample
+             do (when (> overlap most)
+                  (setq best sample most overlap))
+             finally return best)))
+
+(defun slime-sprof--strip-switch-thread ()
+  "If the views show just one thread, make it the one at point."
+  (let* ((state (slime-sprof--state))
+         (thread (get-text-property (point) 'slime-sprof-thread))
+         (shown (slime-sprof--strip-thread state)))
+    (when (and thread shown (not (eql thread shown)))
+      (slime-sprof--set-thread thread))))
+
+(defun slime-sprof--stack-label (profile stack)
+  "Return the name of the function running in STACK, for the header line.
+If it is one of the Lisp implementation's or Swank's, name the innermost
+other one too."
+  (let* ((internal (slime-sprof-profile-internal-packages profile))
+         (own-p (lambda (f)
+                  (and (eq (slime-sprof--function-kind profile f) :lisp)
+                       (let ((package (slime-sprof--function-package
+                                       profile f)))
+                         (and package
+                              (not (member package internal))
+                              (not (string-match-p
+                                    "\\`\\(?:SWANK\\|COMMON-LISP\\'\\)"
+                                    package)))))))
+         (leaf (aref stack (1- (length stack))))
+         (own (cl-find-if own-p stack :from-end t)))
+    (concat (slime-sprof--display-name profile leaf)
+            (and own (not (eql own leaf))
+                 (concat ", in " (slime-sprof--display-name profile own))))))
+
+(defun slime-sprof--strip-follow (buffer)
+  "Mark the spot at point in BUFFER, a timeline.
+Move the views to what was running there."
+  (slime-sprof--strip-cancel-follow)
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (let* ((state (slime-sprof--state))
+             (thread (get-text-property (point) 'slime-sprof-thread))
+             (slice (slime-sprof--strip-slice-at-point))
+             (deactivate-mark nil))
+        (when (and thread slice)
+          (setq slime-sprof--strip-spot
+                (cons thread (slime-sprof--strip-slices-range slice slice)))
+          (slime-sprof--strip-update-spot)
+          (let* ((sample (slime-sprof--spot-sample state))
+                 (stack (and sample
+                             (slime-sprof--shown-stack state sample thread))))
+            (dolist (view (cl-remove buffer (slime-sprof--buffers state)))
+              (with-current-buffer view
+                (pcase slime-sprof--view
+                  (`tree (when stack (slime-sprof--tree-show-stack stack)))
+                  (`table (when stack (slime-sprof--table-show-stack stack)))
+                  ((or `flamegraph `stack-chart)
+                   (slime-sprof--graph-show-node
+                    (slime-sprof--graph-spot-nodes state))))))))
+        (force-mode-line-update t)))))
+
+(defun slime-sprof--strip-clear-spot ()
+  "Unmark the timeline's spot, here and in the graphs."
+  (slime-sprof--strip-cancel-follow)
+  (when slime-sprof--strip-spot
+    (setq slime-sprof--strip-spot nil)
+    (slime-sprof--strip-update-spot)
+    (dolist (buffer (slime-sprof--buffers (slime-sprof--state)))
+      (with-current-buffer buffer
+        (when (memq slime-sprof--view '(flamegraph stack-chart))
+          (slime-sprof--graph-show-node nil))))
+    (force-mode-line-update t)))
+
+(defun slime-sprof--strip-update-spot ()
+  "Draw the spot in the timeline, and find what to say about it."
+  (when slime-sprof--strip-spot-overlay
+    (delete-overlay slime-sprof--strip-spot-overlay)
+    (setq slime-sprof--strip-spot-overlay nil))
+  (when slime-sprof--strip-spot
+    (cl-destructuring-bind (thread . range) slime-sprof--strip-spot
+      (let* ((state (slime-sprof--state))
+             (profile (slime-sprof-state-profile state))
+             (shown (slime-sprof--strip-thread state))
+             (sample (slime-sprof--sample-at profile thread range))
+             (stack (and sample
+                         (slime-sprof--sample-stack state sample thread)))
+             (slices (slime-sprof--strip-range-slices range))
+             (first (max 0 (car slices)))
+             (end (min slime-sprof--strip-columns (cdr slices)))
+             (line (text-property-any (point-min) (point-max)
+                                      'slime-sprof-thread thread)))
+        (setq slime-sprof--strip-spot-usage
+              (slime-sprof--average-usage profile range thread)
+              slime-sprof--strip-spot-label
+              (concat
+               (cond ((null sample)
+                      (if (slime-sprof--thread-lifetime profile thread)
+                          "thread not running"
+                        "idle, no samples"))
+                     ((null stack) "not among the samples shown")
+                     (t (slime-sprof--stack-label profile stack)))
+               (and shown (not (eql thread shown))
+                    (format " (%s is not shown)"
+                            (aref (slime-sprof-profile-threads profile)
+                                  thread)))))
+        (when (and line (< first end))
+          (let ((start (+ line slime-sprof--strip-label-width))
+                (color (face-background 'slime-sprof-spot-face nil t)))
+            (setq slime-sprof--strip-spot-overlay
+                  (make-overlay (+ start first) (+ start end)))
+            (overlay-put slime-sprof--strip-spot-overlay
+                         ;; A solid block, whatever the CPU usage.
+                         'face (if color
+                                   (list :background color :foreground color)
+                                 'slime-sprof-spot-face))
+            (overlay-put slime-sprof--strip-spot-overlay 'priority 1)))))))
+
+(defun slime-sprof--spot-sample (state)
+  "Return the sample at the spot of STATE's timeline, if its thread is shown.
+See `slime-sprof--sample-at'."
+  (let* ((strip (get-buffer (slime-sprof--buffer-name state 'timeline)))
+         (spot (and strip (buffer-local-value 'slime-sprof--strip-spot strip)))
+         (shown (slime-sprof--strip-thread state)))
+    (and spot
+         (or (null shown) (eql (car spot) shown))
+         (slime-sprof--sample-at (slime-sprof-state-profile state)
+                                 (car spot) (cdr spot)))))
+
+(defun slime-sprof--graph-spot-nodes (state)
+  "Return the current graph's nodes that ran at the spot of STATE's timeline."
+  (let ((sample (slime-sprof--spot-sample state)))
+    (when sample
+      (if (eq slime-sprof--view 'stack-chart)
+          (slime-sprof--chart-nodes (nth 1 sample))
+        (slime-sprof--graph-stack-nodes
+         (slime-sprof--shown-stack
+          state sample
+          (car (buffer-local-value
+                'slime-sprof--strip-spot
+                (get-buffer (slime-sprof--buffer-name state 'timeline))))))))))
+
+(defun slime-sprof--sample-stack (state sample thread)
+  "Return the stack of SAMPLE, of THREAD, with STATE's transforms.
+Return nil if they or the filter leave it out."
+  (car (car (slime-sprof--transform-samples
+             (slime-sprof-state-profile state)
+             :samples (vector (vector (nth 0 sample) thread 1))
+             :hide-swank (slime-sprof-state-hide-swank state)
+             :transforms (reverse (slime-sprof-state-transforms state))
+             :filter (slime-sprof-state-filter state)))))
+
+(defun slime-sprof--shown-stack (state sample thread)
+  "Return the stack of SAMPLE, of THREAD, as STATE's views show it.
+Return nil if they don't, because of a transform, filter or time range."
+  (let ((range (slime-sprof--range state)))
+    (and (or (null range)
+             (cl-find (nth 1 sample)
+                      (slime-sprof--thread-samples-between
+                       (slime-sprof-state-profile state) thread range)
+                      :key (lambda (other) (nth 3 other))))
+         (slime-sprof--sample-stack state sample thread))))
+
+(defvar-local slime-sprof--tree-followed nil
+  "Keys of the nodes expanded only to show what was running at some time.")
+
+(defun slime-sprof--tree-show-stack (stack)
+  "Go to the node of STACK in the call tree, expanding its callers.
+Collapse those that this expanded the last time.  In the inverted tree,
+go to the function that was running."
+  (dolist (key slime-sprof--tree-followed)
+    (remhash key slime-sprof--expanded))
+  (setq slime-sprof--tree-followed nil)
+  (let ((key (if (slime-sprof-state-inverted (slime-sprof--state))
+                 (list (aref stack (1- (length stack))))
+               (reverse (append stack nil)))))
+    (cl-loop for caller on (cdr key)
+             do (unless (gethash caller slime-sprof--expanded)
+                  (puthash caller t slime-sprof--expanded)
+                  (push caller slime-sprof--tree-followed)))
+    (slime-sprof--tree-render)
+    (when (slime-sprof--tree-goto-key key)
+      (let ((window (get-buffer-window nil t)))
+        (when window
+          (slime-sprof--tree-follow-point window)))
+      (slime-sprof--show-point))))
+
+(defun slime-sprof--table-show-stack (stack)
+  "Go to the line of the function that was running in STACK."
+  (slime-sprof--table-goto-function (aref stack (1- (length stack)))))
+
+(defvar slime-flamegraph--top)
+
+(defun slime-sprof--graph-stack-nodes (stack)
+  "Return the nodes of STACK in the flame graph, outermost first."
+  (let ((node slime-flamegraph--top))
+    (cl-loop for f across stack
+             do (setq node (cl-find f (profiler-calltree-children node)
+                                    :key #'slime-sprof--calltree-function))
+             while node collect node)))
+
+(defun slime-sprof--chart-nodes (time)
+  "Return the nodes of the stack chart's sample at TIME, outermost first.
+Return nil if the chart doesn't show that sample."
+  (let ((node (cdr (assoc time slime-sprof--chart-leaves)))
+        (nodes '()))
+    (while (and node (profiler-calltree-entry node))
+      (push node nodes)
+      (setq node (profiler-calltree-parent node)))
+    nodes))
+
+(defvar-local slime-sprof--spot-nodes nil
+  "The nodes that were running at the timeline's point, if any.")
+
+(defvar-local slime-sprof--spot-overlays nil
+  "Overlays on the frames that were running at the timeline's point.")
+
+(defun slime-sprof--graph-show-node (nodes &optional stay)
+  "Highlight NODES in the graph, and go to the innermost one drawn.
+NODES are those of a stack, outermost first.  If nil, highlight none.
+If STAY, do not move point."
+  (mapc #'delete-overlay slime-sprof--spot-overlays)
+  (setq slime-sprof--spot-overlays nil
+        slime-sprof--spot-nodes nodes)
+  (let ((found -1) (target nil) (pos (point-min)))
+    (while (and nodes (< pos (point-max)))
+      (let* ((end (next-single-property-change pos 'slime-flamegraph-frame
+                                               nil (point-max)))
+             (node (save-excursion
+                     (goto-char pos)
+                     (slime-flamegraph-node-at-point)))
+             (depth (and node (cl-position node nodes :test #'eq))))
+        (when depth
+          (let ((overlay (make-overlay pos end)))
+            (overlay-put overlay 'face 'slime-sprof-spot-face)
+            (overlay-put overlay 'evaporate t)
+            (push overlay slime-sprof--spot-overlays))
+          (when (> depth found)
+            ;; The end of a frame is where the cursor can be.
+            (setq found depth
+                  target (1- end))))
+        (setq pos end)))
+    (when (and target (not stay))
+      (goto-char target)
+      (dolist (window (get-buffer-window-list nil nil t))
+        (set-window-point window target)
+        (unless (pos-visible-in-window-p target window)
+          (with-selected-window window
+            (goto-char target)
+            (recenter)))))))
+
+;;; Selecting
+
+(defun slime-sprof-timeline-mark ()
+  "Start selecting a time range at point, or finish the selection."
+  (interactive)
+  (if slime-sprof--strip-anchor
+      (setq slime-sprof--strip-anchor nil)
+    (setq slime-sprof--strip-anchor (slime-sprof--strip-slice-at-point))
+    (message "%s" (substitute-command-keys "Move to select a time range; \
+\\<slime-sprof-timeline-mode-map>\\[slime-sprof-timeline-zoom] zooms into it"))))
+
+(defun slime-sprof-timeline-extend-forward (n)
+  "Extend the selected time range to the next slice, or N slices on.
+Start selecting at point if the last command did not select either."
+  (interactive "p")
+  (let ((here (slime-sprof--strip-slice-at-point)))
+    (setq slime-sprof--strip-anchor nil)
+    (unless (and slime-sprof--strip-extend-anchor
+                 (memq last-command '(slime-sprof-timeline-extend-forward
+                                      slime-sprof-timeline-extend-backward)))
+      (setq slime-sprof--strip-extend-anchor here))
+    (let ((slice (min (max 0 (+ here n)) (1- slime-sprof--strip-columns))))
+      (move-to-column (+ slime-sprof--strip-label-width slice))
+      (slime-sprof--set-preview
+       (slime-sprof--strip-slices-range slime-sprof--strip-extend-anchor
+                                        slice)))))
+
+(defun slime-sprof-timeline-extend-backward (n)
+  "Extend the selected time range to the previous slice, or N slices back.
+See `slime-sprof-timeline-extend-forward'."
+  (interactive "p")
+  (slime-sprof-timeline-extend-forward (- n)))
+
+(defun slime-sprof-timeline-cancel ()
+  "Cancel the selection of a time range, and unmark the spot."
+  (interactive)
+  (setq slime-sprof--strip-anchor nil)
+  (slime-sprof--strip-clear-spot)
+  (slime-sprof--set-preview nil)
+  (keyboard-quit))
+
+(defun slime-sprof-timeline-zoom ()
+  "Zoom into the selected time range.
+The views keep showing only its samples until zooming out."
+  (interactive)
+  (let* ((state (slime-sprof--state))
+         (preview (slime-sprof-state-preview state)))
+    (unless preview
+      (user-error "Select a time range first: drag the mouse, \
+or use the arrow keys with Shift"))
+    (setq slime-sprof--strip-anchor nil)
+    (setf (slime-sprof-state-preview state) nil)
+    (push preview (slime-sprof-state-ranges state))
+    (slime-sprof--strip-update-views (current-buffer))))
+
+(defun slime-sprof-timeline-zoom-out ()
+  "Undo the selection of a time range, or else the last zoom."
+  (interactive)
+  (setq slime-sprof--strip-anchor nil)
+  (unless (slime-sprof--pop-range)
+    (message "The timeline shows the whole profile")))
+
+(defun slime-sprof-timeline-select-thread ()
+  "Show only the samples of the thread at point, or if it is, of all.
+The stack chart cannot show all threads, so there just show this one."
+  (interactive)
+  (let* ((state (slime-sprof--state))
+         (thread (get-text-property (point) 'slime-sprof-thread))
+         (shown-p (eql thread (slime-sprof--strip-thread state))))
+    (when (and thread
+               (not (and shown-p (slime-sprof--strip-chart-p state))))
+      (slime-sprof--set-thread (unless shown-p thread)))))
+
+(defun slime-sprof-timeline-mouse-select (event)
+  "Select the time range that the mouse is dragged over.
+If EVENT is just a click on a thread's name, show only its samples.  If
+it is a click on a time, undo the selection, and move the views to what
+the thread was doing then, switching to it if they show just another."
+  (interactive "e")
+  (let* ((start (event-start event))
+         (window (posn-window start)))
+    (select-window window)
+    (set-buffer (window-buffer window))
+    (setq slime-sprof--strip-anchor nil)
+    (when (posn-point start)
+      (goto-char (posn-point start))
+      (slime-sprof--strip-clamp-point)
+      (let ((anchor (slime-sprof--strip-slice-at-point))
+            (name (< (car (posn-col-row start))
+                     slime-sprof--strip-label-width))
+            (dragged nil)
+            (next nil))
+        (track-mouse
+          (while (progn
+                   (setq next (read-event))
+                   (or (mouse-movement-p next)
+                       (memq (car-safe next)
+                             '(switch-frame select-window focus-in focus-out))))
+            (when (mouse-movement-p next)
+              (let ((slice (slime-sprof--strip-mouse-slice next window)))
+                (when (and slice (or dragged (/= slice anchor)))
+                  (setq dragged t)
+                  (move-to-column (+ slime-sprof--strip-label-width slice))
+                  (slime-sprof--set-preview
+                   (slime-sprof--strip-slices-range anchor slice)))))))
+        (unless (memq (event-basic-type next) '(mouse-1))
+          (push next unread-command-events))
+        (cond (dragged
+               ;; Point moved, but to select.
+               (setq slime-sprof--strip-position
+                     (slime-sprof--strip-position)))
+              (name
+               (setq slime-sprof--strip-position
+                     (slime-sprof--strip-position))
+               (unless (eql (car slime-sprof--strip-position)
+                            (slime-sprof--strip-thread (slime-sprof--state)))
+                 (slime-sprof-timeline-select-thread)))
+              (t
+               (when (slime-sprof-state-preview (slime-sprof--state))
+                 (slime-sprof--set-preview nil)
+                 (slime-sprof--strip-update-views (current-buffer)))
+               (slime-sprof--strip-switch-thread)
+               (slime-sprof--strip-follow-later)))))))
+
+(defun slime-sprof--strip-mouse-slice (event window)
+  "Return the slice of time under the mouse in EVENT, or the nearest one.
+WINDOW is the timeline's; the mouse may be in another."
+  (let* ((posn (event-start event))
+         (column (car (posn-col-row posn)))
+         (other (posn-window posn)))
+    (when column
+      (when (and (windowp other) (not (eq other window)))
+        (setq column (+ column (- (window-left-column other)
+                                  (window-left-column window)))))
+      (min (max 0 (- column slime-sprof--strip-label-width))
+           (1- slime-sprof--strip-columns)))))
+
 ;;;;; Menu bar
 
 (defun slime-sprof--toggle-option (symbol)
@@ -3087,6 +4694,14 @@ fetch the profile from Lisp first."
     ["Function list" slime-sprof-function-list]
     ["Stack chart" slime-sprof-stack-chart
      :active (slime-sprof--flamegraph-available-p)]
+    ["Timeline" slime-sprof-timeline
+     :style toggle
+     :selected slime-sprof-show-timeline
+     :active (and slime-sprof--state
+                  (slime-sprof--times-known-p (slime-sprof--profile)))]
+    ["Go to timeline" slime-sprof-other-view
+     :active (and slime-sprof--state
+                  (slime-sprof--times-known-p (slime-sprof--profile)))]
     "--"
     ("Transform"
      ["Focus on function" slime-sprof-focus-function]
@@ -3099,7 +4714,9 @@ fetch the profile from Lisp first."
      ["Collapse direct recursion" slime-sprof-collapse-direct-recursion]
      ["Collapse package" slime-sprof-collapse-package])
     ["Undo last transform" slime-sprof-pop-transform
-     :active (slime-sprof--menu-transforms-p)]
+     :active (or (slime-sprof--menu-transforms-p)
+                 (and slime-sprof--state
+                      (slime-sprof--range slime-sprof--state)))]
     ["Go back to a step..." slime-sprof-pop-to-transform
      :active (slime-sprof--menu-transforms-p)]
     "--"
@@ -3204,7 +4821,9 @@ fetch the profile from Lisp first."
               :wall-times (append (slime-sprof-profile-wall-times profile) nil)
               :cpu-times (append (slime-sprof-profile-cpu-times profile) nil)
               :start-time (slime-sprof-profile-start-time profile)
-              :implementation (slime-sprof-profile-implementation profile))))))
+              :implementation (slime-sprof-profile-implementation profile)
+              :internal-packages (slime-sprof-profile-internal-packages
+                                  profile))))))
 
 (defun slime-sprof--report (state &optional limit min-percent)
   "Return a human readable report of what STATE's views show.
@@ -3341,6 +4960,11 @@ See `slime-sprof-export'."
                                 :hide-swank (slime-sprof-state-hide-swank state)
                                 :transforms (slime-sprof-state-transforms state)
                                 :filter (slime-sprof-state-filter state)
+                                :ranges
+                                (let ((preview (slime-sprof-state-preview
+                                                state))
+                                      (ranges (slime-sprof-state-ranges state)))
+                                  (if preview (cons preview ranges) ranges))
                                 :inverted (slime-sprof-state-inverted state)))))))
     (message "Exported the profile to %s" file)))
 
@@ -3379,6 +5003,7 @@ see `slime-sprof-view-source'."
             (slime-sprof-state-hide-swank state) (plist-get view :hide-swank)
             (slime-sprof-state-transforms state) (plist-get view :transforms)
             (slime-sprof-state-filter state) (plist-get view :filter)
+            (slime-sprof-state-ranges state) (plist-get view :ranges)
             (slime-sprof-state-inverted state) (plist-get view :inverted))
       (setf (slime-sprof-state-name state)
             (slime-sprof--unique-name (file-name-nondirectory file)))

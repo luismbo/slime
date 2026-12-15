@@ -3,6 +3,8 @@
 (require 'slime-tests)
 (require 'let-alist nil t)              ; Emacs 25.1
 
+(defvar slime-flamegraph--top)
+
 ;;; A small profile, as `swank-fancy-sprof:get-profile' would send it.
 ;;;
 ;;;   0 main   1 a   2 b   3 c   4 malloc (foreign)
@@ -205,25 +207,6 @@ outermost frame."
     (should (equal (car table) [0 0 8 2 1]))
     (should (equal (cdr table) [11 6 8 2 1]))))
 
-(define-slime-ert-test sprof-timeline ()
-  "The timeline keeps the order of the samples; the stack chart's tree
-merges only consecutive calls."
-  (let ((state (slime-sprof--make-state (slime-sprof-tests--profile) nil)))
-    (should (eql (slime-sprof--timeline-thread state) 0))
-    (should (equal (mapcar (lambda (s) (cons (append (car s) nil) (cdr s)))
-                           (slime-sprof--timeline state))
-                   '(((0 1 2) . 2) ((0 1 3) . 2) ((0 1 2) . 1)
-                     ((0 1 2 1 2) . 1))))
-    (should (equal (slime-sprof-tests--tree
-                    (slime-sprof--stack-chart-tree (slime-sprof--timeline state)))
-                   '(nil 6 0 (0 6 0 (1 6 0 (2 2 2) (3 2 2)
-                                       (2 2 1 (1 1 0 (2 1 1))))))))
-    (setf (slime-sprof-state-thread state) 1
-          (slime-sprof-state-timeline state) :none)
-    (should (equal (slime-sprof-tests--tree
-                    (slime-sprof--stack-chart-tree (slime-sprof--timeline state)))
-                   '(nil 5 0 (0 5 0 (2 2 2) (4 1 1) (2 2 2)))))))
-
 (define-slime-ert-test sprof-breadcrumbs ()
   "Breadcrumbs elide the middle steps to fit, and lead back to a step."
   (let ((slime-sprof--state (slime-sprof--make-state
@@ -281,10 +264,10 @@ transforms; folded stacks have one line per stack shown."
                             (slime-sprof--samples slime-sprof--state))
                            (slime-sprof-tests--stacks
                             (slime-sprof--samples old))))
-            (should (equal (slime-sprof-tests--stacks
-                            (slime-sprof--timeline slime-sprof--state))
-                           (slime-sprof-tests--stacks
-                            (slime-sprof--timeline old))))))
+            (should (equal (slime-sprof-profile-timeline
+                            (slime-sprof-state-profile slime-sprof--state))
+                           (slime-sprof-profile-timeline
+                            (slime-sprof-state-profile old))))))
       (delete-file file)
       (delete-file folded)
       (slime-sprof-tests--kill-buffers))))
@@ -511,8 +494,7 @@ the lines of shallower nodes."
 and map their frames back to the profile's functions."
   (if (not (slime-sprof--flamegraph-available-p))
       (should (< emacs-major-version 30))
-    (let ((slime-sprof--state (slime-sprof--make-state
-                               (slime-sprof-tests--profile) nil)))
+    (let ((slime-sprof--state (slime-sprof-tests--timed-state)))
       (dolist (view '(flamegraph stack-chart))
         (let ((buffer (slime-sprof-tests--graph-buffer view)))
           (unwind-protect
@@ -1037,16 +1019,16 @@ loaded profiles get buffers of their own."
                           'thread)))
             (should (equal (mapcar #'car (slime-sprof-tests--view-menu))
                            '("Call tree" "Inverted call tree" "Flame graph"
-                             "Function list" "Stack chart")))
+                             "Function list" "Stack chart" "Timeline")))
             (pcase-dolist (`(,label ,enabled ,marked)
                            (slime-sprof-tests--view-menu))
               (should (eq marked (equal label "Call tree")))
+              ;; This profile has no sample times.
               (should (eq enabled
                           (pcase label
                             ("Flame graph"
                              (slime-sprof--flamegraph-available-p))
-                            ("Stack chart"
-                             (slime-sprof--flamegraph-available-p))
+                            ((or "Stack chart" "Timeline") nil)
                             (_ t)))))
             ;; The call tree's entries show the keys that do the same.
             (cl-flet ((keys ()
@@ -1072,10 +1054,339 @@ loaded profiles get buffers of their own."
                                     (slime-sprof--header-line))))
         (slime-sprof-tests--kill-buffers)))))
 
+;;; A profile with the time of each sample, in microseconds:
+;;;
+;;;   busy   main a b at 10, 20, 30 ms, main a c at 40, 50 ms, all CPU
+;;;   idle   main b at 10, 50 ms, with 4 ms of CPU time in between
+
+(defun slime-sprof-tests--timed-state ()
+  (let ((state (slime-sprof--make-state
+                (slime-sprof--parse-profile
+                 '(:mode :cpu
+                   :interval 0.01
+                   :threads ("idle" "busy")
+                   :functions (("MAIN" "CL-USER" :lisp)
+                               ("FOO::A" "FOO" :lisp)
+                               ("FOO::B" "FOO" :lisp)
+                               ("BAR::C" "BAR" :lisp))
+                   :stacks ((0 nil) (1 0) (2 1) (3 1) (2 0))
+                   :samples ((4 0 2) (2 1 3) (3 1 2))
+                   :timeline ((4 0 2) (2 1 3) (3 1 2))
+                   :wall-times (10000 50000 10000 20000 30000 40000 50000)
+                   :cpu-times (70000 74000 10000 20000 30000 40000 50000)))
+                nil)))
+    (setf (slime-sprof-state-name state) "timed")
+    state))
+
+(define-slime-ert-test sprof-time-range ()
+  "The views show only the samples taken in the time range selected."
+  (let* ((state (slime-sprof-tests--timed-state))
+         (profile (slime-sprof-state-profile state))
+         (slime-sprof--state state))
+    (cl-flet ((stacks ()
+                (slime-sprof-tests--stacks (slime-sprof--samples state)))
+              (forget ()
+                (setf (slime-sprof-state-samples state) :none
+                      (slime-sprof-state-chart state) :none)))
+      (should (equal (slime-sprof--full-range profile) '(10000 . 50001)))
+      (should (equal (stacks) '(((0 1 2) . 3) ((0 1 3) . 2) ((0 2) . 2))))
+      ;; A sample stands for the time that led to it.
+      (slime-sprof--set-ranges '((20000 . 50000)))
+      (should (equal (stacks) '(((0 1 2) . 1) ((0 1 3) . 2) ((0 2) . 1))))
+      (should (equal (slime-sprof--chart-samples state)
+                     '(([0 1 2] 20000 30000 30000)
+                       ([0 1 3] 30000 40000 40000)
+                       ([0 1 3] 40000 50000 50000))))
+      ;; The selection takes over from the zoomed range...
+      (setf (slime-sprof-state-preview state) '(40000 . 45000))
+      (forget)
+      (should (equal (stacks) '(((0 1 3) . 1) ((0 2) . 1))))
+      ;; Between two samples there is still one, and only the thread that
+      ;; was running has it.
+      (setf (slime-sprof-state-preview state) '(22000 . 23000))
+      (forget)
+      (should (equal (stacks) '(((0 1 2) . 1))))
+      ;; ...and is undone first.
+      (should (slime-sprof--pop-range))
+      (should (equal (slime-sprof-state-ranges state) '((20000 . 50000))))
+      (should (equal (stacks) '(((0 1 2) . 1) ((0 1 3) . 2) ((0 2) . 1))))
+      (should (slime-sprof--pop-range))
+      (should-not (slime-sprof--pop-range))
+      (should (equal (stacks) '(((0 1 2) . 3) ((0 1 3) . 2) ((0 2) . 2))))
+      (should (equal (slime-sprof--range-label profile '(20000 . 50000))
+                     "10–40 ms"))
+      (should (equal (slime-sprof--format-time 1250000 50000) "1.25 s")))))
+
+(define-slime-ert-test sprof-cpu-usage ()
+  "CPU time is spread over the time between a thread's samples."
+  (let ((usage (slime-sprof--cpu-usage
+                (slime-sprof-state-profile (slime-sprof-tests--timed-state))
+                '(10000 . 50000) 4)))
+    (cl-flet ((percent (thread)
+                (mapcar (lambda (share) (round (* 100 share)))
+                        (aref usage thread))))
+      ;; The idle thread waited, and then used its 4 ms.
+      (should (equal (percent 0) '(0 0 0 40)))
+      (should (equal (percent 1) '(100 100 100 100))))))
+
+(define-slime-ert-test sprof-timeline-strip ()
+  "The strip selects threads and time ranges for the view under it."
+  (let ((state (slime-sprof-tests--timed-state))
+        (slime-sprof-show-timeline t)
+        (slime-sprof-use-flamegraph nil)
+        (file (make-temp-file "slime-sprof" nil ".sprof")))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (let* ((main (slime-sprof--show 'tree state))
+                   (strip (get-buffer (slime-sprof--buffer-name state
+                                                                'timeline))))
+              (should strip)
+              (should (get-buffer-window strip))
+              (should (eq (current-buffer) main))
+              ;; It toggles.
+              (let ((height (window-total-height)))
+                (slime-sprof-timeline)
+                (should-not (buffer-live-p strip))
+                ;; The view gets the space back.
+                (should (> (window-total-height) height)))
+              (slime-sprof-timeline)
+              (setq strip (window-buffer))
+              (set-buffer strip)
+              (should (eq slime-sprof--view 'timeline))
+              ;; The thread with the most samples comes first.
+              (goto-char (point-min))
+              (forward-line 1)
+              (should (looking-at-p "busy +▇+$"))
+              (forward-line 1)
+              (should (looking-at-p "idle +[▁-▇]+$"))
+              (goto-char (point-min))
+              (slime-sprof--strip-post-command)
+              (should (equal (line-number-at-pos) 2))
+              (should (equal (slime-sprof--strip-slice-at-point) 0))
+              ;; Select a thread, and then all of them again.
+              (slime-sprof-timeline-select-thread)
+              (should (eql (slime-sprof-state-thread state) 1))
+              (slime-sprof-timeline-select-thread)
+              (should-not (slime-sprof-state-thread state))
+              ;; Select the first half with the keyboard.
+              (slime-sprof-timeline-mark)
+              (forward-char (1- (/ slime-sprof--strip-columns 2)))
+              (slime-sprof--strip-post-command)
+              (should (slime-sprof-state-preview state))
+              (should (= (length slime-sprof--strip-overlays) 2))
+              (slime-sprof--strip-update-views strip)
+              (should (= (slime-sprof--samples-total
+                          (slime-sprof--samples state))
+                         2))
+              (slime-sprof-timeline-zoom)
+              (should-not (slime-sprof-state-preview state))
+              (should (= (length (slime-sprof-state-ranges state)) 1))
+              (with-current-buffer main
+                (should (= (slime-sprof-node-total slime-sprof--root) 2))
+                (should (string-match-p "all threads · only 0[.0]*–[0-9.]+ ms"
+                                        (slime-sprof--header-line)))
+                ;; The range is exported and loaded.
+                (slime-sprof-export file))
+              (should (equal
+                       (slime-sprof-state-ranges state)
+                       (plist-get (plist-get (with-temp-buffer
+                                               (insert-file-contents file)
+                                               (read (current-buffer)))
+                                             :view)
+                                  :ranges)))
+              ;; With no transforms left, Backspace undoes the range.
+              (with-current-buffer main
+                (slime-sprof-pop-transform)
+                (should-not (slime-sprof-state-ranges state)))
+              ;; The strip spans the windows of callers and callees too.
+              (slime-sprof--strip-select-view)
+              (slime-sprof--show-callers-callees 1)
+              (let ((edges (window-edges (get-buffer-window strip))))
+                (should (= (nth 0 edges) 0))
+                (should (= (nth 2 edges) (frame-width))))
+              ;; It goes away with the views.
+              (slime-sprof--show 'tree state)
+              (switch-to-buffer "*scratch*")
+              (slime-sprof--strip-check strip)
+              (should-not (buffer-live-p strip))))
+        (delete-file file)
+        (slime-sprof-tests--kill-buffers)))))
+
+(define-slime-ert-test sprof-timeline-spot ()
+  "The views go to what was running at the timeline's point."
+  (let* ((state (slime-sprof-tests--timed-state))
+         (profile (slime-sprof-state-profile state))
+         (slime-sprof-show-timeline t)
+         (slime-sprof-use-flamegraph nil))
+    (should (equal (nth 1 (slime-sprof--sample-at profile 1 '(28000 . 29000)))
+                   30000))
+    (should-not (slime-sprof--sample-at profile 1 '(90000 . 91000)))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (let* ((main (slime-sprof--show 'tree state))
+                   (strip (get-buffer (slime-sprof--buffer-name state
+                                                                'timeline))))
+              (cl-flet ((spot (line slice)
+                          (with-current-buffer strip
+                            (goto-char (point-min))
+                            (forward-line line)
+                            (move-to-column (+ slime-sprof--strip-label-width
+                                               slice))
+                            (slime-sprof--strip-follow strip)
+                            slime-sprof--strip-spot-label))
+                        (key ()
+                          (with-current-buffer main
+                            (slime-sprof--tree-key-at-point))))
+                (should (equal (spot 1 0) "FOO::B"))
+                (should (equal (key) '(2 1 0)))
+                (let ((end (1- (buffer-local-value 'slime-sprof--strip-columns
+                                                   strip))))
+                  (should (equal (spot 1 end) "BAR::C"))
+                  (should (equal (key) '(3 1 0)))
+                  (should (equal (spot 2 end) "FOO::B"))
+                  (should (equal (key) '(2 0)))
+                  ;; Nothing was filtered.
+                  (should (= (slime-sprof--samples-total
+                              (slime-sprof--samples state))
+                             7))
+                  ;; If one thread is shown, moving does not change it,
+                  ;; but clicking does.
+                  (with-current-buffer main (slime-sprof--set-thread 1))
+                  (should (equal (spot 2 end) "FOO::B (idle is not shown)"))
+                  (should (eql (slime-sprof-state-thread state) 1))
+                  (with-current-buffer strip
+                    (should (string-match-p "busy.*\\[all threads\\]"
+                                            (slime-sprof--strip-header-line)))
+                    (slime-sprof--strip-switch-thread))
+                  (should (eql (slime-sprof-state-thread state) 0))
+                  (with-current-buffer main (slime-sprof--set-thread nil))
+                  ;; The function table goes to the function.
+                  (with-current-buffer main (slime-sprof--show 'table state))
+                  (spot 1 end)
+                  (with-current-buffer main
+                    (should (eql (slime-sprof--function-at-point) 3)))
+                  ;; The stack may be filtered out.
+                  (with-current-buffer main (slime-sprof-filter "FOO::B"))
+                  (should (equal (spot 1 end)
+                                 "not among the samples shown"))))))
+        (slime-sprof-tests--kill-buffers)))))
+
+(defun slime-sprof-tests--chart (node)
+  "Return NODE of a stack chart as (FUNCTION START END CHILDREN...)."
+  (append (list (slime-sprof-node-func node)
+                (slime-sprof-node-start node)
+                (slime-sprof-node-end node))
+          (mapcar #'slime-sprof-tests--chart
+                  (slime-sprof-node-children node))))
+
+(defun slime-sprof-tests--chart-state (mode wall-times cpu-times)
+  "Return the state of a profile of one thread, sampled at WALL-TIMES.
+Its stacks are m a b, m, m a, m a b, m b, m, m a."
+  (slime-sprof--make-state
+   (slime-sprof--parse-profile
+    (list :mode mode :interval 1e-5 :threads '("t")
+          :functions '(("M" nil :lisp) ("A" nil :lisp) ("B" nil :lisp))
+          ;; m, m a, m a b, m b
+          :stacks '((0 nil) (1 0) (2 1) (2 0))
+          :samples '((0 0 2) (1 0 2) (2 0 2) (3 0 1))
+          :timeline '((2 0 1) (0 0 1) (1 0 1) (2 0 1) (3 0 1) (0 0 1)
+                      (1 0 1))
+          :wall-times wall-times
+          :cpu-times cpu-times))
+   nil))
+
+(define-slime-ert-test sprof-stack-chart ()
+  "Calls are placed by time, with gaps where there are no samples."
+  (cl-flet ((chart (state)
+              (slime-sprof-tests--chart
+               (car (slime-sprof--stack-chart-tree
+                     (slime-sprof--chart-samples state)
+                     (slime-sprof--chart-range state))))))
+    ;; No time is lost, and m's own time is where it was: the first
+    ;; sample's time is before the range.
+    (should (equal (chart (slime-sprof-tests--chart-state
+                           :cpu '(10 20 30 40 50 60 70)
+                           '(10 20 30 40 50 60 70)))
+                   '(nil 10 71
+                         (0 10 70
+                            (nil 10 20)
+                            (1 20 40 (nil 20 30) (2 30 40))
+                            (2 40 50)
+                            (nil 50 60)
+                            (1 60 70))
+                         (nil 70 71))))
+    ;; After a wait of 90, with 12 of CPU time, calls are split.
+    (let ((waited '(10 20 30 120 130 140 150)))
+      (should (equal (chart (slime-sprof-tests--chart-state
+                             :cpu waited '(10 20 30 42 52 62 72)))
+                     '(nil 10 151
+                           (0 10 30 (nil 10 20) (1 20 30))
+                           (nil 30 108)
+                           (0 108 150
+                              (1 108 120 (2 108 120))
+                              (2 120 130)
+                              (nil 130 140)
+                              (1 140 150))
+                           (nil 150 151))))
+      ;; It was running, but could not be sampled: no gap.
+      (should (equal (nth 3 (chart (slime-sprof-tests--chart-state
+                                    :cpu waited '(10 20 30 120 130 140 150))))
+                     '(0 10 150
+                         (nil 10 20)
+                         (1 20 120 (nil 20 30) (2 30 120))
+                         (2 120 130)
+                         (nil 130 140)
+                         (1 140 150)))))
+    ;; When sampling by wall-clock time, waits have samples.
+    (should (equal (length (chart (slime-sprof-tests--chart-state
+                                   :time '(10 20 30 120 130 140 150)
+                                   '(10 20 30 42 52 62 72))))
+                   5))
+    ;; A range cuts calls, and samples filtered out leave gaps.
+    (let ((state (slime-sprof-tests--chart-state
+                  :time '(10 20 30 40 50 60 70) '(0 0 0 0 0 0 0))))
+      (setf (slime-sprof-state-ranges state) '((25 . 55))
+            (slime-sprof-state-filter state) "B")
+      (should (equal (chart state)
+                     '(nil 25 55
+                           (nil 25 30)
+                           (0 30 50 (1 30 40 (2 30 40)) (2 40 50))
+                           (nil 50 55))))
+      (setf (slime-sprof-state-filter state) "no such function"
+            (slime-sprof-state-chart state) :none)
+      (should (equal (chart state) '(nil 25 55 (nil 25 55)))))))
+
+(define-slime-ert-test sprof-sample-at ()
+  "A time belongs to the sample that the stack chart draws there."
+  (let* ((state (slime-sprof-tests--chart-state
+                 :cpu '(10 20 30 120 130 140 150) '(10 20 30 42 52 62 72)))
+         (profile (slime-sprof-state-profile state)))
+    (cl-flet ((at (start end)
+                (nth 1 (slime-sprof--sample-at profile 0 (cons start end)))))
+      ;; Not the nearest, which is the one at 20.
+      (should (eql (at 21 23) 30))
+      (should (eql (at 27 29) 30))
+      ;; It was idle from 30 to 108.
+      (should-not (at 31 33))
+      (should-not (at 60 70))
+      (should (eql (at 110 112) 120))
+      ;; The middle was idle, but not all of it.
+      (should (eql (at 26 40) 30))
+      ;; Every time that the chart shows belongs to the sample drawn.
+      (dolist (sample (slime-sprof--chart-samples state))
+        (pcase-let ((`(,_ ,start ,end ,time) sample))
+          (cl-loop for x from start below end
+                   do (should (eql (at x (1+ x)) time))))))))
+
 (define-slime-ert-test sprof-thread-menu-mark ()
   "The thread menu marks the thread that the view shows."
   (skip-unless (slime-sprof--flamegraph-available-p))
-  (let ((state (slime-sprof--make-state (slime-sprof-tests--profile) nil)))
+  (let ((state (slime-sprof-tests--timed-state))
+        (slime-sprof-show-timeline nil))
     (cl-flet ((marked ()
                 (cl-loop for (_label . thread) in (slime-sprof--thread-choices)
                          for item in (cdr (slime-sprof--thread-menu))
@@ -1089,11 +1400,262 @@ loaded profiles get buffers of their own."
               (with-current-buffer (slime-sprof--show 'flamegraph state)
                 (should (equal (marked) '(nil))))
               (let ((other (if (eql busiest 0) 1 0)))
-                (setf (slime-sprof-state-thread state) other
-                      (slime-sprof-state-timeline state) :none)
+                (setf (slime-sprof-state-thread state) other)
                 (with-current-buffer (slime-sprof--show 'stack-chart state)
                   (should (equal (marked) (list other))))))
           (slime-sprof-tests--kill-buffers))))))
+
+(define-slime-ert-test sprof-timeline-clear ()
+  "The timeline's spot follows point, but not scrolling, and is cleared."
+  (let ((state (slime-sprof-tests--timed-state))
+        (slime-sprof-show-timeline t)
+        (slime-sprof-use-flamegraph nil))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (slime-sprof--show 'tree state)
+            (with-current-buffer (slime-sprof--buffer-name state 'timeline)
+              (cl-flet ((move (command line)
+                          (goto-char (point-min))
+                          (forward-line line)
+                          (move-to-column slime-sprof--strip-label-width)
+                          (let ((this-command command))
+                            (slime-sprof--strip-post-command))
+                          (when slime-sprof--strip-follow-timer
+                            (slime-sprof--strip-follow (current-buffer))))
+                        (header () (slime-sprof--strip-header-line)))
+                (move nil 1)
+                (should-not slime-sprof--strip-spot)
+                (should-not (string-match-p "clear" (header)))
+                (move 'next-line 2)
+                (should (eql (car slime-sprof--strip-spot) 0))
+                (should (overlay-buffer slime-sprof--strip-spot-overlay))
+                (should (string-match-p "\\[clear\\] [0-9]+%% CPU, " (header)))
+                (move 'mwheel-scroll 1)
+                (should (eql (car slime-sprof--strip-spot) 0))
+                (condition-case nil (slime-sprof-timeline-cancel) (quit nil))
+                (should-not slime-sprof--strip-spot)
+                (should-not slime-sprof--strip-spot-overlay)
+                ;; Selecting a range clears it too.
+                (move 'next-line 2)
+                (slime-sprof--set-preview
+                 (slime-sprof--strip-slices-range 0 3))
+                (should-not slime-sprof--strip-spot)
+                (should (string-match-p "selected .*%% CPU" (header)))
+                ;; `l' goes back to the previous range.
+                (slime-sprof-timeline-zoom)
+                (should (slime-sprof-state-ranges state))
+                (call-interactively
+                 (lookup-key slime-sprof-timeline-mode-map "l"))
+                (should-not (slime-sprof-state-ranges state)))))
+        (slime-sprof-tests--kill-buffers)))))
+
+(define-slime-ert-test sprof-thread-lifetime ()
+  "The timeline tells idle threads from those that did not exist."
+  (cl-flet ((row (mode)
+              ;; Both threads are idle, and the second one exits early.
+              (let ((state (slime-sprof--make-state
+                            (slime-sprof--parse-profile
+                             (list :mode mode :interval 0.01
+                                   :threads '("all" "early")
+                                   :functions '(("F" "FOO" :lisp))
+                                   :stacks '((0 nil))
+                                   :samples '((0 0 100) (0 1 30))
+                                   :timeline '((0 0 100) (0 1 30))
+                                   :wall-times
+                                   (append
+                                    (number-sequence 10000 1000000 10000)
+                                    (number-sequence 10000 300000 10000))
+                                   :cpu-times (make-list 130 0)))
+                            nil)))
+                (with-temp-buffer
+                  (slime-sprof-timeline-mode)
+                  (setq slime-sprof--state state
+                        slime-sprof--view 'timeline)
+                  (slime-sprof--strip-refresh)
+                  (mapcar
+                   (lambda (thread)
+                     (let ((start (+ (text-property-any
+                                      (point-min) (point-max)
+                                      'slime-sprof-thread thread)
+                                     slime-sprof--strip-label-width)))
+                       (cl-loop for i below slime-sprof--strip-columns
+                                count (eq (get-text-property (+ start i) 'face)
+                                          'slime-sprof-timeline-absent))))
+                   '(0 1))))))
+    (cl-destructuring-bind (all early) (row :time)
+      (should (= all 0))
+      ;; The last 70% of about 70 columns.
+      (should (< 45 early 55)))
+    ;; CPU time says nothing of idle threads.
+    (should (equal (row :cpu) '(0 0)))))
+
+(define-slime-ert-test sprof-timeline-other-view ()
+  "`o' goes to the timeline, showing it, and back."
+  (let ((state (slime-sprof-tests--timed-state))
+        (slime-sprof-show-timeline nil)
+        (slime-sprof-use-flamegraph nil))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (slime-sprof--show 'table state)
+            (dotimes (_ 2)
+              (call-interactively (key-binding "o"))
+              (should (eq (buffer-local-value 'slime-sprof--view
+                                              (window-buffer))
+                          'timeline))
+              (set-buffer (window-buffer))
+              (call-interactively (key-binding "o"))
+              (set-buffer (window-buffer))
+              (should (eq slime-sprof--view 'table))))
+        (slime-sprof-tests--kill-buffers)))))
+
+(define-slime-ert-test sprof-timeline-chart-thread ()
+  "The timeline marks the single thread that the stack chart shows."
+  (skip-unless (slime-sprof--flamegraph-available-p))
+  (let ((state (slime-sprof-tests--timed-state))
+        (slime-sprof-show-timeline t)
+        (slime-sprof-use-flamegraph nil))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (slime-sprof--show 'tree state)
+            (let ((strip (get-buffer (slime-sprof--buffer-name state
+                                                               'timeline))))
+              (cl-flet ((marked ()
+                          (with-current-buffer strip
+                            (save-excursion
+                              (goto-char (point-min))
+                              (cl-loop while (and (= (forward-line 1) 0)
+                                                  (not (eobp)))
+                                       when (eq (get-text-property (point)
+                                                                   'face)
+                                                'bold)
+                                       collect (get-text-property
+                                                (point)
+                                                'slime-sprof-thread)))))
+                        (select (line)
+                          (with-current-buffer strip
+                            (goto-char (point-min))
+                            (forward-line line)
+                            (slime-sprof-timeline-select-thread))))
+                (should-not (marked))
+                ;; The busiest thread, without selecting it elsewhere.
+                (slime-sprof--show 'stack-chart state)
+                (should (equal (marked) '(1)))
+                (select 1)
+                (should (equal (marked) '(1)))
+                (should-not (slime-sprof-state-thread state))
+                (slime-sprof--show 'tree state)
+                (should-not (marked))
+                ;; Another one; the chart cannot go back to all of them.
+                (slime-sprof--show 'stack-chart state)
+                (select 2)
+                (should (equal (marked) '(0)))
+                (select 2)
+                (should (equal (marked) '(0)))
+                (slime-sprof--show 'tree state)
+                (should (equal (marked) '(0)))
+                (select 2)
+                (should-not (marked)))))
+        (slime-sprof-tests--kill-buffers)))))
+
+(define-slime-ert-test sprof-chart-view ()
+  "The chart has the timeline's width, and finds the calls of a sample."
+  (skip-unless (slime-sprof--flamegraph-available-p))
+  (let ((state (slime-sprof-tests--chart-state
+                :cpu '(10000 20000 30000 120000 130000 140000 150000)
+                '(10000 20000 30000 40000 50000 60000 70000)))
+        (slime-sprof-show-timeline t))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (with-current-buffer (slime-sprof--show 'stack-chart state)
+              (let* ((strip (get-buffer (slime-sprof--buffer-name
+                                         state 'timeline)))
+                     (margin (buffer-local-value 'slime-sprof--strip-label-width
+                                                 strip))
+                     (calls (profiler-calltree-children
+                             slime-flamegraph--top)))
+                (should (string-match-p "· 140 ms · " header-line-format))
+                (should (string-match-p "gaps: no samples" header-line-format))
+                (should (equal slime-sprof--chart-layout
+                               (cons margin
+                                     (buffer-local-value
+                                      'slime-sprof--strip-columns strip))))
+                (should (eql (car (window-margins)) margin))
+                (should (equal (mapcar #'profiler-calltree-entry calls)
+                               '("M" nil "M" nil)))
+                (cl-flet ((names (time)
+                            (mapcar #'profiler-calltree-entry
+                                    (slime-sprof--chart-nodes time))))
+                  (should (equal (names 20000) '("M")))
+                  (should (equal (names 120000) '("M" "A" "B")))
+                  (should (eq (car (slime-sprof--chart-nodes 120000))
+                              (nth 2 calls)))
+                  (should (equal (names 150000) '("M" "A"))))
+                ;; Gaps are not frames.
+                (goto-char (point-min))
+                (should (equal (slime-sprof--function-at-point) 0))
+                ;; Without the timeline, it takes the whole window.
+                (slime-sprof--strip-delete state)
+                (should-not slime-sprof--chart-layout)
+                (should-not (car (window-margins)))
+                (setq slime-sprof-show-timeline t)
+                (slime-sprof--show 'stack-chart state)
+                (should (car (window-margins)))
+                (slime-sprof--show 'flamegraph state)
+                (should-not (car (window-margins)))
+                (should (string-match-p "· 7 samples · " header-line-format)))))
+        (slime-sprof-tests--kill-buffers)))))
+
+(define-slime-ert-test sprof-graph-resize ()
+  "Graphs follow the width of their window, keeping zoom and point."
+  (skip-unless (slime-sprof--flamegraph-available-p))
+  (let ((state (slime-sprof-tests--timed-state))
+        (slime-sprof-show-timeline nil))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (dolist (view '(flamegraph stack-chart))
+              (with-current-buffer (slime-sprof--show view state)
+                (let ((window (get-buffer-window)))
+                  (select-window window)
+                  (delete-other-windows)
+                  (slime-sprof--graph-resized window)
+                  (let* ((main (car (profiler-calltree-children
+                                     slime-flamegraph--top)))
+                         (node (car (profiler-calltree-children main)))
+                         (text (buffer-string)))
+                    (slime-flamegraph--goto-root main)
+                    (slime-sprof--graph-show-node (list main node))
+                    (goto-char (cl-find node slime-flamegraph--frame-positions
+                                        :key (lambda (pos)
+                                               (goto-char pos)
+                                               (slime-flamegraph-node-at-point))))
+                    (split-window-right)
+                    (slime-sprof--graph-resized window)
+                    (should (eql slime-sprof--graph-width
+                                 (window-body-width window t)))
+                    (should (eq slime-flamegraph--root main))
+                    (should (eq (slime-flamegraph-node-at-point) node))
+                    (should (= (window-point window) (point)))
+                    (should (cl-some #'overlay-buffer
+                                     slime-sprof--spot-overlays))
+                    ;; Nothing happens if the width is the same.
+                    (let ((tick (buffer-chars-modified-tick)))
+                      (slime-sprof--graph-resized window)
+                      (should (= tick (buffer-chars-modified-tick))))
+                    (slime-flamegraph--goto-root nil)
+                    (delete-other-windows)
+                    (slime-sprof--graph-resized window)
+                    (should (equal (buffer-string) text)))))))
+        (slime-sprof-tests--kill-buffers)))))
 
 (define-slime-ert-test sprof-function-list ()
   "The function list shows callers and callees only when asked to."
@@ -1122,7 +1684,8 @@ loaded profiles get buffers of their own."
 
 (define-slime-ert-test sprof-quit ()
   "Quitting a view also removes the windows that came with it."
-  (let ((state (slime-sprof--make-state (slime-sprof-tests--profile) nil))
+  (let ((state (slime-sprof-tests--timed-state))
+        (slime-sprof-show-timeline nil)
         (slime-sprof-use-flamegraph nil))
     (save-window-excursion
       (unwind-protect
@@ -1149,7 +1712,15 @@ loaded profiles get buffers of their own."
               (should (equal (slime-sprof--buffers state) (list main)))
               (should-not (get-buffer "*Help*"))
               (should-not (get-buffer-window main))
-              (should (one-window-p))))
+              (should (one-window-p))
+              ;; The timeline too.
+              (setq slime-sprof-show-timeline t)
+              (slime-sprof--show 'tree state)
+              (select-window (get-buffer-window main))
+              (should (= (length (slime-sprof--buffers state)) 2))
+              (slime-sprof-quit)
+              (should (equal (slime-sprof--buffers state) (list main)))
+              (should-not (get-buffer-window main))))
         (slime-sprof-tests--kill-buffers)))))
 
 (define-slime-ert-test sprof-slime-menu ()
