@@ -164,6 +164,13 @@ It needs a profile whose samples' times were recorded: see
   :type 'boolean
   :group 'slime-sprof)
 
+(defcustom slime-sprof-full-frame nil
+  "Whether a profile takes up the whole frame when it is opened.
+\\<slime-sprof-view-common-map>\\[slime-sprof-toggle-full-frame] in a view turns this on or off for that profile.
+\\[slime-sprof-quit] brings the other windows back."
+  :type 'boolean
+  :group 'slime-sprof)
+
 (defcustom slime-sprof-timeline-max-threads 6
   "The most threads that the timeline shows at once.
 It scrolls if there are more."
@@ -1140,7 +1147,8 @@ removing the buffers of callers and callees; from elsewhere, pop to
 the main buffer."
   (let* ((buffer (slime-sprof--state-buffer state))
          (here (and slime-sprof--view (eq slime-sprof--state state)))
-         (window (get-buffer-window buffer)))
+         (window (get-buffer-window buffer))
+         (layout (slime-sprof--window-layout state)))
     (dolist (part '(callers callees))
       (let ((side (get-buffer (slime-sprof--buffer-name state part))))
         (when side
@@ -1151,7 +1159,10 @@ the main buffer."
           (slime-sprof--kill-side side))))
     (if here
         (switch-to-buffer buffer)
-      (pop-to-buffer buffer))
+      (pop-to-buffer buffer)
+      (when (and slime-sprof-full-frame
+                 (not (slime-sprof--full-frame-p state)))
+        (slime-sprof--fill-frame state layout)))
     (with-current-buffer buffer
       (slime-sprof--set-view view)
       (slime-sprof--refresh))
@@ -1225,7 +1236,10 @@ The current one is marked."
                     :selected (and (get-buffer-window
                                     (slime-sprof--buffer-name state 'timeline))
                                    t)
-                    :active (and timed t))))))
+                    :active (and timed t))
+            (vector "Full frame" 'slime-sprof-toggle-full-frame
+                    :style 'toggle
+                    :selected (and (slime-sprof--full-frame-p state) t))))))
 
 (defun slime-sprof--show-tree (inverted)
   "Show the call tree, INVERTED or not."
@@ -1807,22 +1821,148 @@ function list."
           view)
         state)))))
 
+;;; A profile can take up the whole frame, and give it back.
+
+(defvar slime-sprof--window-layouts (make-hash-table :test 'eq :weakness 'key)
+  "The window layouts from before a profile filled a frame, by frame.
+They are (BUFFER CONFIGURATION . SIDE-WINDOWS), with the profile's main
+buffer and the rest from `slime-sprof--window-layout'.")
+
+(defun slime-sprof--side-windows (state)
+  "Return the windows beside STATE's main one in the selected frame.
+They are those of the timeline, the callers and the callees."
+  (delq nil (mapcar (lambda (part)
+                      (get-buffer-window (slime-sprof--buffer-name state part)))
+                    '(timeline callers callees))))
+
+(defun slime-sprof--window-layout (state)
+  "Return the selected frame's windows, for `slime-sprof--restore-layout'.
+The result is (FRAME CONFIGURATION . SIDE-WINDOWS), with STATE's side
+windows, whose buffers may be gone by the time it is restored."
+  (cons (selected-frame)
+        (cons (current-window-configuration)
+              (slime-sprof--side-windows state))))
+
+(defun slime-sprof--help-buffer (state)
+  "Return the help buffer if it describes a function of STATE's profile.
+It may be of the profile fetched before it from the same Lisp."
+  (let* ((help (get-buffer "*Help*"))
+         (other (and help (buffer-local-value 'slime-sprof--state help))))
+    (and other
+         (equal (slime-sprof-state-name other) (slime-sprof-state-name state))
+         help)))
+
+(defun slime-sprof--other-windows (state)
+  "Return the selected frame's windows that aren't of STATE's profile.
+Leave out those that \\[delete-other-windows] would keep too."
+  (let* ((buffer (get-buffer (slime-sprof--buffer-name state)))
+         (help (slime-sprof--help-buffer state))
+         (main (if (eq (window-buffer) buffer)
+                   (selected-window)
+                 (get-buffer-window buffer)))
+         (ours (cons main (slime-sprof--side-windows state))))
+    (when help
+      (push (get-buffer-window help) ours))
+    (cl-remove-if (lambda (window)
+                    (or (memq window ours)
+                        (window-parameter window 'no-delete-other-windows)))
+                  (window-list nil 'no-minibuffer))))
+
+(defun slime-sprof--full-frame-p (state)
+  "Return true if STATE's profile was made to fill the selected frame.
+It is not if other windows were opened since."
+  (let ((buffer (get-buffer (slime-sprof--buffer-name state))))
+    (and buffer
+         (eq buffer (car (gethash (selected-frame)
+                                  slime-sprof--window-layouts)))
+         (get-buffer-window buffer)
+         (null (slime-sprof--other-windows state)))))
+
+(defun slime-sprof--fill-frame (state layout)
+  "Delete the selected frame's windows that aren't of STATE's profile.
+Keep LAYOUT, a `slime-sprof--window-layout', to go back to."
+  (puthash (selected-frame)
+           ;; The profile may have been shown in another frame.
+           (cons (get-buffer (slime-sprof--buffer-name state))
+                 (cdr (if (eq (car layout) (selected-frame))
+                          layout
+                        (slime-sprof--window-layout state))))
+           slime-sprof--window-layouts)
+  (dolist (window (slime-sprof--other-windows state))
+    (ignore-errors (delete-window window))))
+
+(defun slime-sprof--restore-layout ()
+  "Bring back the windows from before a profile filled the selected frame.
+Leave out the profile's side windows, as they may have changed."
+  (let ((layout (cdr (gethash (selected-frame) slime-sprof--window-layouts))))
+    (remhash (selected-frame) slime-sprof--window-layouts)
+    (when layout
+      (set-window-configuration (car layout))
+      (dolist (window (cdr layout))
+        (when (window-live-p window)
+          (set-window-dedicated-p window nil)
+          (ignore-errors (delete-window window)))))))
+
+(defun slime-sprof-toggle-full-frame ()
+  "Make the profile take up the whole frame, or bring the other windows back.
+The timeline and a function's callers and callees stay.  See
+`slime-sprof-full-frame' to always open profiles that way."
+  (interactive)
+  (let* ((state (slime-sprof--state))
+         (buffer (get-buffer (slime-sprof--buffer-name state)))
+         (window (get-buffer-window buffer))
+         (full (slime-sprof--full-frame-p state)))
+    (unless window
+      (user-error "The profile's view is not shown"))
+    (if (not (or full (slime-sprof--other-windows state)))
+        (message "The profile already takes up the whole frame")
+      (let ((point (window-point window))
+            (layout (slime-sprof--window-layout state))
+            (selected (and (get-buffer (slime-sprof--buffer-name state
+                                                                 'callers))
+                           (slime-sprof-state-selected state))))
+        (if full
+            (progn
+              (slime-sprof--restore-layout)
+              ;; It wasn't shown there if it opened in the whole frame.
+              (pop-to-buffer buffer))
+          (select-window window)
+          ;; Lay them out again, to share the new space evenly.
+          (dolist (part '(callers callees))
+            (let ((side (get-buffer-window
+                         (slime-sprof--buffer-name state part))))
+              (when side (delete-window side))))
+          (slime-sprof--fill-frame state layout))
+        (if selected
+            (slime-sprof--show-callers-callees selected)
+          (slime-sprof--strip-show state))
+        (with-current-buffer buffer
+          (goto-char point)
+          (set-window-point (get-buffer-window buffer) point))
+        (unless full
+          (message "%s" (substitute-command-keys "\
+\\<slime-sprof-view-common-map>\\[slime-sprof-toggle-full-frame] \
+brings the other windows back")))))))
+
 (defun slime-sprof-quit (&optional kill)
   "Quit the profile view, and the windows that came with it.
 Those are its timeline, a function's callers and callees, and the last
 function description; their buffers are killed.  With prefix argument
-KILL, kill the view's buffer too.
+KILL, kill the view's buffer too.  If the profile took up the whole
+frame, bring back the windows from before.
 
 From the callers or callees, quit just those, for the function list."
   (interactive "P")
-  (let ((state (slime-sprof--state))
-        (help (get-buffer "*Help*")))
+  (let* ((state (slime-sprof--state))
+         (help (slime-sprof--help-buffer state))
+         (buffer (current-buffer))
+         (full (slime-sprof--full-frame-p state)))
     (if (memq slime-sprof--view '(callers callees))
         (progn
           (setf (slime-sprof-state-selected state) nil)
           (slime-sprof--show 'table state))
       ;; First, as it may have taken the window of the callers or callees.
-      (when (and help (eq (buffer-local-value 'slime-sprof--state help) state))
+      (when help
         (dolist (window (get-buffer-window-list help nil t))
           (quit-window nil window))
         (kill-buffer help))
@@ -1833,7 +1973,16 @@ From the callers or callees, quit just those, for the function list."
         (setf (slime-sprof-state-selected state) nil)
         (slime-sprof--refresh))
       (slime-sprof--strip-delete state)
-      (quit-window kill))))
+      (if (not full)
+          (progn
+            ;; Other windows were opened since, if it ever was.
+            (remhash (selected-frame) slime-sprof--window-layouts)
+            (quit-window kill))
+        (slime-sprof--restore-layout)
+        (let ((window (get-buffer-window buffer)))
+          (cond (window (quit-window kill window))
+                (kill (kill-buffer buffer))
+                (t (bury-buffer buffer))))))))
 
 (defun slime-sprof-copy-function-name ()
   "Copy the name of the function at point to the kill ring."
@@ -2005,7 +2154,8 @@ and no Lisp to ask")))))
             ("3" "function list" slime-sprof-function-list)
             ("4" "stack chart" slime-sprof-stack-chart)
             ("5" "timeline on or off" slime-sprof-timeline)
-            ("o" "go to timeline or back" slime-sprof-other-view)]
+            ("o" "go to timeline or back" slime-sprof-other-view)
+            ("z" "full frame on or off" slime-sprof-toggle-full-frame)]
            ["Stacks shown"
             ("/" "filter..." slime-sprof-filter)
             ("s" "search..." slime-sprof-search)
@@ -2109,6 +2259,7 @@ Use a transient menu if available, otherwise read one key of
     (define-key map "4" 'slime-sprof-stack-chart)
     (define-key map "5" 'slime-sprof-timeline)
     (define-key map "o" 'slime-sprof-other-view)
+    (define-key map "z" 'slime-sprof-toggle-full-frame)
     (define-key map "|" 'slime-sprof-toggle-callers-callees-graphs)
     (define-key map "E" 'slime-sprof-export)
     (define-key map "P" 'slime-sprof-firefox-profiler)
@@ -3684,7 +3835,7 @@ It is 1.0 for a whole CPU.  If THREAD is nil, add up every thread's."
     (define-key map "5" 'slime-sprof-timeline)
     (define-key map "o" 'slime-sprof-other-view)
     (define-key map "q" 'slime-sprof-timeline)
-    (dolist (key '("1" "2" "3" "4" "|" "E" "L" "P" "G" "B" "?"))
+    (dolist (key '("1" "2" "3" "4" "z" "|" "E" "L" "P" "G" "B" "?"))
       (define-key map key 'slime-sprof-timeline-run-in-view))
     map)
   "Keymap of `slime-sprof-timeline-mode'.")
@@ -4702,6 +4853,10 @@ WINDOW is the timeline's; the mouse may be in another."
     ["Go to timeline" slime-sprof-other-view
      :active (and slime-sprof--state
                   (slime-sprof--times-known-p (slime-sprof--profile)))]
+    ["Full frame" slime-sprof-toggle-full-frame
+     :style toggle
+     :selected (and slime-sprof--state
+                    (slime-sprof--full-frame-p slime-sprof--state))]
     "--"
     ("Transform"
      ["Focus on function" slime-sprof-focus-function]

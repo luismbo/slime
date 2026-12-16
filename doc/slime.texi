@@ -3231,6 +3231,9 @@ Switch to the call tree, flame graph, function list or stack chart view.
 Show or hide the timeline.
 @kbditem{o, slime-sprof-other-view}
 Go to the timeline, showing it if needed, or from there back to the view.
+@kbditem{z, slime-sprof-toggle-full-frame}
+Make the profile take up the whole frame, keeping its timeline, callers
+and callees, or bring the other windows back.
 @kbditem{|, slime-sprof-toggle-callers-callees-graphs}
 Show a function's callers and callees as flame graphs or as call
 trees.
@@ -3364,7 +3367,8 @@ none was selected, and the timeline then marks that one.
 
 @kbd{q} quits the view, along with its timeline, callers and callees and
 function description; in the callers and callees, it goes back to the
-function list.
+function list.  If the profile takes up the whole frame, the windows
+from before come back, unless others were opened since.
 
 SLIME's @samp{Profiling} menu opens the call tree, as @samp{Explore
 Profile}, and loads saved profiles.  The
@@ -3376,6 +3380,9 @@ views also have a @samp{Profile} menu in the menu bar, whose
 Show the timeline above the other views (off by default).  It shows up to
 @code{slime-sprof-timeline-max-threads} threads at once, and scrolls if
 there are more.
+@item slime-sprof-full-frame
+Make profiles take up the whole frame when they are opened (off by
+default), as @kbd{z} does.
 @item slime-sprof-flame-graph-orientation
 @code{top-down} (the default) or @code{bottom-up}.
 @item slime-sprof-downcase-names

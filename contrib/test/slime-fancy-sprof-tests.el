@@ -1019,7 +1019,8 @@ loaded profiles get buffers of their own."
                           'thread)))
             (should (equal (mapcar #'car (slime-sprof-tests--view-menu))
                            '("Call tree" "Inverted call tree" "Flame graph"
-                             "Function list" "Stack chart" "Timeline")))
+                             "Function list" "Stack chart" "Timeline"
+                             "Full frame")))
             (pcase-dolist (`(,label ,enabled ,marked)
                            (slime-sprof-tests--view-menu))
               (should (eq marked (equal label "Call tree")))
@@ -1511,6 +1512,96 @@ Its stacks are m a b, m, m a, m a b, m b, m, m a."
               (set-buffer (window-buffer))
               (should (eq slime-sprof--view 'table))))
         (slime-sprof-tests--kill-buffers)))))
+
+(defun slime-sprof-tests--windows ()
+  "Return the names of the buffers shown in the frame, sorted."
+  (sort (mapcar (lambda (window)
+                  (replace-regexp-in-string
+                   "\\*slime-sprof: timed\\(?: · \\)?\\(.*\\)\\*" "<\\1>"
+                   (buffer-name (window-buffer window))))
+                (window-list nil 'no-minibuffer))
+        #'string<))
+
+(define-slime-ert-test sprof-full-frame ()
+  "A profile fills the frame, and gives the windows back."
+  (let ((state (slime-sprof-tests--timed-state))
+        (slime-sprof-show-timeline nil)
+        (slime-sprof-full-frame nil)
+        (slime-sprof-use-flamegraph nil)
+        (one (get-buffer-create "a-source"))
+        (two (get-buffer-create "a-repl"))
+        (split-width-threshold nil)
+        (split-height-threshold nil))
+    (cl-flet ((windows () (slime-sprof-tests--windows))
+              (setup ()
+                (delete-other-windows)
+                (switch-to-buffer one)
+                (set-window-buffer (split-window nil nil 'right) two)))
+      (save-window-excursion
+        (unwind-protect
+            (progn
+              ;; Toggle it in a view.
+              (setup)
+              (slime-sprof--show 'tree state)
+              (let ((before (windows)))
+                (should (= (length before) 2))
+                (should (member "<>" before))
+                (slime-sprof-toggle-full-frame)
+                (should (equal (windows) '("<>")))
+                (slime-sprof-toggle-full-frame)
+                (should (equal (windows) before))
+                (should (equal (buffer-name) "*slime-sprof: timed*"))
+                ;; Side windows opened meanwhile stay, and so does point.
+                (slime-sprof-toggle-full-frame)
+                (slime-sprof-timeline)
+                (slime-sprof--strip-select-view)
+                (should (equal (windows) '("<>" "<timeline>")))
+                (goto-char (point-max))
+                (let ((point (point)))
+                  (slime-sprof-toggle-full-frame)
+                  (should (= (window-point) point)))
+                (should (member "<>" (windows)))
+                (should (cl-subsetp before (windows) :test #'equal))
+                ;; Those closed meanwhile do not come back.
+                (slime-sprof-toggle-full-frame)
+                (when (get-buffer "*slime-sprof: timed · timeline*")
+                  (slime-sprof-timeline))
+                (should (equal (windows) '("<>")))
+                (slime-sprof-toggle-full-frame)
+                (should (equal (windows) before))
+                ;; Quitting brings back the windows, without the view.
+                (slime-sprof-toggle-full-frame)
+                (slime-sprof-quit)
+                (should (equal (windows) '("a-repl" "a-source"))))
+              ;; Open it that way.
+              (setup)
+              (let ((slime-sprof-full-frame t))
+                (slime-sprof--show 'tree state)
+                (should (equal (windows) '("<>")))
+                (slime-sprof--show 'table state)
+                (slime-sprof-quit)
+                (should (equal (windows) '("a-repl" "a-source")))
+                (should (eq (window-buffer) one))
+                ;; The toggle keeps the profile on screen.
+                (slime-sprof--show 'tree state)
+                (slime-sprof-toggle-full-frame)
+                (should (member "<>" (windows)))
+                (should (= (length (windows)) 2))
+                ;; Leave windows alone if others were opened.
+                (setup)
+                (slime-sprof--show 'tree state)
+                (set-window-buffer (split-window) two)
+                (should-not (slime-sprof--full-frame-p state))
+                (slime-sprof-quit)
+                (should (member "a-repl" (windows)))
+                (should-not (member "<>" (windows))))
+              ;; That layout is not for the next time.
+              (slime-sprof--show 'tree state)
+              (delete-other-windows)
+              (should-not (slime-sprof--full-frame-p state)))
+          (slime-sprof-tests--kill-buffers)
+          (kill-buffer one)
+          (kill-buffer two))))))
 
 (define-slime-ert-test sprof-timeline-chart-thread ()
   "The timeline marks the single thread that the stack chart shows."
