@@ -3140,7 +3140,8 @@ Toggle exclusion of swank functions from the report.
 
 @code{slime-fancy-sprof} adds views of statistical profiles to
 @code{slime-sprof}, which it loads: a call tree, flame graph, function
-list and stack chart.  Profile with @code{slime-sprof-start} and
+list and stack chart.  It is part of @code{slime-fancy}, and so loaded
+by default.  Profile with @code{slime-sprof-start} and
 @code{slime-sprof-stop}, as described there.  For now, it supports SBCL
 only; @file{contrib/swank-fancy-sprof.lisp} explains what another
 implementation needs to provide.

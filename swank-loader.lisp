@@ -259,6 +259,7 @@ If LOAD is true, load the fasl file."
   '(swank-util swank-repl
     swank-c-p-c swank-arglists swank-fuzzy
     swank-fancy-inspector
+    swank-sprof swank-fancy-sprof
     swank-presentations
     #+(or asdf2 asdf3 sbcl) swank-asdf
     swank-package-fu

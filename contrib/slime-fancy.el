@@ -11,6 +11,7 @@
                        slime-c-p-c
                        slime-editing-commands
                        slime-fancy-inspector
+                       slime-fancy-sprof
                        slime-fancy-trace
                        slime-fuzzy
                        slime-mdot-fu
