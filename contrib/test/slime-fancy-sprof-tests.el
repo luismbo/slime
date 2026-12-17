@@ -1901,4 +1901,29 @@ Its stacks are m a b, m, m a, m a b, m b, m, m a."
     (kill-buffer name)
     (slime-check "Done" done)))
 
+(def-slime-test (sprof-demo (:fails-for "ccl" "ecl" "clisp" "abcl"
+                                        "allegro" "lispworks"))
+    ()
+    "Profile the demo program and check that its threads are there."
+    '(())
+  (slime-check-top-level)
+  (let ((name (format "*slime-sprof: %s*" (slime-connection-name))))
+    (slime-sprof-tests--kill-buffers)
+    (unwind-protect
+        (progn
+          (slime-sprof-demo)
+          (slime-wait-condition "demo profiled"
+                                (lambda () (get-buffer name))
+                                60)
+          (with-current-buffer name
+            (let ((profile (slime-sprof--profile)))
+              (should (eq (slime-sprof-profile-mode profile) :time))
+              (should (cl-subsetp '("server" "consumer")
+                                  (append (slime-sprof-profile-threads profile)
+                                          nil)
+                                  :test #'equal))
+              (should (gethash "SPROF-DEMO::DEEP-WALK"
+                               (slime-sprof-profile-names profile))))))
+      (slime-sprof-tests--kill-buffers))))
+
 (provide 'slime-fancy-sprof-tests)

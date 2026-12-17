@@ -5139,6 +5139,18 @@ functions, unless they are known, so that exports keep them."
        (message "Saving the profile without source locations: %s"
                 (error-message-string err))))))
 
+(defun slime-sprof-demo ()
+  "Profile a demo program in Lisp, and show its call tree.
+The program runs for a few seconds, with three threads that compute,
+sleep and wait for each other, so that every view has something to show.
+It is profiled by wall-clock time, as by \\[slime-sprof-start-time].
+This replaces the last profile in Lisp, and needs SBCL."
+  (interactive)
+  (message "Profiling the demo program...")
+  (slime-eval-async '(swank-fancy-sprof:profile-demo)
+    (lambda (_)
+      (slime-sprof-call-tree t))))
+
 (defun slime-sprof-load-profile (file)
   "Load a profile written by `slime-sprof-export' from FILE, and show it.
 Its transforms and filters are restored.  As it is not in a Lisp, the

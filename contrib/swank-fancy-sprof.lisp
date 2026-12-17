@@ -20,7 +20,8 @@
   (:export #:get-profile
            #:function-disassemble
            #:function-source-location
-           #:function-source-locations))
+           #:function-source-locations
+           #:profile-demo))
 
 (in-package :swank-fancy-sprof)
 
@@ -225,6 +226,14 @@ indexed by function id, for saving with it."
         collect (handler-case (frame-source-location frame)
                   (error (e)
                     `(:error ,(princ-to-string e))))))
+
+;;;; Demo
+
+(defslimefun profile-demo ()
+  "Profile the program in swank-sprof-demo.lisp, loading it if needed."
+  (swank:swank-require :swank-sprof-demo)
+  (funcall (find-symbol (string '#:profile) :sprof-demo))
+  nil)
 
 ;;;; Implementations
 

@@ -3153,6 +3153,9 @@ share their state: a thread selection, transform or filter made in one
 applies to all of them.  Called from outside the views, or with a
 prefix argument, they fetch the latest profile from Lisp.
 
+To try them out, @kbd{M-x slime-sprof-demo} profiles a small program that
+comes with SLIME, for a few seconds, and shows its profile.
+
 @table @kbd
 @cmditem{slime-sprof-call-tree}
 Show the call tree: for each function, the samples with it on the
