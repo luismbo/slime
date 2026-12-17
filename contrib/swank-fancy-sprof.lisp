@@ -58,6 +58,23 @@
 ;;;     Emacs needs WALL-TIME for the timeline and the stack chart; the
 ;;;     other views do without it.
 ;;;
+;;;   (MARKERS-SUPPORTED-P)
+;;;     Whether the profiler can record markers: GCs, calls to traced
+;;;     functions and intervals that programs mark.  If not, MAP-MARKERS
+;;;     is never called.
+;;;
+;;;   (MAP-MARKERS FUNCTION)
+;;;     Call FUNCTION with these arguments for the markers of that run, in
+;;;     the order in which they began:
+;;;       KIND    :GC, :TRACE or :USER
+;;;       THREAD  the thread that it happened in, or ran the GC
+;;;       NAME    a string
+;;;       START   when it began, as samples' WALL-TIME
+;;;       END     when it ended, or NIL if profiling stopped before
+;;;       DATA    a plist.  For GCs, :GENERATION, :USAGE-BEFORE and
+;;;               :USAGE-AFTER (in bytes) if known; for traced calls,
+;;;               :NON-LOCAL-EXIT, true if they did not return
+;;;
 ;;;   (THREAD-NAME THREAD)
 ;;;     Return a string, or NIL.
 ;;;
@@ -104,6 +121,11 @@ The result is a plist:
               microseconds since profiling started
   :CPU-TIMES  the CPU time that the sample's thread had used by then, in
               microseconds, or NIL if unknown
+  :MARKERS    a list of (KIND THREAD-INDEX NAME START END DATA): see
+              MAP-MARKERS above.  Times are in microseconds since
+              profiling started.  A GC's THREAD-INDEX is NIL if its thread
+              has no samples, and its DATA has the thread's name as :THREAD
+  :RECORDS-MARKERS  whether this Lisp can record markers
   :START-TIME when profiling started, in milliseconds since the Unix
               epoch, or NIL if unknown"
   (let ((info (profile-info)))
@@ -118,7 +140,9 @@ The result is a plist:
           (threads '())
           (counts (make-hash-table :test 'equal))
           (order '())
-          (timed '()))
+          (timed '())
+          (markers '())
+          (records-markers (markers-supported-p)))
       (setf *frames* (make-array 64 :adjustable t :fill-pointer 0))
       (labels ((intern-function (frame)
                  (multiple-value-bind (name package kind)
@@ -166,7 +190,18 @@ The result is a plist:
                  (incf (gethash key counts 0) count)
                  (when wall-time
                    (push (list wall-time thread-index stack cpu-time)
-                         timed))))))))
+                         timed)))))))
+        ;; Without times, there is nothing to show markers along with.
+        (when (and records-markers timed)
+          (map-markers
+           (lambda (kind thread name start end data)
+             (push (if (eq kind :gc)
+                       (list kind (gethash thread thread-ids) name start end
+                             (list* :thread (or (thread-name thread)
+                                                "an unnamed thread")
+                                    data))
+                       (list kind (intern-thread thread) name start end data))
+                   markers)))))
       (setf timed (stable-sort (nreverse timed)
                                (lambda (a b)
                                  (or (< (second a) (second b))
@@ -190,6 +225,8 @@ The result is a plist:
             :timeline (samples-timeline timed)
             :wall-times (mapcar #'first timed)
             :cpu-times (mapcar #'fourth timed)
+            :markers (nreverse markers)
+            :records-markers (and records-markers t)
             :start-time (and timed (getf info :start-time))))))
 
 (defun samples-timeline (timed)
@@ -246,7 +283,8 @@ indexed by function id, for saving with it."
                                    (error "Viewing profiles from ~A is ~
                                            not supported."
                                           (lisp-implementation-type)))))))
-  (define-unsupported profile-info map-samples thread-name
+  (define-unsupported profile-info map-samples markers-supported-p
+    map-markers thread-name
     frame-description internal-package-p frame-source-location
     frame-disassembly))
 
@@ -291,6 +329,29 @@ indexed by function id, for saving with it."
                     (microseconds wall-time trace)
                     (microseconds cpu-time trace))))
        sb-sprof::*samples*))))
+
+;;; Only some versions of sb-sprof have markers.
+(defun markers-supported-p ()
+  (and (sprof-function "MAP-MARKERS") t))
+
+(defun map-markers (function)
+  (flet ((microseconds (nanoseconds)
+           (and nanoseconds (round nanoseconds 1000))))
+    (funcall (sprof-function "MAP-MARKERS")
+             (lambda (kind thread name start end data)
+               (funcall function kind thread (marker-name kind name)
+                        (microseconds start) (microseconds end) data)))))
+
+(defun marker-name (kind name)
+  "Return NAME, the name of a marker, as a string.
+What was traced is named as its function is in samples."
+  (cond ((stringp name) (coerce name 'simple-string))
+        ((and (eq kind :trace) (typep name '(or symbol cons)))
+         (swank::pretty-name name))
+        (t (let ((*print-length* 5)
+                 (*print-level* 3))
+             (handler-case (princ-to-string name)
+               (error () "#<error printing marker>"))))))
 
 (defun thread-name (thread)
   (and thread (sb-thread:thread-name thread)))

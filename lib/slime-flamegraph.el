@@ -420,6 +420,9 @@ Or a function that returns a count, its argument, as text.")
                              `(space :align-to (- right ,(string-width hint))))
                  hint))))))
 
+(defvar slime-flamegraph-draw-hook nil
+  "Hook run in a flame graph's buffer after drawing it, as when zooming.")
+
 (defun slime-flamegraph--draw (&optional point)
   "(Re)draw the flame graph in the current buffer.
 If POINT is non-nil, restore point there after drawing."
@@ -435,7 +438,8 @@ If POINT is non-nil, restore point there after drawing."
     ;; of the root row unless the caller is restoring a previous view.
     (goto-char (if point
                    (min (max point (point-min)) (point-max))
-                 (slime-flamegraph--first-root-position)))))
+                 (slime-flamegraph--first-root-position)))
+    (run-hooks 'slime-flamegraph-draw-hook)))
 
 (defun slime-flamegraph--first-root-position ()
   "Return the position of the first frame on the root row.

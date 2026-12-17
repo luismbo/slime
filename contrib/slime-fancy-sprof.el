@@ -183,6 +183,12 @@ It scrolls if there are more."
   "Face for CPU usage in the timeline."
   :group 'slime-sprof)
 
+(defface slime-sprof-gc-face
+  '((((background dark)) :background "#7a3b1e")
+    (t :background "#ffc9a3"))
+  "Face for garbage collections, in the timeline and the marker views."
+  :group 'slime-sprof)
+
 (defface slime-sprof-timeline-absent
   '((((background dark)) :background "#333333")
     (t :background "#e4e4e4"))
@@ -265,9 +271,12 @@ unknown.  NAMES maps names to function ids, and PACKAGES
 package names to the ids of the pseudo-functions that stand for
 collapsed packages.  LOCATIONS, if known, is a vector of the functions'
 source locations, indexed by function id, as saved by
-`slime-sprof-export'."
+`slime-sprof-export'.  MARKERS is a vector of (KIND THREAD NAME START
+END DATA), as `swank-fancy-sprof:get-profile' describes them, in the
+order they began, and RECORDS-MARKERS is nil if Lisp can't record them."
   mode interval threads functions samples timeline names packages locations
-  wall-times cpu-times start-time implementation internal-packages)
+  wall-times cpu-times start-time implementation internal-packages
+  markers records-markers)
 
 (defun slime-sprof--parse-profile (data)
   "Make a `slime-sprof-profile' from DATA, the plist that
@@ -314,7 +323,9 @@ source locations, indexed by function id, as saved by
                        (vconcat (plist-get data :cpu-times)))
        :start-time (plist-get data :start-time)
        :implementation (plist-get data :implementation)
-       :internal-packages (plist-get data :internal-packages)))))
+       :internal-packages (plist-get data :internal-packages)
+       :markers (vconcat (plist-get data :markers))
+       :records-markers (plist-get data :records-markers)))))
 
 (defun slime-sprof--function-name (profile id)
   (car (aref (slime-sprof-profile-functions profile) id)))
@@ -428,8 +439,9 @@ Its default value is used where no buffer has one, as in tests.")
 
 (defvar-local slime-sprof--view nil
   "The kind of profile view in the current buffer, or nil.
-One of `tree', `table', `callers', `callees', `flamegraph' or
-`stack-chart', or `timeline' for the strip above the others.")
+One of `tree', `table', `callers', `callees', `flamegraph',
+`stack-chart', `marker-chart' or `marker-table', or `timeline' for the
+strip above the others.")
 
 (defun slime-sprof--state ()
   (or slime-sprof--state
@@ -616,13 +628,70 @@ It has the digits needed to tell apart times STEP microseconds apart."
                    0)))
     (format (format "%%.%df–%%s" digits) (/ start unit) text)))
 
+;;; No samples are taken during GC, which stops every thread.
+
+(defvar slime-sprof--pauses (make-hash-table :test 'eq :weakness 'key)
+  "Cache of `slime-sprof--pauses', by profile.")
+
+(defun slime-sprof--pauses (profile)
+  "Return when PROFILE's program was stopped for GC, if Lisp recorded it.
+The result is a vector of time ranges, in order, that do not overlap."
+  (or (gethash profile slime-sprof--pauses)
+      (puthash profile
+               (let ((pauses '()))
+                 (cl-loop
+                  for (kind _ _ start end) across (slime-sprof-profile-markers
+                                                   profile)
+                  when (and (eq kind :gc) end (> end start))
+                  do (if (and pauses (<= start (cdr (car pauses))))
+                         (setcdr (car pauses) (max end (cdr (car pauses))))
+                       (push (cons start end) pauses)))
+                 (vconcat (nreverse pauses)))
+               slime-sprof--pauses)))
+
+(defun slime-sprof--pauses-between (profile start end)
+  "Return the parts of PROFILE's GC pauses from START to END, as a list."
+  (let* ((pauses (slime-sprof--pauses profile))
+         (low 0)
+         (high (length pauses)))
+    ;; Find the first one that ends after START.
+    (while (< low high)
+      (let ((middle (/ (+ low high) 2)))
+        (if (<= (cdr (aref pauses middle)) start)
+            (setq low (1+ middle))
+          (setq high middle))))
+    (cl-loop for i from low below (length pauses)
+             for (from . to) = (aref pauses i)
+             while (< from end)
+             collect (cons (max from start) (min to end)))))
+
+(defun slime-sprof--paused-time (profile start end)
+  "Return how long PROFILE's program was stopped for GC from START to END."
+  (cl-loop for (from . to) in (slime-sprof--pauses-between profile start end)
+           sum (- to from)))
+
+(defun slime-sprof--running-ranges (profile start end)
+  "Return the time from START to END when PROFILE wasn't stopped for GC.
+It is a list of time ranges, none of them empty."
+  (let ((ranges '()))
+    (dolist (pause (slime-sprof--pauses-between profile start end))
+      (when (< start (car pause))
+        (push (cons start (car pause)) ranges))
+      (setq start (cdr pause)))
+    (when (< start end)
+      (push (cons start end) ranges))
+    (nreverse ranges)))
+
 (defun slime-sprof--thread-samples-between (profile thread range)
   "Return the samples of THREAD of PROFILE for the time RANGE, in order.
 They are lists (STACK START END TIME), where TIME is when the sample was
 taken.  It stands for the time since `slime-sprof--sample-start', cut to
 RANGE.  So there is one even if RANGE falls between two samples, unless
 the thread was idle and not sampled.  There may be time left between a
-sample's END and the next one's START."
+sample's END and the next one's START.
+
+GC pauses are not part of it: a sample that stands for time both before
+and after one is there twice in a row, with the same TIME."
   (let ((last nil) (last-cpu nil))
     (cl-loop for (stack time cpu) across (aref (slime-sprof--thread-samples
                                                 profile)
@@ -632,7 +701,9 @@ sample's END and the next one's START."
                               (car range))
              for end = (min time (cdr range))
              do (setq last time last-cpu cpu)
-             when (< start end) collect (list stack start end time))))
+             nconc (cl-loop for (from . to) in (slime-sprof--running-ranges
+                                                profile start end)
+                            collect (list stack from to time)))))
 
 (defun slime-sprof--samples-between (profile range)
   "Return the samples of PROFILE for the time RANGE, as a vector.
@@ -641,16 +712,19 @@ thread and stack merged.  See `slime-sprof--thread-samples-between'."
   (let ((result '()))
     (dotimes (thread (length (slime-sprof-profile-threads profile)))
       (let ((table (make-hash-table :test 'eq)))
-        (cl-loop for (stack) in (slime-sprof--thread-samples-between
-                                 profile thread range)
-                 ;; Equal stacks are the same object: see
-                 ;; `slime-sprof--parse-profile'.
-                 for same = (gethash stack table)
-                 do (if same
-                        (cl-incf (aref same 2))
-                      (let ((new (vector stack thread 1)))
-                        (puthash stack new table)
-                        (push new result))))))
+        (cl-loop for previous = nil then time
+                 for (stack nil nil time) in (slime-sprof--thread-samples-between
+                                              profile thread range)
+                 ;; Don't count twice those split by a GC.
+                 unless (eql time previous)
+                 do (let ((same (gethash stack table)))
+                      ;; Equal stacks are the same object: see
+                      ;; `slime-sprof--parse-profile'.
+                      (if same
+                          (cl-incf (aref same 2))
+                        (let ((new (vector stack thread 1)))
+                          (puthash stack new table)
+                          (push new result)))))))
     (vconcat (nreverse result))))
 
 (defun slime-sprof--samples (&optional state)
@@ -829,7 +903,7 @@ innermost frame, and CHILDREN a list sorted by decreasing TOTAL.
 
 In a stack chart, a node is a call from time START to END, TOTAL is the
 time between them, and CHILDREN are in order.  Those with no FUNC are
-gaps between the calls."
+gaps between the calls, and those whose FUNC is `:gc' are GC pauses."
   func parent (total 0) (self 0) children start end)
 
 (defun slime-sprof--node-child (node f)
@@ -917,8 +991,9 @@ Each sample with F on its stack is counted from F's outermost frame."
             when i collect (cons (cl-subseq stack 0 (1+ i)) count))
    t))
 
-(defun slime-sprof--stack-chart-tree (samples range)
+(defun slime-sprof--stack-chart-tree (samples range &optional pauses)
   "Build the call tree of a stack chart of the time RANGE.
+PAUSES are the GC pauses in it, a list of time ranges.
 SAMPLES are as returned by `slime-sprof--chart-samples'.  Samples with
 no time between them share the nodes of the frames their stacks have in
 common, so each node is one call.  Return (ROOT . LEAVES), where LEAVES
@@ -936,12 +1011,22 @@ is a list of (TIME . NODE) with the innermost node of each sample."
                        (free (if previous
                                  (slime-sprof-node-end previous)
                                (slime-sprof-node-start parent))))
-                  (when (> start free)
-                    (let ((gap (slime-sprof--make-node nil parent)))
-                      (setf (slime-sprof-node-start gap) free
-                            (slime-sprof-node-end gap) start)
-                      (push gap (slime-sprof-node-children parent))
-                      (push gap nodes))))
+                  (cl-flet ((fill (f start end)
+                              (when (< start end)
+                                (let ((gap (slime-sprof--make-node f parent)))
+                                  (setf (slime-sprof-node-start gap) start
+                                        (slime-sprof-node-end gap) end)
+                                  (push gap (slime-sprof-node-children parent))
+                                  (push gap nodes)))))
+                    ;; No call goes on through a GC in the chart, so they
+                    ;; are all at the top.
+                    (when (eq parent root)
+                      (while (and pauses (<= (cdr (car pauses)) start))
+                        (let ((pause (pop pauses)))
+                          (fill nil free (car pause))
+                          (fill :gc (max free (car pause)) (cdr pause))
+                          (setq free (max free (cdr pause))))))
+                    (fill nil free start)))
                 (when f
                   (let ((node (slime-sprof--make-node f parent)))
                     (setf (slime-sprof-node-start node) start)
@@ -1103,10 +1188,11 @@ fetched last time from the same Lisp, now shows STATE, from scratch."
 
 (defun slime-sprof--set-view (view)
   "Make the current buffer show VIEW, changing its major mode if needed.
-VIEW is one of `tree', `table', `flamegraph' or `stack-chart', or for
-the buffers beside the table, `callers' or `callees'.  The call tree's
-expanded nodes and point are kept in the state while other views are
-shown, and restored unless transforms changed in between."
+VIEW is one of `tree', `table', `flamegraph', `stack-chart',
+`marker-chart' or `marker-table', or for the buffers beside the table,
+`callers' or `callees'.  The call tree's expanded nodes and point are
+kept in the state while other views are shown, and restored unless
+transforms changed in between."
   (let ((state (slime-sprof--state)))
     (when (and (eq slime-sprof--view 'tree) (not (eq view 'tree))
                slime-sprof--expanded)
@@ -1117,6 +1203,7 @@ shown, and restored unless transforms changed in between."
                   (slime-sprof--tree-key-at-point))))
     (when (and (not (eq view 'stack-chart)) slime-sprof--chart-layout)
       (slime-sprof--chart-set-layout nil))
+    (slime-sprof--chart-delete-markers)
     (pcase view
       ((or `tree `callers `callees)
        (unless (and (derived-mode-p 'slime-sprof-tree-mode)
@@ -1132,6 +1219,12 @@ shown, and restored unless transforms changed in between."
       (`table
        (unless (derived-mode-p 'slime-sprof-table-mode)
          (slime-sprof-table-mode)))
+      (`marker-chart
+       (unless (derived-mode-p 'slime-sprof-marker-chart-mode)
+         (slime-sprof-marker-chart-mode)))
+      (`marker-table
+       (unless (derived-mode-p 'slime-sprof-marker-table-mode)
+         (slime-sprof-marker-table-mode)))
       ;; `slime-sprof--flamegraph-refresh' sets the mode of graphs.
       (_ (when (derived-mode-p 'slime-sprof-view-mode)
            (let ((inhibit-read-only t))
@@ -1230,6 +1323,10 @@ The current one is marked."
                   (memq slime-sprof--view '(table callers callees)))
             (item "Stack chart" 'slime-sprof-stack-chart
                   (eq slime-sprof--view 'stack-chart) (and graphs timed))
+            (item "Marker chart" 'slime-sprof-marker-chart
+                  (eq slime-sprof--view 'marker-chart))
+            (item "Marker table" 'slime-sprof-marker-table
+                  (eq slime-sprof--view 'marker-table))
             "--"
             (vector "Timeline" 'slime-sprof-timeline
                     :style 'toggle
@@ -1378,7 +1475,8 @@ Profiler.  THREAD, if given, is the thread to name instead of STATE's."
                                                                   range))
                                 'range)
                                'face 'slime-sprof-timeline-selection))
-                    ""))))
+                    ""))
+                (slime-sprof--gc-label state)))
          (crumbs (cl-loop for transform
                           in (reverse (slime-sprof-state-transforms state))
                           for keep from 1
@@ -1440,6 +1538,8 @@ Profiler.  THREAD, if given, is the thread to name instead of STATE's."
     (concat all suffix)))
 
 (defvar slime-sprof--table-sort)
+(defvar slime-sprof--marker-sort)
+(defvar slime-sprof--marker-table-columns)
 (defvar slime-sprof--tree-shift)
 
 (defvar slime-sprof-column-title-map
@@ -1456,20 +1556,29 @@ They are in the header line, so that they stay in view when scrolling."
                                        'slime-sprof-column-title-face))
             (sort-title (label sort)
               (propertize label
-                          'face (if (eq slime-sprof--table-sort sort)
+                          'face (if (eq (if (eq slime-sprof--view 'marker-table)
+                                            slime-sprof--marker-sort
+                                          slime-sprof--table-sort)
+                                        sort)
                                     '(slime-sprof-column-title-face underline)
                                   'slime-sprof-column-title-face)
                           'slime-sprof-sort sort
                           'mouse-face 'highlight
                           'help-echo "mouse-1: sort by this column"
                           'local-map slime-sprof-column-title-map)))
-    (if (eq slime-sprof--view 'table)
-        (format (slime-sprof--table-columns)
-                (sort-title "Self" 'self) (title "%")
-                (sort-title "Total" 'total) (title "%"))
-      (format (slime-sprof--tree-columns)
-              (title "Total") (title "%")
-              (if (eq slime-sprof--view 'callers) "" (title "Self"))))))
+    (pcase slime-sprof--view
+      (`table
+       (format (slime-sprof--table-columns)
+               (sort-title "Self" 'self) (title "%")
+               (sort-title "Total" 'total) (title "%")))
+      (`marker-chart "")
+      (`marker-table
+       (format slime-sprof--marker-table-columns
+               (sort-title "Start" 'start) (sort-title "Duration" 'duration)))
+      (_
+       (format (slime-sprof--tree-columns)
+               (title "Total") (title "%")
+               (if (eq slime-sprof--view 'callers) "" (title "Self")))))))
 
 (defun slime-sprof--header-line ()
   "Return the header line of a call tree or function table.
@@ -1493,6 +1602,10 @@ text, as `tabulated-list-mode''s does."
                         " · "))
                 (`table (concat (slime-sprof--header-menu "Function list" 'view)
                                 " · "))
+                (`marker-chart
+                 (concat (slime-sprof--header-menu "Marker chart" 'view) " · "))
+                (`marker-table
+                 (concat (slime-sprof--header-menu "Marker table" 'view) " · "))
                 (`callers (slime-sprof--selected-label "Callers"))
                 (`callees (slime-sprof--selected-label "Callees"))
                 (_ "")))
@@ -1517,8 +1630,10 @@ text, as `tabulated-list-mode''s does."
                                               (car string)))))
     (when sort
       (with-selected-window (posn-window posn)
-        (setq slime-sprof--table-sort sort)
-        (slime-sprof--table-refresh)))))
+        (if (eq slime-sprof--view 'marker-table)
+            (setq slime-sprof--marker-sort sort)
+          (setq slime-sprof--table-sort sort))
+        (slime-sprof--refresh)))))
 
 (defun slime-sprof--pop-to (keep)
   "Go back to the step of the transforms where only KEEP were applied."
@@ -1607,6 +1722,8 @@ filter or the search."
     ((or `callers `callees) (slime-sprof--side-refresh))
     (`table (slime-sprof--table-refresh))
     (`timeline (slime-sprof--strip-refresh))
+    (`marker-chart (slime-sprof--marker-chart-refresh))
+    (`marker-table (slime-sprof--marker-table-refresh))
     ((or `flamegraph `stack-chart) (slime-sprof--flamegraph-refresh))))
 
 (defun slime-sprof--context ()
@@ -1626,6 +1743,14 @@ the root of the main call tree to the node at point, when there is one;
    ((derived-mode-p 'slime-sprof-table-mode)
     (let ((f (get-text-property (point) 'slime-sprof-function)))
       (when f (list :function f))))
+   ((derived-mode-p 'slime-sprof-marker-mode)
+    ;; A traced function may have been sampled too.
+    (let* ((marker (get-text-property (point) 'slime-sprof-marker))
+           (f (and (eq (nth 0 marker) :trace)
+                   (gethash (nth 2 marker)
+                            (slime-sprof-profile-names
+                             (slime-sprof--profile))))))
+      (when f (list :function f))))
    ((and (memq slime-sprof--view '(flamegraph stack-chart))
          (fboundp 'slime-flamegraph-node-at-point))
     (let ((node (slime-flamegraph-node-at-point)))
@@ -1634,7 +1759,9 @@ the root of the main call tree to the node at point, when there is one;
           (while (and node (profiler-calltree-entry node))
             (push (slime-sprof--calltree-function node) path)
             (setq node (profiler-calltree-parent node)))
-          (list :function (car (last path)) :path (vconcat path))))))
+          ;; There is nothing to do with a GC.
+          (unless (memq nil path)
+            (list :function (car (last path)) :path (vconcat path)))))))
    ((fboundp 'slime-flamegraph-node-at-point)
     (let ((node (slime-flamegraph-node-at-point)))
       (when node
@@ -2154,6 +2281,10 @@ and no Lisp to ask")))))
             ("3" "function list" slime-sprof-function-list)
             ("4" "stack chart" slime-sprof-stack-chart)
             ("5" "timeline on or off" slime-sprof-timeline)
+            ("6" "marker chart" slime-sprof-marker-chart)
+            ("7" "marker table" slime-sprof-marker-table)
+            ("e" "markers in stack chart on or off"
+             slime-sprof-toggle-chart-markers)
             ("o" "go to timeline or back" slime-sprof-other-view)
             ("z" "full frame on or off" slime-sprof-toggle-full-frame)]
            ["Stacks shown"
@@ -2258,6 +2389,9 @@ Use a transient menu if available, otherwise read one key of
     (define-key map "3" 'slime-sprof-function-list)
     (define-key map "4" 'slime-sprof-stack-chart)
     (define-key map "5" 'slime-sprof-timeline)
+    (define-key map "6" 'slime-sprof-marker-chart)
+    (define-key map "7" 'slime-sprof-marker-table)
+    (define-key map "e" 'slime-sprof-toggle-chart-markers)
     (define-key map "o" 'slime-sprof-other-view)
     (define-key map "z" 'slime-sprof-toggle-full-frame)
     (define-key map "|" 'slime-sprof-toggle-callers-callees-graphs)
@@ -2945,6 +3079,11 @@ zooms.  \\`n' and \\`p' move between frames.
 \\{slime-sprof-flamegraph-mode-map}"
   :lighter " slprof"
   :keymap slime-sprof-flamegraph-mode-map
+  (if slime-sprof-flamegraph-mode
+      (add-hook 'slime-flamegraph-draw-hook #'slime-sprof--chart-draw-markers
+                nil t)
+    (remove-hook 'slime-flamegraph-draw-hook #'slime-sprof--chart-draw-markers
+                 t))
   (dolist (hook '(window-size-change-functions window-buffer-change-functions))
     (if slime-sprof-flamegraph-mode
         (add-hook hook #'slime-sprof--graph-resized nil t)
@@ -3017,9 +3156,15 @@ Keep its zoom, point, scrolling and highlighted frames."
 (defun slime-sprof--entry-function (entry)
   "Return the function id of ENTRY, the name of a `profiler-calltree' node.
 `slime-sprof--calltree' records it in a text property, as the names
-shown may not be the functions' own."
+shown may not be the functions' own.  Return nil for a GC pause."
   (or (get-text-property 0 'slime-sprof-function entry)
-      (gethash entry (slime-sprof-profile-names (slime-sprof--profile)))))
+      (unless (get-text-property 0 'slime-sprof-gc entry)
+        (gethash entry (slime-sprof-profile-names (slime-sprof--profile))))))
+
+(defun slime-sprof--node-range (node)
+  "Return the time range of NODE if it is in a stack chart, or nil."
+  (and (slime-sprof-node-start node)
+       (cons (slime-sprof-node-start node) (slime-sprof-node-end node))))
 
 (defun slime-sprof--calltree (root &optional table)
   "Convert the call tree ROOT into a `profiler-calltree', for flame graphs.
@@ -3035,10 +3180,16 @@ table, is given, add each node to it, with what it became."
         (dolist (child (slime-sprof-node-children node))
           (let ((c (profiler-make-calltree
                     :entry (let ((f (slime-sprof-node-func child)))
-                             (and f
-                                  (propertize
-                                   (slime-sprof--display-name profile f)
-                                   'slime-sprof-function f)))
+                             (cond ((null f) nil)
+                                   ((eq f :gc)
+                                    (propertize "GC" 'slime-sprof-gc t
+                                                'slime-sprof-range
+                                                (slime-sprof--node-range child)))
+                                   (t (propertize
+                                       (slime-sprof--display-name profile f)
+                                       'slime-sprof-function f
+                                       'slime-sprof-range
+                                       (slime-sprof--node-range child)))))
                     :count (slime-sprof-node-total child)
                     :parent calltree)))
             (when table (puthash child c table))
@@ -3065,7 +3216,8 @@ frames that do not match the search, if any, are grey."
         (flags (slime-sprof--search-flags)))
     (lambda (_node name)
       (let ((f (slime-sprof--entry-function name)))
-        (cond ((null f) nil)
+        (cond ((get-text-property 0 'slime-sprof-gc name) "#ff9f66")
+              ((null f) nil)
               ((and flags (not (slime-sprof--flag flags f)))
                "#d0d0d0")
               ((memq (slime-sprof--function-kind profile f)
@@ -3087,7 +3239,10 @@ frames that do not match the search, if any, are grey."
          (chart (and (eq view 'stack-chart)
                      (slime-sprof--stack-chart-tree
                       (slime-sprof--chart-samples state)
-                      (slime-sprof--chart-range state))))
+                      (slime-sprof--chart-range state)
+                      (let ((range (slime-sprof--chart-range state)))
+                        (slime-sprof--pauses-between profile (car range)
+                                                     (cdr range))))))
          (chart-nodes (and chart (make-hash-table :test 'eq)))
          (root (pcase view
                  (`flamegraph (slime-sprof--build-tree
@@ -3134,10 +3289,14 @@ frames that do not match the search, if any, are grey."
      :color-function (slime-sprof--flamegraph-color-function)
      :describe-function
      (lambda (node)
-       (slime-sprof-describe-function (slime-sprof--calltree-function node)))
+       (slime-sprof-describe-function
+        (or (slime-sprof--calltree-function node)
+            (user-error "This is a garbage collection"))))
      :find-source-function
      (lambda (node)
-       (slime-sprof--show-source (slime-sprof--calltree-function node))))
+       (slime-sprof--show-source
+        (or (slime-sprof--calltree-function node)
+            (user-error "This is a garbage collection")))))
     ;; The first `slime-flamegraph-show' in a buffer sets its major mode,
     ;; killing local variables.
     (setq slime-sprof--view view
@@ -3151,6 +3310,8 @@ frames that do not match the search, if any, are grey."
                       (cons (car leaf) (gethash (cdr leaf) chart-nodes)))
                     (cdr chart)))
       (slime-sprof--chart-align state))
+    ;; The hook ran too early for this.
+    (slime-sprof--chart-draw-markers)
     (when (memq view '(flamegraph stack-chart))
       (slime-sprof--graph-show-node (slime-sprof--graph-spot-nodes state) t))
     (when (eq slime-flamegraph-orientation 'bottom-up)
@@ -3754,6 +3915,7 @@ each slice that the thread spent running, from 0.0 to 1.0.
 
 The CPU time between two samples of a thread is spread evenly over the
 time that the second one stands for: see `slime-sprof--sample-start'.
+But if it includes GC, what doesn't fit in the rest was used by the GC.
 A thread's first sample stands for one sampling interval."
   (let* ((threads (slime-sprof--thread-samples profile))
          (interval (* 1e6 (or (slime-sprof-profile-interval profile) 0.01)))
@@ -3774,20 +3936,65 @@ A thread's first sample stands for one sampling interval."
                             (max 0 (- cpu last-cpu))
                           (min elapsed interval))))
               (when (and (> elapsed 0) (> time start) (< from (cdr range)))
-                (let ((share (min 1.0 (/ ran elapsed))))
-                  (cl-loop
-                   for i from (max 0 (floor (- from start) slice))
-                   to (min (1- columns) (floor (- time start) slice))
-                   for left = (+ start (* i slice))
-                   for overlap = (- (min time (+ left slice)) (max from left))
-                   when (> overlap 0)
-                   do (aset slices i (min 1.0 (+ (aref slices i)
-                                                 (* share (/ overlap
-                                                             slice))))))))
+                (let* ((pauses (slime-sprof--pauses-between profile from time))
+                       (paused (cl-loop for (a . b) in pauses sum (- b a)))
+                       (running (- elapsed paused)))
+                  (cl-flet ((spread (from to ran length)
+                              (let ((share (min 1.0 (/ ran (float length)))))
+                                (cl-loop
+                                 for i from (max 0 (floor (- from start) slice))
+                                 to (min (1- columns)
+                                         (floor (- to start) slice))
+                                 for left = (+ start (* i slice))
+                                 for overlap = (- (min to (+ left slice))
+                                                  (max from left))
+                                 when (> overlap 0)
+                                 do (aset slices i
+                                          (min 1.0 (+ (aref slices i)
+                                                      (* share
+                                                         (/ overlap
+                                                            slice)))))))))
+                    (if (null pauses)
+                        (spread from time ran elapsed)
+                      (cl-loop for (a . b) in (slime-sprof--running-ranges
+                                               profile from time)
+                               do (spread a b (min ran running) running))
+                      (when (> ran running)
+                        (cl-loop for (a . b) in pauses
+                                 do (spread a b (- ran running) paused)))))))
               (setq last-time time
                     last-cpu cpu)))
         (aset usage thread slices)))
     usage))
+
+(defconst slime-sprof--strip-gc-share 0.25
+  "The share of a slice of time spent in GC from which to mark it.")
+
+(defun slime-sprof--paused-shares (profile range columns)
+  "Return the share of each of COLUMNS slices of RANGE spent in GC."
+  (let ((slice (/ (- (cdr range) (car range)) (float columns))))
+    (vconcat (cl-loop for i below columns
+                      for start = (+ (car range) (* i slice))
+                      collect (/ (slime-sprof--paused-time profile start
+                                                           (+ start slice))
+                                 slice)))))
+
+(defun slime-sprof--gc-label (state)
+  "Return how much of the time that STATE's views show was spent in GC.
+It is for the header line, and is empty if that was nothing, or unknown."
+  (let* ((profile (slime-sprof-state-profile state)))
+    (if (zerop (length (slime-sprof--pauses profile)))
+        ""
+      (let* ((range (slime-sprof--chart-range state))
+             (paused (slime-sprof--paused-time profile (car range)
+                                               (cdr range))))
+        (if (zerop paused)
+            ""
+          (propertize
+           (format " · GC %s (%d%%)" (slime-sprof--format-time paused)
+                   (round (* 100.0 paused) (- (cdr range) (car range))))
+           'help-echo "Time in garbage collection, when there are no \
+samples"))))))
 
 (defun slime-sprof--average-usage (profile range thread)
   "Return the average CPU usage of THREAD of PROFILE in the time RANGE.
@@ -3835,7 +4042,7 @@ It is 1.0 for a whole CPU.  If THREAD is nil, add up every thread's."
     (define-key map "5" 'slime-sprof-timeline)
     (define-key map "o" 'slime-sprof-other-view)
     (define-key map "q" 'slime-sprof-timeline)
-    (dolist (key '("1" "2" "3" "4" "z" "|" "E" "L" "P" "G" "B" "?"))
+    (dolist (key '("1" "2" "3" "4" "6" "7" "e" "z" "|" "E" "L" "P" "G" "B" "?"))
       (define-key map key 'slime-sprof-timeline-run-in-view))
     map)
   "Keymap of `slime-sprof-timeline-mode'.")
@@ -4084,7 +4291,9 @@ The stack chart always shows a single one, even if none was selected."
     (insert (propertize (concat (make-string label-width ?\s)
                                 (slime-sprof--strip-ruler profile range columns))
                         'face 'shadow))
-    (dolist (thread (slime-sprof--strip-threads profile))
+    (cl-loop
+     with paused = (slime-sprof--paused-shares profile range columns)
+     for thread in (slime-sprof--strip-threads profile) do
       (let ((shown (or (null selected) (eql selected thread)))
             (from (1+ (point))))
         (insert "\n"
@@ -4101,12 +4310,18 @@ The stack chart always shows a single one, even if none was selected."
                  with slice = (/ (- (cdr range) (car range)) (float columns))
                  for share across (aref (cdr slime-sprof--strip-usage) thread)
                  for time from (car range) by slice
+                 for paused across paused
+                 for gc = (and (>= paused slime-sprof--strip-gc-share)
+                               '(slime-sprof-gc-face))
                  concat
                  (cond ((>= share 0.01)
                         (propertize
                          (string (aref slime-sprof--strip-bars
                                        (max 1 (round (* 7 share)))))
-                         'face (if shown 'slime-sprof-timeline-face 'shadow)))
+                         'face (cons (if shown 'slime-sprof-timeline-face
+                                       'shadow)
+                                     gc)))
+                       (gc (propertize " " 'face gc))
                        ((and life (or (<= (+ time slice) (car life))
                                       (>= time (cdr life))))
                         (propertize " " 'face 'slime-sprof-timeline-absent))
@@ -4129,7 +4344,8 @@ drag mouse-1: select a time range" (aref names thread))))))
       (set-window-point window (point)))
     (slime-sprof--strip-draw-selection)
     (slime-sprof--strip-update-spot)
-    (slime-sprof--chart-align state)))
+    (slime-sprof--chart-align state)
+    (slime-sprof--marker-chart-align state)))
 
 (defun slime-sprof--strip-range-slices (range)
   "Return the slices of the time RANGE, as (FIRST . END)."
@@ -4236,7 +4452,8 @@ Do nothing if there is no room."
           (set-window-dedicated-p window nil)
           (switch-to-prev-buffer window 'kill)))
       (kill-buffer buffer)
-      (slime-sprof--chart-align state))))
+      (slime-sprof--chart-align state)
+      (slime-sprof--marker-chart-align state))))
 
 (defun slime-sprof--strip-check-later ()
   "Remove the current buffer's timeline soon if it is left on its own."
@@ -4408,16 +4625,23 @@ point, but is not to mark anything."
     (cancel-timer slime-sprof--strip-follow-timer)
     (setq slime-sprof--strip-follow-timer nil)))
 
+(defun slime-sprof--paused-at-p (profile range)
+  "Whether PROFILE's program was stopped for GC in the middle of RANGE."
+  (let ((middle (/ (+ (car range) (cdr range)) 2.0)))
+    (slime-sprof--pauses-between profile middle (+ middle 0.001))))
+
 (defun slime-sprof--sample-at (profile thread range)
   "Return the sample of THREAD that tells what it did in the time RANGE.
 As in the stack chart, a sample stands for the time that led to it, from
 `slime-sprof--sample-start'.  Return the one that stands for the middle
-of RANGE, or else for most of it, or nil if the thread was idle.  The
+of RANGE, or else for most of it, or nil if the thread was idle, or
+stopped for GC.  The
 sample is (STACK TIME CPU-TIME)."
   (let ((middle (/ (+ (car range) (cdr range)) 2.0))
         (last nil) (last-cpu nil)
         (best nil) (most 0))
-    (cl-loop for sample across (aref (slime-sprof--thread-samples profile)
+    (unless (slime-sprof--paused-at-p profile range)
+     (cl-loop for sample across (aref (slime-sprof--thread-samples profile)
                                      thread)
              for (nil time cpu) = sample
              for start = (slime-sprof--sample-start profile time cpu
@@ -4427,7 +4651,7 @@ sample is (STACK TIME CPU-TIME)."
              when (and (< start middle) (<= middle time)) return sample
              do (when (> overlap most)
                   (setq best sample most overlap))
-             finally return best)))
+             finally return best))))
 
 (defun slime-sprof--strip-switch-thread ()
   "If the views show just one thread, make it the one at point."
@@ -4518,7 +4742,9 @@ Move the views to what was running there."
               (slime-sprof--average-usage profile range thread)
               slime-sprof--strip-spot-label
               (concat
-               (cond ((null sample)
+               (cond ((slime-sprof--paused-at-p profile range)
+                      "garbage collection")
+                     ((null sample)
                       (if (slime-sprof--thread-lifetime profile thread)
                           "thread not running"
                         "idle, no samples"))
@@ -4810,6 +5036,634 @@ WINDOW is the timeline's; the mouse may be in another."
       (min (max 0 (- column slime-sprof--strip-label-width))
            (1- slime-sprof--strip-columns)))))
 
+;;;;; Markers
+;;;
+;;; Markers are intervals that Lisp recorded, rather than sampled: GCs,
+;;; calls to functions traced with TRACE, and sb-sprof's WITH-MARKER
+;;; forms.  As in the Firefox Profiler, they have a chart and a table, and
+;;; the stack chart shows those of programs above its stacks.  Older Lisps
+;;; don't record any.
+
+(defun slime-sprof--marker-end (profile marker)
+  "Return when MARKER ended, or if it didn't, when PROFILE did."
+  (or (nth 4 marker)
+      (max (nth 3 marker) (cdr (slime-sprof--full-range profile)))))
+
+(defun slime-sprof--marker-label (marker)
+  "Return MARKER's name, as the views show it."
+  (let ((name (nth 2 marker)))
+    (if (and slime-sprof-downcase-names (eq (nth 0 marker) :trace))
+        (slime-sprof--downcase-name name)
+      name)))
+
+(defun slime-sprof--marker-short-label (marker width)
+  "Return MARKER's name, without its package if WIDTH is too little."
+  (let ((label (slime-sprof--marker-label marker)))
+    (if (and (eq (nth 0 marker) :trace)
+             (> (string-width label) width)
+             (string-match "\\`[^][ ()|\":]+::?" label))
+        (substring label (match-end 0))
+      label)))
+
+(defun slime-sprof--format-bytes (bytes)
+  "Return BYTES as text."
+  (cl-loop for (unit . name) in '((1e9 . "GB") (1e6 . "MB") (1e3 . "kB"))
+           when (>= bytes unit)
+           return (format "%.1f %s" (/ bytes unit) name)
+           finally return (format "%d B" bytes)))
+
+(defun slime-sprof--marker-details (marker)
+  "Return what is known of MARKER besides its name and time, as text."
+  (cl-destructuring-bind (kind _thread _name _start end data) marker
+    (mapconcat
+     #'identity
+     (delq nil
+           (append
+            (pcase kind
+              (:gc
+               (let ((before (plist-get data :usage-before))
+                     (after (plist-get data :usage-after))
+                     (generation (plist-get data :generation)))
+                 (list (and before after
+                            (format "freed %s (%s → %s)"
+                                    (slime-sprof--format-bytes
+                                     (max 0 (- before after)))
+                                    (slime-sprof--format-bytes before)
+                                    (slime-sprof--format-bytes after)))
+                       (and generation (format "generation %d" generation))
+                       (and (plist-get data :thread)
+                            (format "ran in %s" (plist-get data :thread))))))
+              (:trace
+               (list "traced call"
+                     (and (plist-get data :non-local-exit) "non-local exit")))
+              (_ (list "marker")))
+            (list (and (null end) "still going when profiling stopped"))))
+     ", ")))
+
+(defun slime-sprof--marker-text (profile marker)
+  "Return a description of MARKER of PROFILE, for the echo area."
+  (let ((start (nth 3 marker))
+        (end (slime-sprof--marker-end profile marker)))
+    (format "%s: %s, %s, %s"
+            (slime-sprof--marker-label marker)
+            (slime-sprof--format-time (- end start))
+            (slime-sprof--range-label profile (cons start (max end (1+ start))))
+            (slime-sprof--marker-details marker))))
+
+(defun slime-sprof--markers (state &optional thread)
+  "Return the markers that STATE's views show, in order.
+They are those in its time range and thread, or THREAD if given, that
+match the search, if any.  GCs are in every thread, as they stop them all."
+  (let* ((profile (slime-sprof-state-profile state))
+         (range (slime-sprof--range state))
+         (thread (or thread (slime-sprof-state-thread state)))
+         (search (slime-sprof-state-search state))
+         (terms (and search
+                     (mapcar #'regexp-quote
+                             (split-string search "," t "[ \t]+"))))
+         (case-fold-search t))
+    (cl-loop for marker across (slime-sprof-profile-markers profile)
+             for (kind in name start) = marker
+             when (and (or (null thread) (eq kind :gc) (eql in thread))
+                       (or (null range)
+                           (and (< start (cdr range))
+                                (>= (slime-sprof--marker-end profile marker)
+                                    (car range))))
+                       (or (null terms)
+                           (cl-some (lambda (term) (string-match-p term name))
+                                    terms)))
+             collect marker)))
+
+(defun slime-sprof--no-markers-text (state)
+  "Say why STATE's marker views are empty."
+  (let ((profile (slime-sprof-state-profile state)))
+    (cond ((not (slime-sprof-profile-records-markers profile))
+           "This Lisp does not record markers (GCs, traced calls and such).
+They need a version of SBCL whose sb-sprof has MAP-MARKERS.")
+          ((> (length (slime-sprof-profile-markers profile)) 0)
+           "No markers here: see the thread, time range and search above.")
+          ((not (slime-sprof--times-known-p profile))
+           "No markers: they need to know when samples were taken.")
+          (t
+           "No markers.  These are recorded while profiling:
+- garbage collections;
+- calls to functions traced with TRACE: (trace foo :report nil) does not
+  print them;
+- (sb-sprof:with-marker (\"name\") ...) forms."))))
+
+;;; Drawing intervals
+
+(defun slime-sprof--marker-rows (profile markers)
+  "Arrange MARKERS of PROFILE in rows where they do not overlap.
+Those inside others go below them.  Return a list of lists of markers."
+  (let ((rows '()))                     ; (END . MARKERS), in order
+    (dolist (marker (sort (copy-sequence markers)
+                          (lambda (a b)
+                            (or (< (nth 3 a) (nth 3 b))
+                                (and (= (nth 3 a) (nth 3 b))
+                                     (> (slime-sprof--marker-end profile a)
+                                        (slime-sprof--marker-end profile b)))))))
+      (let* ((depth (or (cl-position-if (lambda (row)
+                                          (<= (car row) (nth 3 marker)))
+                                        rows)
+                        (length rows)))
+             (row (nth depth rows)))
+        (unless row
+          (setq row (list 0)
+                rows (append rows (list row))))
+        (setcar row (slime-sprof--marker-end profile marker))
+        (push marker (cdr row))))
+    (mapcar (lambda (row) (reverse (cdr row))) rows)))
+
+(defun slime-sprof--marker-face (marker alternate)
+  "Return the face of the box of MARKER.
+If ALTERNATE, it is a little darker, to tell it from the last one."
+  (if (eq (nth 0 marker) :gc)
+      'slime-sprof-gc-face
+    (let ((name (nth 2 marker)))
+      (list :background (if alternate
+                            (slime-sprof--hash-color name '(120 180 140)
+                                                     '(160 205 180))
+                          (slime-sprof--hash-color name '(145 205 165)
+                                                   '(185 230 205)))
+            :foreground "black"))))
+
+(defun slime-sprof--marker-line (profile markers range columns)
+  "Draw MARKERS of PROFILE, which do not overlap, as a line of text.
+The line is RANGE, split in COLUMNS slices of time.  Every marker takes up
+at least one, so short ones may hide others."
+  (let ((line (propertize (make-string columns ?\s) 'face 'default))
+        (slice (/ (- (cdr range) (car range)) (float columns)))
+        (alternate nil))
+    (dolist (marker markers)
+      (let* ((start (- (max (nth 3 marker) (car range)) (car range)))
+             (end (- (min (slime-sprof--marker-end profile marker) (cdr range))
+                     (car range)))
+             ;; Round both, so that one that starts as another ends does
+             ;; not cover its end.
+             (from (min (1- columns) (max 0 (round start slice))))
+             (to (min columns (max (1+ from) (round end slice))))
+             (label (if (>= (- to from) 3)
+                        (truncate-string-to-width
+                         (slime-sprof--marker-short-label marker (- to from))
+                         (- to from) nil ?\s "…")
+                      (make-string (- to from) ?\s))))
+        ;; Wide characters could make it longer.
+        (when (= (length label) (- to from))
+          (setq line (concat (substring line 0 from)
+                             (propertize
+                              label
+                              'face (slime-sprof--marker-face marker alternate)
+                              'slime-sprof-marker marker
+                              'mouse-face 'highlight
+                              'help-echo (slime-sprof--marker-text profile
+                                                                   marker))
+                             (substring line to))))
+        (setq alternate (not alternate))))
+    line))
+
+;;; Above the stack chart
+
+(defcustom slime-sprof-chart-markers t
+  "Whether the stack chart shows markers above its stacks.
+These are the calls to functions traced with TRACE, and the intervals
+that the program marked with sb-sprof's WITH-MARKER."
+  :type 'boolean
+  :set #'slime-sprof--set-and-refresh
+  :initialize #'custom-initialize-default
+  :group 'slime-sprof)
+
+(defconst slime-sprof--chart-marker-rows 6
+  "The most rows of markers above the stack chart.")
+
+(defvar-local slime-sprof--chart-marker-overlay nil
+  "The overlay that holds the markers above the stack chart.")
+
+(put 'slime-sprof--chart-marker-overlay 'permanent-local t)
+
+(defvar slime-flamegraph--root)
+(defvar slime-flamegraph-width)
+
+(defun slime-sprof--chart-delete-markers ()
+  "Remove the markers above the stack chart, if it has any."
+  (when slime-sprof--chart-marker-overlay
+    (delete-overlay slime-sprof--chart-marker-overlay)
+    (setq slime-sprof--chart-marker-overlay nil)))
+
+(defun slime-sprof--chart-draw-markers ()
+  "Show markers above the stack chart in the current buffer.
+This is for `slime-flamegraph-draw-hook': the time they span is that of
+the box zoomed into."
+  (slime-sprof--chart-delete-markers)
+  (when (and slime-sprof-chart-markers (eq slime-sprof--view 'stack-chart))
+    (let* ((state (slime-sprof--state))
+           (profile (slime-sprof-state-profile state))
+           (entry (and slime-flamegraph--root
+                       (profiler-calltree-entry slime-flamegraph--root)))
+           (range (or (and (stringp entry)
+                           (get-text-property 0 'slime-sprof-range entry))
+                      (slime-sprof--chart-range state)))
+           (window (get-buffer-window nil t))
+           (columns (max 10 (or slime-flamegraph-width
+                                (and window
+                                     (1- (slime-sprof--window-columns window)))
+                                80)))
+           (markers (cl-remove-if
+                     (lambda (marker)
+                       (or (eq (nth 0 marker) :gc)
+                           (>= (nth 3 marker) (cdr range))
+                           (< (slime-sprof--marker-end profile marker)
+                              (car range))))
+                     (slime-sprof--markers
+                      state (slime-sprof--timeline-thread state))))
+           (rows (slime-sprof--marker-rows profile markers))
+           (more (- (length rows) slime-sprof--chart-marker-rows)))
+      (when rows
+        (setq slime-sprof--chart-marker-overlay
+              (make-overlay (point-min) (point-min)))
+        (overlay-put
+         slime-sprof--chart-marker-overlay 'before-string
+         (concat
+          (cl-loop for row in rows
+                   repeat slime-sprof--chart-marker-rows
+                   concat (slime-sprof--marker-line profile row range columns)
+                   ;; Otherwise, it has the face of the box below.
+                   concat (propertize "\n" 'face 'default))
+          (if (> more 0)
+              (propertize (format "… %d more rows of markers\n" more)
+                          'face 'shadow)
+            "")))))))
+
+(defun slime-sprof-toggle-chart-markers ()
+  "Toggle `slime-sprof-chart-markers'."
+  (interactive)
+  (slime-sprof--toggle-option 'slime-sprof-chart-markers))
+
+;;; Marker chart and table
+
+(defvar slime-sprof-marker-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") 'slime-sprof-marker-zoom)
+    (define-key map [double-mouse-1] 'slime-sprof-marker-mouse-zoom)
+    (define-key map [mouse-2] 'slime-sprof-marker-mouse-zoom)
+    (define-key map "u" 'slime-sprof-marker-zoom-out)
+    (define-key map "^" 'slime-sprof-marker-zoom-out)
+    (define-key map "g" 'slime-sprof-marker-redisplay)
+    map)
+  "Keys shared by the marker chart and the marker table.")
+
+(define-derived-mode slime-sprof-marker-mode slime-sprof-view-mode
+  "slprof-markers"
+  "Parent mode of the marker chart and the marker table."
+  (add-hook 'post-command-hook #'slime-sprof--marker-echo nil t))
+
+(defvar slime-sprof-marker-chart-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "TAB") 'slime-sprof-next-marker)
+    (define-key map [backtab] 'slime-sprof-previous-marker)
+    map))
+
+(define-derived-mode slime-sprof-marker-chart-mode slime-sprof-marker-mode
+  "slprof-marker-chart"
+  "Mode for the marker chart: what happened when, by name.
+
+Each line is a name, and each box a garbage collection, a call to a
+function traced with TRACE, or a WITH-MARKER form of sb-sprof.  Boxes of
+the same name that overlap, as when a traced function calls itself, take
+up several lines.  Unlike samples, these times are exact.
+
+\\`RET' on a box shows only the time that it took, in every view, and \\`u'
+or \\`DEL' undoes that.  \\`TAB' moves to the next box.
+
+\\{slime-sprof-marker-chart-mode-map}"
+  (add-hook 'window-size-change-functions #'slime-sprof--marker-resized nil t))
+
+(defvar slime-sprof-marker-table-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "SPC") 'slime-sprof-marker-zoom)
+    (define-key map "O" 'slime-sprof-marker-cycle-sort)
+    (define-key map (kbd "TAB") 'next-line)
+    (define-key map [backtab] 'previous-line)
+    map))
+
+(define-derived-mode slime-sprof-marker-table-mode slime-sprof-marker-mode
+  "slprof-marker-table"
+  "Mode for the marker table: a line for each marker.
+
+These are garbage collections, calls to functions traced with TRACE, and
+the WITH-MARKER forms of sb-sprof.  \\`RET' shows only the time that the
+one at point took, in every view, and \\`u' or \\`DEL' undoes that.  \\`O',
+or clicking a column's title, sorts them.
+
+\\{slime-sprof-marker-table-mode-map}")
+
+(defvar-local slime-sprof--marker-sort 'start
+  "Column the marker table is sorted by: `start', `duration' or `name'.")
+
+(defvar-local slime-sprof--marker-echoed nil
+  "The marker that `slime-sprof--marker-echo' last described.")
+
+(defconst slime-sprof--marker-table-limit 2000
+  "The most lines of the marker table, as drawing many is slow.")
+
+(defun slime-sprof--marker-at-point ()
+  (or (get-text-property (point) 'slime-sprof-marker)
+      (user-error "No marker at point")))
+
+(defun slime-sprof--marker-echo ()
+  "Describe the box at point in the echo area, if point moved to it."
+  (when (eq slime-sprof--view 'marker-chart)
+    (let ((marker (get-text-property (point) 'slime-sprof-marker)))
+      (unless (eq marker slime-sprof--marker-echoed)
+        (setq slime-sprof--marker-echoed marker)
+        (when marker
+          (let ((message-log-max nil))
+            (message "%s" (slime-sprof--marker-text (slime-sprof--profile)
+                                                    marker))))))))
+
+(defun slime-sprof-marker-zoom ()
+  "Show only the time that the marker at point took, in every view."
+  (interactive)
+  (let* ((marker (slime-sprof--marker-at-point))
+         (state (slime-sprof--state))
+         (profile (slime-sprof-state-profile state))
+         (start (nth 3 marker))
+         (range (cons start (max (1+ start)
+                                 (slime-sprof--marker-end profile marker)))))
+    (unless (equal range (car (slime-sprof-state-ranges state)))
+      (slime-sprof--set-ranges (cons range (slime-sprof-state-ranges state))))
+    (message "Showing only %s; %s goes back"
+             (slime-sprof--marker-text profile marker)
+             (substitute-command-keys "\\[slime-sprof-marker-zoom-out]"))))
+
+(defun slime-sprof-marker-mouse-zoom (event)
+  "Show only the time that the marker clicked on took."
+  (interactive "e")
+  (mouse-set-point event)
+  (slime-sprof-marker-zoom))
+
+(defun slime-sprof-marker-zoom-out ()
+  "Undo the last zoom into a time range."
+  (interactive)
+  (unless (slime-sprof--pop-range)
+    (user-error "Not zoomed in")))
+
+(defun slime-sprof-marker-redisplay ()
+  "Redisplay the marker chart or table."
+  (interactive)
+  (slime-sprof--refresh))
+
+(defun slime-sprof-next-marker (&optional backward)
+  "Move to the next box of the marker chart.
+If BACKWARD, move to the previous one."
+  (interactive)
+  (let ((pos (point)) (found nil)
+        (here (get-text-property (point) 'slime-sprof-marker)))
+    (while (and pos (not found))
+      (setq pos (if backward
+                    (and (> pos (point-min))
+                         (previous-single-property-change
+                          pos 'slime-sprof-marker nil (point-min)))
+                  (next-single-property-change pos 'slime-sprof-marker)))
+      (let ((marker (and pos (get-text-property pos 'slime-sprof-marker))))
+        (if (and marker (not (eq marker here)))
+            (setq found pos)
+          (when (and backward (eql pos (point-min)))
+            (setq pos nil)))))
+    (if found
+        (goto-char found)
+      (user-error "No more markers"))))
+
+(defun slime-sprof-previous-marker ()
+  "Move to the previous box of the marker chart."
+  (interactive)
+  (slime-sprof-next-marker t))
+
+(defun slime-sprof--insert-no-markers (state)
+  (insert (replace-regexp-in-string
+           "^" "  " (slime-sprof--no-markers-text state))
+          "\n"))
+
+(defun slime-sprof--marker-goto (marker line column)
+  "Go to MARKER, if it is drawn, or else to LINE and COLUMN."
+  (let ((pos (and marker (text-property-any (point-min) (point-max)
+                                            'slime-sprof-marker marker))))
+    (if pos
+        (goto-char pos)
+      (goto-char (point-min))
+      (forward-line (1- line))
+      (move-to-column column))
+    (dolist (window (get-buffer-window-list nil nil t))
+      (set-window-point window (point)))))
+
+(defvar-local slime-sprof--marker-layout nil
+  "The `slime-sprof--marker-chart-layout' of the marker chart drawn.")
+
+(defun slime-sprof--marker-chart-layout (state)
+  "Return (LABEL-WIDTH COLUMNS) for the marker chart of STATE.
+They are those of the timeline, if it is above.  Otherwise, LABEL-WIDTH is
+nil, and COLUMNS is the width of the window."
+  (let* ((buffer (get-buffer (slime-sprof--buffer-name state)))
+         (window (and buffer (get-buffer-window buffer t)))
+         (strip (get-buffer (slime-sprof--buffer-name state 'timeline)))
+         (above (and strip (get-buffer-window strip t)))
+         (columns (and strip (buffer-local-value 'slime-sprof--strip-columns
+                                                 strip))))
+    (if (and window above (> columns 0)
+             (= (window-total-width window) (window-total-width above)))
+        (list (buffer-local-value 'slime-sprof--strip-label-width strip)
+              columns)
+      (list nil (if window (slime-sprof--window-columns window) 80)))))
+
+(defun slime-sprof--marker-chart-refresh ()
+  "Redraw the marker chart.
+Line it up with the timeline, if that is above."
+  (let* ((inhibit-read-only t)
+         (state (slime-sprof--state))
+         (profile (slime-sprof-state-profile state))
+         (markers (slime-sprof--markers state))
+         (old (get-text-property (point) 'slime-sprof-marker))
+         (line (line-number-at-pos))
+         (column (current-column))
+         (names '())
+         (groups (make-hash-table :test 'equal)))
+    (dolist (marker markers)
+      (let ((key (list (eq (nth 0 marker) :gc)
+                       (slime-sprof--marker-label marker))))
+        (unless (gethash key groups) (push key names))
+        (push marker (gethash key groups))))
+    ;; GCs first.
+    (setq names (cl-stable-sort (nreverse names)
+                                (lambda (a b) (and (car a) (not (car b))))))
+    (erase-buffer)
+    (slime-sprof--setup-lines)
+    (if (null markers)
+        (slime-sprof--insert-no-markers state)
+      (let* ((layout (slime-sprof--marker-chart-layout state))
+             (aligned (nth 0 layout))
+             (window (get-buffer-window nil t))
+             (width (or aligned
+                        (min 30 (1+ (cl-loop for (_ name) in names
+                                             maximize (string-width name))))))
+             (columns (if aligned (nth 1 layout)
+                        (max 10 (- (nth 1 layout) width 1))))
+             (range (slime-sprof--chart-range state)))
+        ;; The graphs and the timeline have no left fringe.
+        (when aligned (set-window-fringes window 0 nil))
+        (setq slime-sprof--marker-layout layout)
+        (insert (propertize (concat (make-string width ?\s)
+                                    (slime-sprof--strip-ruler profile range
+                                                              columns))
+                            'face 'shadow)
+                "\n")
+        (dolist (key names)
+          (let* ((name (nth 1 key))
+                 (group (nreverse (gethash key groups)))
+                 (total (cl-loop for marker in group
+                                 sum (- (slime-sprof--marker-end profile marker)
+                                        (nth 3 marker)))))
+            (cl-loop
+             for row in (slime-sprof--marker-rows profile group)
+             for first = t then nil
+             do (insert (propertize
+                         (truncate-string-to-width
+                          (if first
+                              (concat (truncate-string-to-width
+                                       name (1- width) nil nil "…")
+                                      " ")
+                            "")
+                          width nil ?\s)
+                         'help-echo (format "%s: %d, %s in all" name
+                                            (length group)
+                                            (slime-sprof--format-time total)))
+                        (slime-sprof--marker-line profile row range columns)
+                        "\n"))))))
+    (slime-sprof--marker-goto old line column)))
+
+(defconst slime-sprof--marker-table-columns "%10s %10s  "
+  "The format of the marker table's columns: start and duration.")
+
+(defun slime-sprof--marker-table-refresh ()
+  "Redisplay the marker table, keeping point on the same marker."
+  (let* ((inhibit-read-only t)
+         (state (slime-sprof--state))
+         (profile (slime-sprof-state-profile state))
+         (markers (slime-sprof--markers state))
+         (old (get-text-property (point) 'slime-sprof-marker))
+         (line (line-number-at-pos))
+         (column (current-column))
+         (stripe (slime-sprof--stripe-face))
+         (threads (slime-sprof-profile-threads profile))
+         (left-out (- (length markers) slime-sprof--marker-table-limit))
+         (origin (and markers (car (slime-sprof--full-range profile)))))
+    (cl-flet ((duration (marker)
+                (- (slime-sprof--marker-end profile marker) (nth 3 marker))))
+      (pcase slime-sprof--marker-sort
+        (`duration (setq markers (cl-stable-sort markers #'> :key #'duration)))
+        (`name (setq markers (cl-stable-sort
+                              markers #'string<
+                              :key #'slime-sprof--marker-label))))
+      (erase-buffer)
+      (slime-sprof--setup-lines)
+      (when (null markers)
+        (slime-sprof--insert-no-markers state))
+      (let ((width (cl-loop with width = 0
+                            for marker in markers
+                            repeat slime-sprof--marker-table-limit
+                            do (setq width (max width
+                                                (string-width
+                                                 (slime-sprof--marker-label
+                                                  marker))))
+                            finally return (min 50 width))))
+        (cl-loop
+         for marker in markers
+         for n from 1 to slime-sprof--marker-table-limit
+         do (let ((start (point))
+                  (label (slime-sprof--marker-label marker))
+                  (thread (and (not (eq (nth 0 marker) :gc))
+                               (null (slime-sprof-state-thread state))
+                               (nth 1 marker))))
+              (insert (propertize
+                       (format slime-sprof--marker-table-columns
+                               ;; It may begin before the first sample.
+                               (let ((time (- (nth 3 marker) origin)))
+                                 (concat (if (< time 0) "-" "")
+                                         (slime-sprof--format-time (abs time))))
+                               (slime-sprof--format-time (duration marker)))
+                       'face 'slime-sprof-number-face)
+                      (propertize
+                       (truncate-string-to-width label width nil ?\s "…")
+                       'face (and (eq (nth 0 marker) :gc)
+                                  'slime-sprof-foreign-face)
+                       'mouse-face 'highlight
+                       'help-echo (concat (slime-sprof--marker-text profile
+                                                                    marker)
+                                          "\nmouse-2: show only this time"))
+                      "  "
+                      (propertize
+                       (concat (slime-sprof--marker-details marker)
+                               (and thread
+                                    (format ", in %s" (aref threads thread))))
+                       'face 'shadow)
+                      "\n")
+              (put-text-property start (point) 'slime-sprof-marker marker)
+              (when (and stripe (cl-evenp n))
+                (add-face-text-property start (point) stripe t)))))
+      (when (> left-out 0)
+        (insert (propertize (format "  … %d more: choose a time range, a \
+thread or a search\n" left-out)
+                            'face 'shadow))))
+    (slime-sprof--marker-goto old line column)))
+
+(defun slime-sprof-marker-cycle-sort ()
+  "Sort the marker table by the next column."
+  (interactive)
+  (setq slime-sprof--marker-sort
+        (pcase slime-sprof--marker-sort
+          (`start 'duration) (`duration 'name) (_ 'start)))
+  (message "Sorted by %s" slime-sprof--marker-sort)
+  (slime-sprof--marker-table-refresh))
+
+(defun slime-sprof--marker-resized (window)
+  "Redraw the marker chart in WINDOW if the window's width changed."
+  (when (windowp window)
+    (with-current-buffer (window-buffer window)
+      (when (eq slime-sprof--view 'marker-chart)
+        (slime-sprof--marker-chart-align (slime-sprof--state))))))
+
+(defun slime-sprof--marker-chart-align (state)
+  "Redraw STATE's marker chart, if it is shown and its layout changed."
+  (let ((buffer (get-buffer (slime-sprof--buffer-name state))))
+    (when (and buffer
+               (eq (buffer-local-value 'slime-sprof--view buffer) 'marker-chart)
+               (get-buffer-window buffer t))
+      (with-current-buffer buffer
+        (unless (equal slime-sprof--marker-layout
+                       (slime-sprof--marker-chart-layout state))
+          (slime-sprof--marker-chart-refresh))))))
+
+(defun slime-sprof-marker-chart (&optional reload)
+  "Show the marker chart of the last profile, as in the Firefox Profiler.
+It is a timeline of garbage collections, of calls to functions traced
+with TRACE, and of the WITH-MARKER forms of sb-sprof.  It needs an SBCL
+whose sb-sprof records them.
+
+Called from outside the profile views, or with prefix argument RELOAD,
+fetch the profile from Lisp first."
+  (interactive "P")
+  (slime-sprof--call-with-profile
+   reload (lambda (state) (slime-sprof--show 'marker-chart state))))
+
+(defun slime-sprof-marker-table (&optional reload)
+  "Show the markers of the last profile in a table.
+See `slime-sprof-marker-chart' for what they are.
+
+Called from outside the profile views, or with prefix argument RELOAD,
+fetch the profile from Lisp first."
+  (interactive "P")
+  (slime-sprof--call-with-profile
+   reload (lambda (state) (slime-sprof--show 'marker-table state))))
+
 ;;;;; Menu bar
 
 (defun slime-sprof--toggle-option (symbol)
@@ -4845,6 +5699,8 @@ WINDOW is the timeline's; the mouse may be in another."
     ["Function list" slime-sprof-function-list]
     ["Stack chart" slime-sprof-stack-chart
      :active (slime-sprof--flamegraph-available-p)]
+    ["Marker chart" slime-sprof-marker-chart]
+    ["Marker table" slime-sprof-marker-table]
     ["Timeline" slime-sprof-timeline
      :style toggle
      :selected slime-sprof-show-timeline
@@ -4921,6 +5777,8 @@ WINDOW is the timeline's; the mouse may be in another."
       :style toggle
       :active (slime-sprof--flamegraph-available-p)
       :selected (slime-sprof--side-graphs-p)]
+     ["Markers above the stack chart" slime-sprof-toggle-chart-markers
+      :style toggle :selected slime-sprof-chart-markers]
      ["Lower-case names" slime-sprof-toggle-downcase-names
       :style toggle :selected slime-sprof-downcase-names]
      ["Highlight line" slime-sprof-toggle-highlight-line
@@ -4978,7 +5836,10 @@ WINDOW is the timeline's; the mouse may be in another."
               :start-time (slime-sprof-profile-start-time profile)
               :implementation (slime-sprof-profile-implementation profile)
               :internal-packages (slime-sprof-profile-internal-packages
-                                  profile))))))
+                                  profile)
+              :markers (append (slime-sprof-profile-markers profile) nil)
+              :records-markers (slime-sprof-profile-records-markers
+                                profile))))))
 
 (defun slime-sprof--report (state &optional limit min-percent)
   "Return a human readable report of what STATE's views show.
@@ -5195,8 +6056,103 @@ sends it nowhere unless told to upload it."
   '((:lisp "Lisp" "yellow")
     (:foreign "Foreign" "purple")
     (:assembly "Assembly" "lightblue")
+    (:gc "GC" "orange")
     (:unknown "Other" "grey"))
-  "The categories of the kinds of functions: (KIND NAME COLOR).")
+  "The categories of the kinds of functions: (KIND NAME COLOR).
+The Firefox Profiler draws UserTiming markers in the first one's color.")
+
+(defconst slime-sprof--firefox-marker-schema
+  '[((name . "GC")
+     (tooltipLabel . "GC") (chartLabel . "GC")
+     (tableLabel . "{marker.data.details}")
+     (description . "A garbage collection.  All Lisp threads stop, and no \
+samples are taken.")
+     (display . ["marker-chart" "marker-table" "timeline-overview"])
+     (fields . [((key . "details") (label . "Details") (format . "string"))
+                ((key . "before") (label . "Heap usage before")
+                 (format . "bytes"))
+                ((key . "after") (label . "Heap usage after")
+                 (format . "bytes"))]))
+    ((name . "UserTiming")
+     (tooltipLabel . "{marker.data.name}") (chartLabel . "{marker.data.name}")
+     (tableLabel . "{marker.data.details}")
+     (description . "A call to a function traced with TRACE, or an \
+SB-SPROF:WITH-MARKER form.")
+     (display . ["marker-chart" "marker-table"])
+     (fields . [((key . "name") (label . "Name") (format . "string"))
+                ((key . "details") (label . "Details")
+                 (format . "string"))]))]
+  "The types of our markers, for the Firefox Profiler.
+Its stack chart can show UserTiming ones above the stacks.")
+
+(defun slime-sprof--firefox-markers (markers intern)
+  "Return MARKERS in the Firefox Profiler's format.
+INTERN is as for `slime-sprof--firefox-thread'."
+  (cl-flet ((gc-p (marker) (eq (nth 0 marker) :gc))
+            (column (function) (vconcat (mapcar function markers))))
+    `((data
+       . ,(column
+           (lambda (marker)
+             (let ((data (nth 5 marker)))
+               (if (gc-p marker)
+                   `((type . "GC")
+                     (details . ,(slime-sprof--marker-details marker))
+                     ,@(and (plist-get data :usage-before)
+                            `((before . ,(plist-get data :usage-before))
+                              (after . ,(plist-get data :usage-after)))))
+                 `((type . "UserTiming") (entryType . "measure")
+                   (name . ,(slime-sprof--marker-label marker))
+                   (details . ,(slime-sprof--marker-details marker))))))))
+      (name . ,(column (lambda (marker)
+                         (funcall intern (slime-sprof--marker-label marker)))))
+      (startTime . ,(column (lambda (marker) (/ (nth 3 marker) 1000.0))))
+      (endTime . ,(column (lambda (marker)
+                            (if (nth 4 marker) (/ (nth 4 marker) 1000.0)
+                              :null))))
+      ;; 1 is an interval, and 2 the start of one whose end is unknown.
+      (phase . ,(column (lambda (marker) (if (nth 4 marker) 1 2))))
+      (category . ,(column (lambda (marker)
+                             (if (gc-p marker)
+                                 (cl-position :gc slime-sprof--firefox-categories
+                                              :key #'car)
+                               0))))
+      (length . ,(length markers)))))
+
+(defun slime-sprof--firefox-thread-markers (profile index samples)
+  "Return the markers to show in thread INDEX of PROFILE.
+SAMPLES are its samples.  GCs are in all the threads that seem to have
+been alive, as the Firefox Profiler shows the markers of one thread."
+  (let ((first (nth 1 (car samples)))
+        (last (nth 1 (car (last samples)))))
+    (cl-loop for marker across (slime-sprof-profile-markers profile)
+             for (kind thread _ start) = marker
+             when (or (eql thread index)
+                      (and (eq kind :gc)
+                           first
+                           (<= start last)
+                           (<= first (slime-sprof--marker-end profile marker))))
+             collect marker)))
+
+(defun slime-sprof--firefox-gaps (profile samples)
+  "Return SAMPLES with one without a stack where each GC pause began.
+Otherwise, as the Firefox Profiler takes a sample to last until the next
+one, whatever ran before the GC would seem to last as long as it did."
+  (let ((pauses (append (slime-sprof--pauses profile) nil))
+        (result '()))
+    (dolist (sample samples (nreverse result))
+      (while (and pauses (< (car (car pauses)) (nth 1 sample)))
+        (let ((start (car (pop pauses)))
+              (previous (car result)))
+          (when (and previous (< (nth 1 previous) start))
+            (push (list [] start
+                        ;; Leave CPU time used since then to the next
+                        ;; sample, if this thread ran the GC.
+                        (and (nth 2 previous) (nth 2 sample)
+                             (min (nth 2 sample)
+                                  (+ (nth 2 previous)
+                                     (- start (nth 1 previous))))))
+                  result))))
+      (push sample result))))
 
 (defun slime-sprof--location-file (location)
   "Return the file of source LOCATION, as Lisp names it, or nil."
@@ -5268,11 +6224,13 @@ sampled at regular intervals, with equal stacks together."
   "Return the name and version of the Lisp that PROFILE is from."
   (or (slime-sprof-profile-implementation profile) "Lisp"))
 
-(defun slime-sprof--firefox-thread (profile index samples intern lines)
+(defun slime-sprof--firefox-thread (profile index samples intern lines
+                                            &optional markers)
   "Return thread INDEX of PROFILE in the Firefox Profiler's format.
 SAMPLES are its samples: see `slime-sprof--firefox-samples'.  INTERN is
 a function that returns the index of a string in the profile's string
-table.  LINES are the lines of the functions' sources."
+table.  LINES are the lines of the functions' sources, and MARKERS the
+thread's markers."
   (let ((func-ids (make-hash-table))
         (funcs '())
         (resource-ids (make-hash-table :test 'equal))
@@ -5318,10 +6276,7 @@ table.  LINES are the lines of the functions' sources."
                                             (or (and (< f (length lines))
                                                      (aref lines f))
                                                 :null))
-                                          funcs)))
-             (no-markers '((data . []) (name . []) (startTime . [])
-                           (endTime . []) (phase . []) (category . [])
-                           (length . 0))))
+                                          funcs))))
         (setq resources (nreverse resources))
         `((processType . "default")
           (processStartupTime . 0)
@@ -5381,7 +6336,8 @@ table.  LINES are the lines of the functions' sources."
                                             (or (car stack) :null))
                                           stacks)))
               (length . ,(length stacks))))
-          (markers . ,no-markers)
+          (showMarkersInTimeline . t)
+          (markers . ,(slime-sprof--firefox-markers markers intern))
           (samples
            . ((stack . ,(vconcat (nreverse sample-stacks)))
               (time . ,(vconcat (mapcar (lambda (sample)
@@ -5415,9 +6371,13 @@ whatever the views show."
                          (puthash string (hash-table-count string-ids)
                                   string-ids)))))
          (samples (slime-sprof--firefox-samples profile))
-         ;; Leave out threads without samples.
+         (markers (cl-loop for i from 0 below (length samples)
+                           collect (slime-sprof--firefox-thread-markers
+                                    profile i (aref samples i))))
+         ;; Leave out threads without anything to show.
          (threads (cl-loop for i from 0 below (length samples)
-                           when (aref samples i) collect i)))
+                           when (or (aref samples i) (nth i markers))
+                           collect i)))
     `((meta
        . ((interval . ,(* 1000.0 (or (slime-sprof-profile-interval profile)
                                      0.01)))
@@ -5433,7 +6393,7 @@ whatever the views show."
                                       (color . ,(nth 2 category))
                                       (subcategories . ["Other"])))
                                   slime-sprof--firefox-categories)))
-          (markerSchema . [])
+          (markerSchema . ,slime-sprof--firefox-marker-schema)
           (sampleUnits . ((time . "ms") (eventDelay . "ms")
                           (threadCPUDelta . "µs")))
           (symbolicationNotSupported . t)
@@ -5446,7 +6406,10 @@ whatever the views show."
       (libs . [])
       (threads . ,(vconcat (mapcar (lambda (i)
                                      (slime-sprof--firefox-thread
-                                      profile i (aref samples i) intern lines))
+                                      profile i
+                                      (slime-sprof--firefox-gaps
+                                       profile (aref samples i))
+                                      intern lines (nth i markers)))
                                    threads)))
       ;; After the threads, which add to it.
       (shared . ((stringArray . ,(vconcat (nreverse strings))))))))
@@ -5556,10 +6519,16 @@ Firefox Profiler instead, export the profile to a .json file with
    reload
    (lambda (state)
      (browse-url
-      (format "%s/from-url/%s"
+      (format "%s/from-url/%s%s"
               (string-remove-suffix "/" slime-sprof-firefox-profiler-url)
               (url-hexify-string
                (slime-sprof--firefox-serve
-                (slime-sprof--firefox-json state))))))))
+                (slime-sprof--firefox-json state)))
+              ;; Its stack chart doesn't show these by default.
+              (if (cl-some (lambda (marker) (not (eq (nth 0 marker) :gc)))
+                           (slime-sprof-profile-markers
+                            (slime-sprof-state-profile state)))
+                  "/?showUserTimings"
+                ""))))))
 
 (provide 'slime-fancy-sprof)

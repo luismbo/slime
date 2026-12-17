@@ -6,7 +6,9 @@
 ;;
 ;; This does nothing useful, but its profile has something for each of
 ;; slime-fancy-sprof's views to show: phases of different work, deep
-;; recursion, sleeping, and threads that start, wait for others and end.
+;; recursion, sleeping, garbage collection, and threads that start, wait
+;; for others and end.  If sb-sprof can record markers, it marks the phases
+;; and traces some functions.
 ;; It is loaded the first time that the demo is run.
 ;;
 ;;; Code:
@@ -23,6 +25,17 @@
   (:export #:profile #:run))
 
 (in-package :sprof-demo)
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun markers-supported-p ()
+    "Whether this version of sb-sprof can record markers."
+    (and (find-symbol "WITH-MARKER" :sb-sprof) t)))
+
+(defmacro with-marker ((name) &body body)
+  "Mark the time that BODY takes as NAME, if sb-sprof can."
+  (if (markers-supported-p)
+      `(,(find-symbol "WITH-MARKER" :sb-sprof) (,name) ,@body)
+      `(progn ,@body)))
 
 (defun fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
 
@@ -54,13 +67,40 @@
 (defun phase-2 () (dotimes (i 3) (crunch) (sort-stuff) (wait-for-disk)))
 (defun phase-3 () (dotimes (i 3) (hash-stuff) (deep-walk 60)))
 
+(defvar *index* nil)
+
+(defun build-index ()
+  "Keep many conses, so that garbage collections take a while."
+  (setf *index* (loop repeat 1500000 for i from 0 collect (list i))))
+
+(defun phase-4 ()
+  (build-index)
+  (sb-ext:gc)
+  (fib 30)
+  (setf *index* nil)
+  (sb-ext:gc :full t))
+
 (defun work ()
-  (phase-1) (wait-for-disk) (phase-2) (phase-3) (wait-for-disk) (phase-1)
+  (with-marker ("warm up") (phase-1) (wait-for-disk))
+  (with-marker ("crunch numbers")
+    (phase-2)
+    (with-marker ("hash and recurse") (phase-3)))
+  (with-marker ("index, then clean up") (phase-4))
+  (with-marker ("finish") (wait-for-disk) (phase-1))
   nil)
+
+(defun handle-request (n)
+  "Compute something, but give up on some requests."
+  (fib 28)
+  (when (= (mod n 5) 3)
+    (throw 'request-failed nil))
+  (fib 25))
 
 (defun serve-requests ()
   "Mostly idle: a burst of work for each request."
-  (dotimes (i 12) (wait-for-network) (fib 28)))
+  (dotimes (i 16)
+    (wait-for-network)
+    (catch 'request-failed (handle-request i))))
 
 (defun consume (queue)
   "Blocked on QUEUE until there is a job."
@@ -82,10 +122,22 @@
     (sb-thread:join-thread consumer)
     nil))
 
+(defparameter *traced* '(crunch sort-stuff hash-stuff handle-request)
+  "Functions to trace while profiling, so that their calls are marked.")
+
 (defun profile ()
   "Run the demo, profiling wall-clock time."
-  (swank:swank-sprof-start :mode :time)
-  (unwind-protect (run)
-    (swank:swank-sprof-stop)))
+  (let ((traced (and (markers-supported-p)
+                     (set-difference *traced* (trace)))))
+    ;; Printing nothing.
+    (when traced
+      (eval `(trace :report nil ,@traced)))
+    (unwind-protect
+         (progn
+           (swank:swank-sprof-start :mode :time)
+           (unwind-protect (run)
+             (swank:swank-sprof-stop)))
+      (when traced
+        (eval `(untrace ,@traced))))))
 
 (provide :swank-sprof-demo)

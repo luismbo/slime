@@ -3189,6 +3189,14 @@ usage of each thread over time.  It needs samples whose time was
 recorded, as the stack chart does, but works in any version of Emacs;
 see below.
 
+@cmditem{slime-sprof-marker-chart}
+Show the marker chart: a timeline of garbage collections, calls to
+traced functions and code that the program marked, by name; see below.
+
+@cmditem{slime-sprof-marker-table}
+Show the same markers in a table, with their start, duration and
+details, such as how much memory a garbage collection freed.
+
 @cmditem{slime-sprof-firefox-profiler}
 Open the profile in the @uref{https://profiler.firefox.com, Firefox
 Profiler}, in a web browser.  It gets every sample, without the
@@ -3233,6 +3241,10 @@ available (it is part of Emacs 28 and later).
 Switch to the call tree, flame graph, function list or stack chart view.
 @kbditem{5, slime-sprof-timeline}
 Show or hide the timeline.
+@item 6, 7
+Switch to the marker chart or the marker table.
+@kbditem{e, slime-sprof-toggle-chart-markers}
+Show or hide markers above the stack chart.
 @kbditem{o, slime-sprof-other-view}
 Go to the timeline, showing it if needed, or from there back to the view.
 @kbditem{z, slime-sprof-toggle-full-frame}
@@ -3369,6 +3381,37 @@ Clicking a thread's name, or @kbd{SPC}, shows only its samples;
 of every thread.  The stack chart shows a single thread, the busiest one if
 none was selected, and the timeline then marks that one.
 
+Samples do not tell when something began, and there are none during
+garbage collection.  For that there are @dfn{markers}, which newer
+versions of SBCL record while profiling:
+
+@itemize
+@item
+garbage collections, which stop every thread;
+@item
+calls to functions traced with @code{trace}, whatever their
+@code{:report} option.  @code{(trace foo :report nil)} marks calls
+without printing them.  Tracing functions that are called very often
+slows them down;
+@item
+code in @code{sb-sprof:with-marker} forms, as in
+@code{(sb-sprof:with-marker ("load") (load-config))}.
+@end itemize
+
+The marker chart and table show them, for the selected thread and time
+range; @kbd{s} shows only those whose name matches.  @kbd{RET} on one shows
+just the time that it took, in every view, and @kbd{u} goes back.  In the
+chart, @kbd{TAB} and @kbd{S-TAB} move between them, and in the table,
+@kbd{O} changes the sort column.
+
+The stack chart has boxes for garbage collections, and shows the other
+markers above the stacks, as an outline of the program.  The timeline
+gives slices of time spent collecting garbage another background, and
+the header lines tell how much of the time shown that was.  The Firefox
+Profiler gets the markers too.  In a version of SBCL that does not record
+them, all this is left out, and whatever ran after a garbage collection
+seems to have taken that long when profiling wall-clock time.
+
 @kbd{q} quits the view, along with its timeline, callers and callees and
 function description; in the callers and callees, it goes back to the
 function list.  If the profile takes up the whole frame, the windows
@@ -3384,6 +3427,8 @@ views also have a @samp{Profile} menu in the menu bar, whose
 Show the timeline above the other views (off by default).  It shows up to
 @code{slime-sprof-timeline-max-threads} threads at once, and scrolls if
 there are more.
+@item slime-sprof-chart-markers
+Show markers above the stack chart (on by default), as @kbd{e} does.
 @item slime-sprof-full-frame
 Make profiles take up the whole frame when they are opened (off by
 default), as @kbd{z} does.

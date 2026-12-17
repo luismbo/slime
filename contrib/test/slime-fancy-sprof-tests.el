@@ -1019,8 +1019,8 @@ loaded profiles get buffers of their own."
                           'thread)))
             (should (equal (mapcar #'car (slime-sprof-tests--view-menu))
                            '("Call tree" "Inverted call tree" "Flame graph"
-                             "Function list" "Stack chart" "Timeline"
-                             "Full frame")))
+                             "Function list" "Stack chart" "Marker chart"
+                             "Marker table" "Timeline" "Full frame")))
             (pcase-dolist (`(,label ,enabled ,marked)
                            (slime-sprof-tests--view-menu))
               (should (eq marked (equal label "Call tree")))
@@ -1813,6 +1813,242 @@ Its stacks are m a b, m, m a, m a b, m b, m, m a."
               (should (equal (slime-sprof--buffers state) (list main)))
               (should-not (get-buffer-window main))))
         (slime-sprof-tests--kill-buffers)))))
+
+;;; Markers.  Thread 0 runs main for 100 ms, with a sample every 10 ms,
+;;; but for a GC from 32 to 68 ms, which it runs, and which stops thread 1.
+
+(defun slime-sprof-tests--marked-profile (&rest properties)
+  "Return a profile with markers, with PROPERTIES overriding its data."
+  (slime-sprof--parse-profile
+   (append
+    properties
+    '(:mode :time
+      :interval 0.01
+      :threads ("main thread" "worker")
+      :functions (("MAIN" "CL-USER" :lisp) ("WAIT" "CL-USER" :lisp))
+      :stacks ((0 nil) (1 nil))
+      :samples ((0 0 7) (1 1 7))
+      :timeline ((0 0 7) (1 1 7))
+      :wall-times (10000 20000 30000 70000 80000 90000 100000
+                   10000 20000 30000 70000 80000 90000 100000)
+      :cpu-times (10000 20000 30000 70000 80000 90000 100000
+                  0 0 0 0 0 0 0)
+      :records-markers t
+      :markers ((:user 0 "phase" 5000 95000 nil)
+                (:trace 0 "FOO" 12000 28000 nil)
+                (:trace 0 "FOO" 14000 20000 (:non-local-exit t))
+                (:gc 0 "GC" 32000 68000
+                     (:thread "main thread" :generation 1
+                      :usage-before 5000000 :usage-after 2000000))
+                (:trace 1 "BAR" 75000 nil nil))))))
+
+(define-slime-ert-test sprof-gc-pauses ()
+  "GC pauses are left out of samples' time, and not counted twice."
+  (let ((profile (slime-sprof-tests--marked-profile)))
+    (should (equal (slime-sprof--pauses-between profile 0 50000)
+                   '((32000 . 50000))))
+    (should (null (slime-sprof--pauses-between profile 68000 90000)))
+    (should (equal (slime-sprof--running-ranges profile 30000 70000)
+                   '((30000 . 32000) (68000 . 70000))))
+    ;; The sample at 70 ms is there twice, but counts once.
+    (should (equal (mapcar (lambda (sample) (cons (nth 1 sample) (nth 2 sample)))
+                           (slime-sprof--thread-samples-between
+                            profile 0 '(30000 . 80000)))
+                   '((30000 . 32000) (68000 . 70000) (70000 . 80000))))
+    (should (equal (slime-sprof--samples-between profile '(30000 . 80000))
+                   [[[0] 0 2] [[1] 1 2]]))
+    (should (null (slime-sprof--sample-at profile 0 '(40000 . 42000))))
+    (should (equal (nth 1 (slime-sprof--sample-at profile 0 '(68000 . 69000)))
+                   70000))
+    ;; The thread that ran the GC used the CPU for it, and the other didn't.
+    (let ((usage (slime-sprof--cpu-usage profile '(32000 . 68000) 1)))
+      (should (> (aref (aref usage 0) 0) 0.95))
+      (should (= (aref (aref usage 1) 0) 0.0)))
+    (should (equal (slime-sprof--paused-shares profile '(0 . 100000) 4)
+                   [0.0 0.72 0.72 0.0]))
+    (should (string-match-p
+             "GC 36.0 ms (40%)"
+             (slime-sprof--breadcrumbs
+              (slime-sprof--make-state profile nil))))))
+
+(define-slime-ert-test sprof-chart-gc ()
+  "The stack chart has a box for a GC, which ends the calls before it."
+  (let* ((profile (slime-sprof-tests--marked-profile))
+         (root (car (slime-sprof--stack-chart-tree
+                     (slime-sprof--transform-samples
+                      profile
+                      :samples (vconcat
+                                (mapcar (lambda (sample)
+                                          (vector (car sample) 0 (cdr sample)))
+                                        (slime-sprof--thread-samples-between
+                                         profile 0 '(0 . 120000)))))
+                     '(0 . 120000)
+                     (slime-sprof--pauses-between profile 0 120000)))))
+    (should (equal (mapcar (lambda (node)
+                             (list (slime-sprof-node-func node)
+                                   (slime-sprof-node-start node)
+                                   (slime-sprof-node-end node)))
+                           (slime-sprof-node-children root))
+                   '((0 0 32000) (:gc 32000 68000) (0 68000 100000)
+                     (nil 100000 120000))))))
+
+(define-slime-ert-test sprof-marker-rows ()
+  "Markers inside others go in rows below them."
+  (let* ((profile (slime-sprof-tests--marked-profile))
+         (state (slime-sprof--make-state profile nil)))
+    (should (equal (mapcar (lambda (row) (mapcar #'cl-third row))
+                           (slime-sprof--marker-rows
+                            profile (slime-sprof--markers state 0)))
+                   '(("phase") ("FOO" "GC") ("FOO"))))
+    ;; GCs are in every thread.
+    (should (equal (mapcar #'cl-third (slime-sprof--markers state 1))
+                   '("GC" "BAR")))
+    (setf (slime-sprof-state-search state) "ba, ph")
+    (should (equal (mapcar #'cl-third (slime-sprof--markers state))
+                   '("phase" "BAR")))
+    (setf (slime-sprof-state-search state) nil
+          (slime-sprof-state-ranges state) '((0 . 13000)))
+    (should (equal (mapcar #'cl-third (slime-sprof--markers state))
+                   '("phase" "FOO")))
+    (let ((line (slime-sprof--marker-line
+                 profile (slime-sprof--markers state) '(0 . 100000) 50)))
+      (should (= (length line) 50))
+      (should (equal (cl-third (get-text-property 20 'slime-sprof-marker line))
+                     "phase")))))
+
+(define-slime-ert-test sprof-marker-views ()
+  "The marker chart and table show markers, and zoom into them."
+  (let ((state (slime-sprof--make-state (slime-sprof-tests--marked-profile)
+                                        nil))
+        (slime-sprof-show-timeline t)
+        (slime-sprof-downcase-names nil))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (with-current-buffer (slime-sprof--show 'marker-chart state)
+              (should (derived-mode-p 'slime-sprof-marker-chart-mode))
+              (should (equal (cl-loop for line in (split-string
+                                                   (buffer-string) "\n" t)
+                                      collect (car (split-string line)))
+                             ;; The inner call of FOO has its own line.
+                             '("╷0" "GC" "phase" "FOO" "FOO" "BAR")))
+              (goto-char (point-min))
+              (slime-sprof-next-marker)
+              (should (eq (car (slime-sprof--marker-at-point)) :gc))
+              (slime-sprof-next-marker)
+              (should (equal (nth 2 (slime-sprof--marker-at-point)) "phase"))
+              (slime-sprof-previous-marker)
+              (should (eq (car (slime-sprof--marker-at-point)) :gc))
+              (slime-sprof-marker-zoom)
+              (should (equal (slime-sprof--range state) '(32000 . 68000)))
+              (slime-sprof-marker-zoom-out)
+              (should (null (slime-sprof--range state))))
+            (with-current-buffer (slime-sprof--show 'marker-table state)
+              (should (derived-mode-p 'slime-sprof-marker-table-mode))
+              (should (= (count-lines (point-min) (point-max)) 5))
+              (goto-char (point-min))
+              (should (search-forward "freed 3.0 MB (5.0 MB → 2.0 MB)" nil t))
+              (should (search-forward "still going when profiling stopped"
+                                      nil t))
+              (slime-sprof-marker-cycle-sort)
+              (goto-char (point-min))
+              (should (equal (nth 2 (slime-sprof--marker-at-point)) "phase"))
+              (should (string-match-p "Duration" (slime-sprof--header-line))))
+            ;; And back.
+            (with-current-buffer (slime-sprof--show 'table state)
+              (should (derived-mode-p 'slime-sprof-table-mode))))
+        (slime-sprof-tests--kill-buffers)))))
+
+(define-slime-ert-test sprof-no-markers ()
+  "Profiles from a Lisp that records no markers say so, and otherwise work."
+  (dolist (case '((nil "does not record markers")
+                  (t "recorded while profiling")))
+    (let* ((profile (slime-sprof-tests--marked-profile
+                     :markers nil :records-markers (car case)))
+           (state (slime-sprof--make-state profile nil)))
+      (should (null (slime-sprof--pauses-between profile 0 100000)))
+      (should-not (string-match-p "GC" (slime-sprof--breadcrumbs state)))
+      (save-window-excursion
+        (unwind-protect
+            (dolist (view '(marker-chart marker-table))
+              (with-current-buffer (slime-sprof--show view state)
+                (should (string-match-p (cadr case) (buffer-string)))
+                (should-error (slime-sprof-marker-zoom) :type 'user-error)))
+          (slime-sprof-tests--kill-buffers))))))
+
+(define-slime-ert-test sprof-chart-markers ()
+  "Traced calls and marked code are above the stack chart's stacks."
+  (skip-unless (slime-sprof--flamegraph-available-p))
+  (let ((state (slime-sprof--make-state (slime-sprof-tests--marked-profile)
+                                        nil))
+        (slime-sprof-show-timeline nil)
+        (slime-sprof-chart-markers t))
+    (cl-flet ((text ()
+                (let ((overlay slime-sprof--chart-marker-overlay))
+                  (and overlay
+                       (substring-no-properties
+                        (overlay-get overlay 'before-string))))))
+      (save-window-excursion
+        (unwind-protect
+            (with-current-buffer (slime-sprof--show 'stack-chart state)
+              (should (string-match-p "phase" (text)))
+              (should (string-match-p "FOO" (text)))
+              (should-not (string-match-p "GC" (text)))
+              (should-not (string-match-p "BAR" (text)))
+              (goto-char (point-min))
+              (should (string-match-p "GC" (buffer-string)))
+              (slime-sprof-toggle-chart-markers)
+              (should-not (text))
+              (slime-sprof-toggle-chart-markers)
+              (should (text))
+              (dolist (view '(flamegraph marker-chart table))
+                (slime-sprof--show 'stack-chart state)
+                (should (text))
+                (slime-sprof--show view state)
+                (should-not (text))
+                (should-not (cl-some (lambda (overlay)
+                                       (overlay-get overlay 'before-string))
+                                     (overlays-in (point-min) (point-max))))))
+          (set-default 'slime-sprof-chart-markers t)
+          (slime-sprof-tests--kill-buffers))))))
+
+(define-slime-ert-test sprof-export-markers ()
+  "Exports keep markers."
+  (let* ((profile (slime-sprof-tests--marked-profile))
+         (again (slime-sprof--parse-profile
+                 (read (format "%S" (slime-sprof--profile-data profile))))))
+    (should (equal (slime-sprof-profile-markers again)
+                   (slime-sprof-profile-markers profile)))
+    (should (slime-sprof-profile-records-markers again))
+    (should (= (length (slime-sprof--pauses again)) 1))))
+
+(define-slime-ert-test sprof-firefox-markers ()
+  "The Firefox Profiler gets markers, and no stacks during GC."
+  (skip-unless (fboundp 'let-alist))
+  (let* ((state (slime-sprof--make-state (slime-sprof-tests--marked-profile)
+                                         nil))
+         (object (slime-sprof--firefox-profile state))
+         (strings (cdr (assq 'stringArray (cdr (assq 'shared object)))))
+         (threads (cdr (assq 'threads object))))
+    (cl-flet ((names (thread)
+                (let ((markers (cdr (assq 'markers (aref threads thread)))))
+                  (mapcar (lambda (i) (aref strings i))
+                          (cdr (assq 'name markers))))))
+      (should (equal (names 0) '("phase" "FOO" "FOO" "GC")))
+      (should (equal (names 1) '("GC" "BAR"))))
+    (let* ((markers (cdr (assq 'markers (aref threads 1))))
+           (samples (cdr (assq 'samples (aref threads 0)))))
+      (should (equal (cdr (assq 'phase markers)) [1 2]))
+      (should (equal (cdr (assq 'endTime markers)) [68.0 :null]))
+      (should (equal (cdr (assq 'type (aref (cdr (assq 'data markers)) 0)))
+                     "GC"))
+      (should (equal (cdr (assq 'time samples))
+                     [10.0 20.0 30.0 32.0 70.0 80.0 90.0 100.0]))
+      (should (eq (aref (cdr (assq 'stack samples)) 3) :null))
+      ;; The GC's CPU time is in the sample after it.
+      (should (equal (cdr (assq 'threadCPUDelta samples))
+                     [:null 10000 10000 2000 38000 10000 10000 10000])))))
 
 (define-slime-ert-test sprof-slime-menu ()
   "SLIME's Profiling menu has the profile's main view, once."
