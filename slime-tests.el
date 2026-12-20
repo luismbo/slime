@@ -1329,6 +1329,22 @@ CONTINUES  ... how often the continue restart should be invoked"
     (slime-check "Debugger closed" (slime-sldb-level= nil)))
   (slime-sync-to-top-level 8))
 
+(def-slime-test (read-source-sharpdot-backquote
+                 (:fails-for "allegro" "ccl" "clisp" "lispworks" "abcl" "ecl"
+                             "clasp" "dotcl"))
+    ()
+    "Backquotes inside #. are evaluated when reading source forms."
+    '(())
+  (slime-check-top-level)
+  (slime-check "The form after #. is read as code."
+    (equal '(1 2)
+           (slime-eval
+            '(cl:with-input-from-string
+              (s "(list #.(coerce (list 1 2) `(vector ,t)))")
+              (cl:coerce
+               (cl:second (swank/source-path-parser:read-source-form 0 s))
+               'cl:list))))))
+
 (def-slime-test sbcl-world-lock
     (n delay)
     "Print something from *MACROEXPAND-HOOK*.

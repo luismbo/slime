@@ -48,13 +48,17 @@
     ;;`(progn . ,forms) ; for debugging
     `(cl:ignore-errors . ,forms)))
 
-(defun make-sharpdot-reader (orig-sharpdot-reader)
+(defun make-sharpdot-reader (orig-sharpdot-reader readtable)
   (lambda (s c n)
     ;; We want things like M-. to work regardless of any #.-fu in
     ;; the source file that is to be visited. (For instance, when a
     ;; file contains #. forms referencing constants that do not
     ;; currently exist in the image.)
-    (ignore-errors (funcall orig-sharpdot-reader s c n))))
+    ;;
+    ;; The form will be evaluated, so read it with the original
+    ;; READTABLE: what our backquote reader returns is not code.
+    (let ((*readtable* readtable))
+      (ignore-errors (funcall orig-sharpdot-reader s c n)))))
 
 (defun make-source-recorder (fn source-map)
   "Return a macro character function that does the same as FN, but
@@ -88,7 +92,7 @@ The source locations are stored in SOURCE-MAP."
 	   (let ((fun (ignore-errors
 		       (get-dispatch-macro-character #\# #\. rt))))
 	     (when fun
-	       (let ((wrapper (make-sharpdot-reader fun)))
+	       (let ((wrapper (make-sharpdot-reader fun readtable)))
 		 (set-dispatch-macro-character #\# #\. wrapper rt)))))
 	 (install-wrappers (rt)
 	   (dotimes (code 128)
