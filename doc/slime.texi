@@ -3227,6 +3227,14 @@ In a version of SBCL that does not record them, the marker views are
 empty, and whatever ran after a garbage collection seems to have taken
 that long when profiling wall-clock time.
 
+Below the threads, the timeline shows how much memory the heap used
+(@samp{Memory}) and how fast it was allocated (@samp{Allocation}), in
+versions of SBCL whose sb-sprof has @code{trace-heap-usage}.  Both come
+from the heap's size when each sample was taken and before and after
+each garbage collection, so they are only as fine as the samples.  SBCL
+counts what a thread allocates only when it needs a new region to
+allocate in, so the size can be behind by up to that region.
+
 @node xterm-color
 @section xterm-color
 With a suitably configured Emacs, which is compiled into @code{(>

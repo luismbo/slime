@@ -239,6 +239,20 @@ the profile views use."
 ;;;               :USAGE-AFTER (in bytes) if known; for traced calls,
 ;;;               :NON-LOCAL-EXIT, true if they did not return
 ;;;
+;;;   (COUNTERS)
+;;;     Return a list of what was counted over that run, such as the
+;;;     memory in use, each a plist:
+;;;       :NAME         a string
+;;;       :DESCRIPTION  a string, or NIL
+;;;       :KIND         :LEVEL if values are how much there was then, or
+;;;                     :RATE if they are how much was added since the
+;;;                     previous sample
+;;;       :UNIT         :BYTES, :PERCENT or :NUMBER
+;;;       :THREAD       the thread to show it with, or NIL for the main
+;;;                     thread, as for something of the whole process
+;;;       :SAMPLES      a list of (TIME VALUE), in order, TIME as
+;;;                     samples' WALL-TIME
+;;;
 ;;;   (THREAD-NAME THREAD)
 ;;;     Return a string, or NIL.
 ;;;
@@ -305,6 +319,11 @@ The result is a plist, which the Emacs package eprof displays:
               profiling started.  A GC's THREAD-INDEX is NIL if its thread
               has no samples, and its DATA has the thread's name as :THREAD
   :RECORDS-MARKERS  whether this Lisp can record markers
+  :COUNTERS   a plist for each counter, such as of the memory in use:
+              :NAME, :DESCRIPTION, :KIND (:ACCUMULATED, if counts add up
+              to a level, or :RATE), :UNIT (:BYTES, :PERCENT or
+              :NUMBER), :THREAD (an index), :TIMES (microseconds since
+              profiling started) and :COUNTS (what changed by then)
   :START-TIME when profiling started, in milliseconds since the Unix
               epoch, or NIL if unknown"
   (let ((info (profile-info)))
@@ -322,7 +341,8 @@ The result is a plist, which the Emacs package eprof displays:
           (order '())
           (timed '())
           (markers '())
-          (records-markers (markers-supported-p)))
+          (records-markers (markers-supported-p))
+          (counters '()))
       (setf *frames* (make-array 64 :adjustable t :fill-pointer 0))
       (labels ((intern-function (frame)
                  (multiple-value-bind (name package kind)
@@ -382,7 +402,21 @@ The result is a plist, which the Emacs package eprof displays:
                                                 "an unnamed thread")
                                     data))
                        (list kind (intern-thread thread) name start end data))
-                   markers)))))
+                   markers))))
+        ;; Neither are counters.
+        (when timed
+          (let ((main (or (position-if (lambda (info) (getf info :main))
+                                       (reverse thread-infos))
+                          0)))
+            (setf counters
+                  (loop for counter in (counters)
+                        for samples = (getf counter :samples)
+                        when samples
+                          collect (counter-plist
+                                   counter
+                                   (or (gethash (getf counter :thread)
+                                                thread-ids)
+                                       main)))))))
       (setf timed (stable-sort (nreverse timed)
                                (lambda (a b)
                                  (or (< (second a) (second b))
@@ -415,9 +449,27 @@ The result is a plist, which the Emacs package eprof displays:
             :cpu-times (mapcar #'fourth timed)
             :markers (nreverse markers)
             :records-markers (and records-markers t)
+            :counters counters
             :start-time (and timed (getf info :start-time))
             ;; Times are relative to it.
             :profiling-start (and timed 0)))))
+
+(defun counter-plist (counter thread-index)
+  "Return COUNTER, as COUNTERS returns it, as GET-PROFILE sends it."
+  (destructuring-bind (&key name description kind unit samples
+                       &allow-other-keys)
+      counter
+    (list :name name
+          :description description
+          :kind (if (eq kind :rate) :rate :accumulated)
+          :unit unit
+          :thread thread-index
+          :times (mapcar #'first samples)
+          :counts (if (eq kind :rate)
+                      (mapcar #'second samples)
+                      (loop for previous = 0 then value
+                            for (nil value) in samples
+                            collect (- value previous))))))
 
 (defun samples-timeline (timed)
   "Return the timeline of TIMED, a list of (TIME THREAD-INDEX STACK-ID
@@ -477,7 +529,7 @@ indexed by function id, for saving with it."
                                            not supported."
                                           (lisp-implementation-type)))))))
   (define-unsupported profile-info map-samples markers-supported-p
-    map-markers thread-name thread-info
+    map-markers counters thread-name thread-info
     frame-description internal-package-p frame-source-location
     frame-disassembly))
 
@@ -545,6 +597,70 @@ What was traced is named as its function is in samples."
                  (*print-level* 3))
              (handler-case (princ-to-string name)
                (error () "#<error printing marker>"))))))
+
+(defun counters ()
+  (let ((heap-usage (sprof-function "TRACE-HEAP-USAGE"))
+        (wall-time (sprof-function "TRACE-WALL-TIME")))
+    (when heap-usage
+      (let ((points (heap-points heap-usage wall-time)))
+        (when points
+          (list (list :name "Memory"
+                      :description "The heap in use"
+                      :kind :level
+                      :unit :bytes
+                      :samples (loop for (time bytes) in points
+                                     collect (list time bytes)))
+                (list :name "Allocation"
+                      :description "Bytes allocated, per second"
+                      :kind :rate
+                      :unit :bytes
+                      ;; What was allocated is what the heap grew by,
+                      ;; plus what GCs freed.
+                      :samples (loop with freed = 0
+                                     for (time bytes gc-freed) in points
+                                     for allocated = (+ bytes freed gc-freed)
+                                     for previous = allocated then last
+                                     for last = allocated
+                                     do (incf freed gc-freed)
+                                     collect (list time
+                                                   (max 0 (- allocated
+                                                             previous)))))))))))
+
+(defun heap-points (heap-usage wall-time)
+  "Return how much of the heap was in use over the last run: when each
+sample was taken, and before and after each GC.  The result is a list of
+(TIME BYTES FREED), in order, where TIME is in microseconds and FREED is
+what a GC that ended then freed."
+  (let ((points '()))
+    (flet ((add (nanoseconds bytes &optional (freed 0))
+             (push (list (round nanoseconds 1000) bytes freed) points)))
+      (sb-sprof::map-traces
+       (lambda (thread trace)
+         (declare (ignore thread))
+         (let ((time (funcall wall-time trace))
+               (bytes (funcall heap-usage trace)))
+           (when (and time bytes)
+             (add time bytes))))
+       sb-sprof::*samples*)
+      (when (markers-supported-p)
+        (funcall (sprof-function "MAP-MARKERS")
+                 (lambda (kind thread name start end data)
+                   (declare (ignore thread name))
+                   (let ((before (getf data :usage-before))
+                         (after (getf data :usage-after)))
+                     (when (and (eq kind :gc) before)
+                       (add start before)
+                       (when (and end after)
+                         (add end after (max 0 (- before after))))))))))
+    ;; Keep one point at each time: the last, with what was freed.
+    (let ((merged '()))
+      (dolist (point (stable-sort (nreverse points) #'< :key #'first))
+        (let ((last (first merged)))
+          (if (and last (= (first last) (first point)))
+              (setf (second last) (second point)
+                    (third last) (+ (third last) (third point)))
+              (push (copy-list point) merged))))
+      (nreverse merged))))
 
 (defun thread-name (thread)
   (and thread (sb-thread:thread-name thread)))

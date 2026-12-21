@@ -223,6 +223,31 @@ uses without a Lisp, unless their files are missing."
                            (and (eql (plist-get thread :pid) (slime-pid))
                                 (stringp (plist-get thread :process))))
                          info))))
+      (slime-check "Memory is counted if the Lisp records it"
+        (let* ((profile (eprof--profile))
+               (counters (append (eprof-profile-counters profile) nil))
+               (memory (cl-find "Memory" counters
+                                :key #'eprof-counter-name :test #'equal))
+               (allocation (cl-find "Allocation" counters
+                                    :key #'eprof-counter-name
+                                    :test #'equal)))
+          (if (slime-eval '(cl:and (cl:find-symbol "TRACE-HEAP-USAGE"
+                                                   "SB-SPROF")
+                                   t))
+              (and memory allocation
+                   (eq (eprof-counter-kind memory) :accumulated)
+                   (eq (eprof-counter-kind allocation) :rate)
+                   ;; In use all along.
+                   (cl-every #'cl-plusp (eprof--counter-levels memory))
+                   (cl-every (lambda (count) (>= count 0))
+                             (eprof-counter-counts allocation))
+                   (equal (eprof-counter-times memory)
+                          (eprof-counter-times allocation))
+                   (let ((times (eprof-counter-times memory)))
+                     (cl-loop for i from 1 below (length times)
+                              always (< (aref times (1- i))
+                                        (aref times i)))))
+            (null counters))))
       (slime-check "Every function has a source location or an error"
         (let ((locations (slime-eval
                           '(swank-sprof:function-source-locations)))
