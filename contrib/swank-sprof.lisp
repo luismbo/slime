@@ -242,6 +242,15 @@ the profile views use."
 ;;;   (THREAD-NAME THREAD)
 ;;;     Return a string, or NIL.
 ;;;
+;;;   (THREAD-INFO THREAD)
+;;;     Return a plist of what is known of it, any of these keys:
+;;;       :PID      the id of its process, a number or a string
+;;;       :PROCESS  the name of its process
+;;;       :TID      its own id
+;;;       :MAIN     true if it is its process's main thread
+;;;     The Firefox Profiler shows threads by process, with the main
+;;;     thread of each as the process.
+;;;
 ;;;   (FRAME-DESCRIPTION FRAME)
 ;;;     Return its function's name, the name of the package it belongs
 ;;;     to, or NIL, and its kind: :LISP, :FOREIGN, :ASSEMBLY or :UNKNOWN.
@@ -270,6 +279,7 @@ The result is a plist, which the Emacs package eprof displays:
   :MODE       the sampling mode (:CPU, :ALLOC or :TIME)
   :INTERVAL   the sampling interval, in seconds
   :THREADS    a list of thread names
+  :THREAD-INFO  a plist for each thread: see THREAD-INFO above
   :FUNCTIONS  a list of (NAME PACKAGE KIND), indexed by function id;
               KIND is :LISP, :FOREIGN, :ASSEMBLY or :UNKNOWN
   :GROUP-LABEL  \"package\", as functions are grouped by package
@@ -307,6 +317,7 @@ The result is a plist, which the Emacs package eprof displays:
           (stacks '())
           (thread-ids (make-hash-table :test 'eq))
           (threads '())
+          (thread-infos '())
           (counts (make-hash-table :test 'equal))
           (order '())
           (timed '())
@@ -344,6 +355,7 @@ The result is a plist, which the Emacs package eprof displays:
                                              (1+ (hash-table-count
                                                   thread-ids))))))
                        (push name threads)
+                       (push (thread-info thread) thread-infos)
                        (setf (gethash thread thread-ids)
                              (hash-table-count thread-ids))))))
         (map-samples
@@ -385,6 +397,7 @@ The result is a plist, which the Emacs package eprof displays:
             :mode (getf info :mode)
             :interval (getf info :interval)
             :threads (reverse threads)
+            :thread-info (reverse thread-infos)
             :functions (reverse functions)
             :internal-groups (remove-if-not
                               (lambda (package)
@@ -464,7 +477,7 @@ indexed by function id, for saving with it."
                                            not supported."
                                           (lisp-implementation-type)))))))
   (define-unsupported profile-info map-samples markers-supported-p
-    map-markers thread-name
+    map-markers thread-name thread-info
     frame-description internal-package-p frame-source-location
     frame-disassembly))
 
@@ -535,6 +548,21 @@ What was traced is named as its function is in samples."
 
 (defun thread-name (thread)
   (and thread (sb-thread:thread-name thread)))
+
+(defun thread-info (thread)
+  (when thread
+    (let ((tid (let ((reader (find-symbol (string '#:thread-os-tid)
+                                          :sb-thread)))
+                 ;; 0 if unknown, or NIL once the thread finished.
+                 (and reader (fboundp reader)
+                      (let ((tid (funcall reader thread)))
+                        (and (integerp tid) (plusp tid) tid))))))
+      (list* :pid (sb-unix:unix-getpid)
+             :process (file-namestring
+                       (sb-ext:parse-native-namestring
+                        (first sb-ext:*posix-argv*)))
+             :main (and (sb-thread:main-thread-p thread) t)
+             (and tid (list :tid tid))))))
 
 (defparameter *name-wrappers*
   (loop for (name package) in '(("XEP" "SB-C") ("TL-XEP" "SB-C")

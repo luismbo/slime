@@ -215,6 +215,14 @@ uses without a Lisp, unless their files are missing."
                       sum (aref sample 2))
              (length (eprof-profile-wall-times profile))
              (length (eprof-profile-cpu-times profile)))))
+      (slime-check "Every thread is of the Lisp's process"
+        (let* ((profile (eprof--profile))
+               (info (eprof-profile-thread-info profile)))
+          (and (= (length info) (length (eprof-profile-threads profile)))
+               (cl-every (lambda (thread)
+                           (and (eql (plist-get thread :pid) (slime-pid))
+                                (stringp (plist-get thread :process))))
+                         info))))
       (slime-check "Every function has a source location or an error"
         (let ((locations (slime-eval
                           '(swank-sprof:function-source-locations)))
