@@ -3103,7 +3103,9 @@ it.
 @node slime-sprof
 @section @code{slime-sprof}
 
-@code{slime-sprof} is a package for integrating SBCL's statistical profiler, sb-sprof.
+@code{slime-sprof} is a package for integrating SBCL's statistical
+profiler, sb-sprof.  It has a report of the profile's call graph, and
+views of every sampled stack, described below.
 
 The variable @code{slime-sprof-exclude-swank} controls whether to
 display swank functions. The default value is NIL.
@@ -3132,6 +3134,98 @@ Disassemble function.
 Toggle exclusion of swank functions from the report.
 
 @end table
+
+@subheading Profile views
+
+@code{slime-sprof} also shows profiles in the views of the
+@uref{https://github.com/luismbo/eprof, eprof} package: a call tree,
+flame graph, function list, stack chart, timeline, and charts and tables
+of markers, modeled on the Firefox Profiler and speedscope.  It can also
+open them in either of those.  @code{slime-sprof} is part of
+@code{slime-fancy}, and so loaded by default, but eprof is a package of
+its own, which needs to be installed; without it, the commands below say
+so.  The eprof manual describes the views and their keys.
+
+Profile with @code{slime-sprof-start} and @code{slime-sprof-stop}, as
+above.  For now, the views support SBCL only;
+@file{contrib/swank-sprof.lisp} explains what another implementation
+needs to provide.  To try it out, @kbd{M-x
+slime-sprof-demo} profiles a small program that comes with SLIME, for a
+few seconds, and shows its profile.
+
+@table @kbd
+@cmditem{slime-sprof-call-tree}
+Fetch the latest profile from Lisp, and show its call tree.  SLIME's
+@samp{Profiling} menu has this as @samp{Explore Profile}.
+@cmditem{slime-sprof-flame-graph}
+@itemx M-x slime-sprof-function-list
+@itemx M-x slime-sprof-stack-chart
+@itemx M-x slime-sprof-marker-chart
+@itemx M-x slime-sprof-marker-table
+Fetch the latest profile, and show it in another view.
+@cmditem{slime-sprof-firefox-profiler}
+Fetch the latest profile, and open it in the
+@uref{https://profiler.firefox.com, Firefox Profiler}.  Lisp packages
+are shown there as libraries, so that it can collapse them.
+@cmditem{slime-sprof-speedscope}
+Fetch the latest profile, and open it in
+@uref{https://www.speedscope.app, speedscope}.
+@cmditem{slime-sprof-load-profile}
+Load a profile saved from the views, and show it.
+@end table
+
+Each profile is shown in a buffer named after the connection it was
+fetched from (@samp{*eprof: sbcl*}), so that fetching another profile
+replaces it.  In the views, @kbd{G} fetches the latest profile again,
+and the views know about Lisp:
+
+@itemize
+@item
+@kbd{M-.} or @kbd{v} asks Lisp where a function is defined.  For local
+functions and lambdas, this is their own form, not the function they are
+in.  For a profile loaded from a file, the source locations saved with it
+are used, if their files are on this machine; otherwise, if SLIME is
+connected, the function is looked up by name, or for a local function or
+lambda, the function it is in.  Visiting the source of a function whose
+file is not on this machine, such as one of SBCL's own without its
+sources, shows a message rather than an empty buffer.
+@item
+@kbd{D} disassembles a function, in the Lisp that the profile came from.
+@item
+@kbd{H} hides or shows the frames of Swank functions, and @kbd{C}
+collapses those of a package into one.
+@item
+The @samp{Lower-case names} option shows the names of Lisp functions in
+lower case, except for symbols between bars, and strings that are not
+all in upper case.
+@end itemize
+
+The stack chart and the timeline need samples whose time was recorded,
+which @code{slime-sprof-start} asks for when SBCL supports it (sb-sprof's
+@code{:record-timing}).  When profiling CPU time, a thread has no samples
+while it waits; profile with @code{slime-sprof-start-time} to see instead
+what it waited for.
+
+Samples do not tell when something began, and there are none during
+garbage collection.  For that there are @dfn{markers}, which newer
+versions of SBCL record while profiling:
+
+@itemize
+@item
+garbage collections, which stop every thread;
+@item
+calls to functions traced with @code{trace}, whatever their
+@code{:report} option.  @code{(trace foo :report nil)} marks calls
+without printing them.  Tracing functions that are called very often
+slows them down;
+@item
+code in @code{sb-sprof:with-marker} forms, as in
+@code{(sb-sprof:with-marker ("load") (load-config))}.
+@end itemize
+
+In a version of SBCL that does not record them, the marker views are
+empty, and whatever ran after a garbage collection seems to have taken
+that long when profiling wall-clock time.
 
 @node xterm-color
 @section xterm-color
