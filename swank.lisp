@@ -518,6 +518,15 @@ recently established one."
   (with-lock *connection-lock*
     (push (list socket port thread) *servers*)))
 
+(defun set-server-thread (socket thread)
+  "Record that THREAD serves SOCKET.
+Return false if the server has already been stopped."
+  (with-lock *connection-lock*
+    (let ((server (find socket *servers* :key #'car)))
+      (when server
+        (setf (third server) thread)
+        t))))
+
 (defun %stop-server (key value)
   (with-lock *connection-lock*
     (let ((probe (find value *servers* :key (ecase key
@@ -703,8 +712,13 @@ e.g.: (restart-loop (http-request url) (use-value (new) (setq url new)))"
          (port (local-port socket)))
     (funcall announce-fn port)
     (labels ((serve () (accept-connections socket style dont-close secret))
-             (note () (add-server socket port (current-thread)))
-             (serve-loop () (note) (loop do (serve) while dont-close)))
+             (note () (set-server-thread socket (current-thread)))
+             (serve-loop ()
+               (when (note)
+                 (loop do (serve)
+                       while (and dont-close (server-running-p socket))))))
+      ;; Do this first, so that STOP-SERVER works from now on.
+      (add-server socket port nil)
       (ecase style
         (:spawn (initialize-multiprocessing
                  (lambda ()
@@ -742,11 +756,12 @@ server.  If DONT-CLOSE is false, wait for the first client that does
 become a connection and then close SOCKET."
   (cond ((and dont-close (eq style :spawn))
          ;; Don't let a slow client keep the others waiting.
-         (let ((client (accept-client socket)))
-           (spawn (lambda ()
-                    (when (authenticate-client client secret)
-                      (serve-requests (make-connection socket client style))))
-                  :name "swank-handshake")))
+         (let ((client (accept-client-unless-stopped socket)))
+           (when client
+             (spawn (lambda ()
+                      (when (authenticate-client client secret)
+                        (serve-requests (make-connection socket client style))))
+                    :name "swank-handshake"))))
         (dont-close
          (let ((client (accept-client socket)))
            (when (authenticate-client client secret)
@@ -756,6 +771,19 @@ become a connection and then close SOCKET."
 
 (defun accept-client (socket)
   (accept-connection socket :external-format nil :buffering t))
+
+(defun server-running-p (socket)
+  "Return false if the server for SOCKET was stopped with STOP-SERVER."
+  (and (find socket *servers* :key #'car) t))
+
+(defun accept-client-unless-stopped (socket)
+  "Like ACCEPT-CLIENT but return nil if the server is stopped meanwhile.
+%STOP-SERVER closes SOCKET before it kills the thread that waits here."
+  (handler-bind ((error (lambda (c)
+                          (declare (ignore c))
+                          (unless (server-running-p socket)
+                            (return-from accept-client-unless-stopped nil)))))
+    (accept-client socket)))
 
 (defun accept-single-connection (socket style secret)
   (let (connection)
