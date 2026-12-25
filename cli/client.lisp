@@ -16,6 +16,9 @@
          (require :sb-bsd-sockets))
 #+miser (require "miser-socket")
 
+(defvar *directory* *load-truename*
+  "The directory of this file; the name doesn't matter.")
+
 (let* ((source (merge-pathnames "swank-cli.lisp" *load-truename*))
        (version (substitute-if-not
                  #\_ (lambda (c) (or (alphanumericp c) (find c ".-")))
@@ -48,6 +51,7 @@
                 (get-output-stream-string log))
         #+sbcl (sb-ext:exit :code 1 :abort t)
         #+miser (miser-sys:exit :code 1))
+      #+win32 (when (probe-file fasl) (delete-file fasl))
       (rename-file output fasl)))
   (load fasl))
 

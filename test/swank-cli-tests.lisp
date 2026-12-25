@@ -113,7 +113,10 @@
   (let ((port (getf (swank-cli:serve) :port)))
     (check (swank-cli:stop-serving))
     (check (null (session-files)))
-    (check (nth-value 1 (ignore-errors (close (connect port)))))))
+    ;; The listener may need a moment to notice.
+    (check (wait-until (lambda ()
+                         (nth-value 1 (ignore-errors
+                                       (close (connect port)))))))))
 
 (deftest-cli bad-requests ()
   (check (failed-p (request :nonsense) "Unknown operation"))

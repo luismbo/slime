@@ -3262,6 +3262,20 @@ $ swank-cli return j7 1 0
 => 0
 @end example
 
+@command{swank-cli start} starts a new Lisp in the background. It can load
+an application, or use a saved core that already contains it. Loading is
+the first job, so errors during loading can be debugged, too.
+
+@example
+$ swank-cli start --core my-app.core
+$ swank-cli start --system my-app --eval '(my-app:init)'
+@end example
+
+The core doesn't need to contain Swank. If it was saved with its own
+@code{:toplevel} function, that function must call
+@code{(swank-cli:serve :can-quit t)}. @command{swank-cli stop} makes the
+Lisp quit. These commands don't work on Windows yet.
+
 Each evaluation is a @dfn{job} with its own thread. If there's an error,
 the thread waits in the debugger until it's resumed by another command.
 The exit status is 0 if the job is finished, 2 if it's stopped in the

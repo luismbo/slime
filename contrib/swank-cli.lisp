@@ -38,6 +38,8 @@
                 #:call-in-debugger)
   (:export #:serve
            #:stop-serving
+           #:load-file
+           #:load-system
            #:*sessions-directory*
            #:*max-finished-jobs*
            #:*max-finished-size*))
@@ -55,6 +57,15 @@
 
 (defvar *session* nil
   "A plist that describes this session, or nil.")
+
+
+;;;; File names
+
+(defun native-name (pathname)
+  "Return the name of PATHNAME that's used outside of Lisp."
+  ;; SBCL's backend would escape wildcard characters.
+  #+sbcl (sb-ext:native-namestring pathname)
+  #-sbcl (swank/backend:pathname-to-filename pathname))
 
 
 ;;;; Printing
@@ -663,6 +674,24 @@ is about to leave it."
   (list :state :quitting))
 
 
+;;;; Loading applications
+
+(defun load-file (name)
+  "Load the file with the native NAME."
+  (load (swank/backend:filename-to-pathname name)))
+
+(defun load-system (name)
+  "Load the system NAME with Quicklisp, if it's available, or ASDF."
+  (cond ((find-package :ql)
+         (funcall (read-from-string "ql:quickload") name))
+        (t
+         ;; CLISP's compiler would try to load a constant module.
+         (let ((module "asdf"))
+           (declare (notinline require))
+           (funcall 'require module))
+         (funcall (read-from-string "asdf:load-system") name))))
+
+
 ;;;; Source locations
 
 (defun location-plist (location)
@@ -729,12 +758,34 @@ is about to leave it."
 
 ;;;; Sessions
 
-(defvar *sessions-directory*
-  (merge-pathnames (make-pathname :directory '(:relative ".slime" "cli"
-                                               "sessions"))
-                   (user-homedir-pathname))
+(defvar *sessions-directory* nil
   "Each running session has a file in this directory.
-The files contain secrets, so only their owner may have access.")
+The files contain secrets, so only their owner may have access.
+The default, nil, means ~/.slime/cli/sessions/.")
+
+(defun sessions-directory ()
+  ;; Don't compute this in advance: a saved core can have another user.
+  (or *sessions-directory*
+      (merge-pathnames (make-pathname :directory '(:relative ".slime" "cli"
+                                                   "sessions"))
+                       (user-homedir-pathname))))
+
+(defvar *process* nil
+  "The PID of the process that the session and jobs belong to.")
+
+(defun forget-other-process ()
+  "Clean up if we were started from a core that was saved after SERVE."
+  (unless (eql *process* (swank/backend:getpid))
+    (setf *process* (swank/backend:getpid)
+          *session* nil
+          *jobs* '()
+          *job-counter* 0)))
+
+#+sbcl
+(defun forget-process ()
+  "Called at startup, as the PID could be the same by chance."
+  (setf *process* nil
+        *session* nil))
 
 (defun session-plist (session)
   "Return the parts of SESSION that aren't secret."
@@ -826,12 +877,17 @@ Return a plist that describes the session."
   (unless (eq (swank/backend:preferred-communication-style) :spawn)
     (error "swank-cli needs a Lisp with threads."))
   (with-lock *lock*
+    (forget-other-process)
     (unless *session*
       (let* ((id (random-hex-string 4))
              (secret (random-hex-string 32))
              (root (if root
-                       (swank/backend:pathname-to-filename (truename root))
-                       (swank/backend:default-directory)))
+                       (native-name
+                        (truename (if (stringp root)
+                                      ;; It could contain wildcard characters.
+                                      (swank/backend:filename-to-pathname root)
+                                      root)))
+                       (native-name (truename *default-pathname-defaults*))))
              (handler (cons "swank-cli" 'handle-client))
              (port (swank:create-server :port 0 :style :spawn :dont-close t
                                         :secret secret)))
@@ -851,7 +907,7 @@ Return a plist that describes the session."
                     :can-quit (and can-quit t)
                     :secret secret
                     :file (make-pathname :name id :type "sexp" :version nil
-                                         :defaults *sessions-directory*)))
+                                         :defaults (sessions-directory))))
         (handler-bind ((error (lambda (c)
                                 (declare (ignore c))
                                 (setf *session* nil)
@@ -874,6 +930,7 @@ Return a plist that describes the session."
 
 (defun add-exit-hook ()
   #+sbcl (pushnew 'delete-session-file sb-ext:*exit-hooks*)
+  #+sbcl (pushnew 'forget-process sb-ext:*init-hooks*)
   #+miser (pushnew 'delete-session-file miser-sys:*exit-hooks*))
 
 (provide :swank-cli)
