@@ -15,6 +15,8 @@ Evaluate and debug code in a running Lisp.
 
 Sessions:
   list                       List the Lisps that can be used.
+  start                      Start a Lisp in the background and load an
+                             application. See below.
   stop                       Make a Lisp that was started by swank-cli quit.
 
 Evaluation:
@@ -44,6 +46,31 @@ avoids problems with quoting:
   EOF
 
 VALUE isn't read from standard input unless it is \"-\".
+
+Starting a Lisp:
+
+  swank-cli start --core app.core
+  swank-cli start --system my-app --eval '(my-app:init)'
+
+      --core FILE            Start from this saved SBCL core or executable or
+                             Miser world.
+      --lisp PROGRAM         Use this sbcl or miser.
+      --lisp-arg ARGUMENT    Pass this to the Lisp. Can be repeated, as in
+                             --lisp-arg --dynamic-space-size --lisp-arg 8GB
+      --load FILE, --system NAME, --eval FORM
+                             Load a file, load a system with Quicklisp or
+                             ASDF, or evaluate a form. These can be combined
+                             and are executed in order, as the first job.
+      --name NAME            Name the session. Default: the directory's name.
+      --root DIRECTORY       The session is for this directory and everything
+                             below. Default: the current directory.
+      --new                  Start a Lisp even if the directory has one.
+      --start-timeout SECONDS
+                             Give up if the Lisp isn't ready by then, not
+                             counting the first job. Default: 120.
+
+  A core that was saved with its own :toplevel function ignores these
+  options. It works if that function calls (swank-cli:serve :can-quit t).
 
 Options:
   -s, --session NAME         Use the session with this name or id. Default:
@@ -260,8 +287,20 @@ Exit status:
     (:start nil "--start" integer)
     (:end nil "--end" integer)
     (:stop nil "--stop" integer)
-    (:take-over nil "--take-over" integer))
-  "List of (KEY SHORT LONG [TYPE]).")
+    (:take-over nil "--take-over" integer)
+    (:core nil "--core")
+    (:lisp nil "--lisp")
+    (:lisp-args nil "--lisp-arg" list)
+    (:load nil "--load" step)
+    (:system nil "--system" step)
+    (:eval nil "--eval" step)
+    (:name nil "--name")
+    (:root nil "--root")
+    (:new nil "--new" flag)
+    (:start-timeout nil "--start-timeout" number))
+  "List of (KEY SHORT LONG [TYPE]).
+Values of type LIST are collected in a list. Those of type STEP are
+collected in the list :STEPS, as (KEY VALUE).")
 
 (defun parse-number (string type what)
   "Parse a non-negative number. TYPE is INTEGER or NUMBER."
@@ -288,15 +327,22 @@ Exit status:
                (cond (option
                       (destructuring-bind (key short long &optional type) option
                         (declare (ignore short))
-                        (unless (or equals arguments)
+                        (unless (or equals arguments (eq type 'flag))
                           (fail "~a needs a value." long))
-                        (let ((value (if equals
-                                         (subseq argument (1+ equals))
-                                         (pop arguments))))
-                          (setf (getf options key)
-                                (if type
-                                    (parse-number value type long)
-                                    value)))))
+                        (let ((value (cond (equals
+                                            (subseq argument (1+ equals)))
+                                           ((eq type 'flag) t)
+                                           (t (pop arguments)))))
+                          (case type
+                            ((nil flag) (setf (getf options key) value))
+                            (list (setf (getf options key)
+                                        (append (getf options key)
+                                                (list value))))
+                            (step (setf (getf options :steps)
+                                        (append (getf options :steps)
+                                                (list (list key value)))))
+                            (t (setf (getf options key)
+                                     (parse-number value type long)))))))
                      ((string= argument "--")
                       (setf positional (append (reverse arguments) positional)
                             arguments '()))
@@ -472,8 +518,13 @@ Exit status:
 
 (defun request (options operation &rest args)
   "Return the plist of the reply."
+  (apply #'request-session (choose-session options) options operation args))
+
+(defun request-session (session options operation &rest args)
+  (unless (eql (getf session :version) 1)
+    (fail "Session ~a has another version of swank-cli." (getf session :name)))
   (let ((reply (send-request
-                (choose-session options)
+                session
                 (cons operation (loop for (key value) on args by #'cddr
                                       when value
                                         append (list key value)))
@@ -560,6 +611,245 @@ Exit status:
       (:resumed (out "~a resumed~%" name) 0))))
 
 
+;;;; Starting a Lisp
+
+(defun wait-until (predicate seconds)
+  (loop with deadline = (+ (get-internal-real-time)
+                           (* seconds internal-time-units-per-second))
+        for result = (funcall predicate)
+        when (or result (> (get-internal-real-time) deadline))
+          return result
+        do (sleep 1/20)))
+
+(defun run-shell (script &rest args)
+  "Run SCRIPT with ARGS as $1 etc. Return true if it succeeds."
+  (let ((command (list* "-c" script "swank-cli" args)))
+    #+sbcl
+    (eql 0 (sb-ext:process-exit-code (sb-ext:run-program "/bin/sh" command)))
+    #+miser
+    (eql 0 (miser-sys:process-exit-code
+            (miser-sys:run-program (cons "/bin/sh" command))))))
+
+(defun absolute-name (name)
+  "Make the native file NAME absolute."
+  (if (eql 0 (position #\/ name))
+      name
+      (format nil "~a/~a" (string-right-trim "/" (current-directory)) name)))
+
+(defun existing-file (name)
+  (let ((name (absolute-name name)))
+    (unless (run-shell "test -r \"$1\"" name)
+      (fail "There is no file ~a." name))
+    name))
+
+(defun lisp-kind (program)
+  (let ((name (subseq program (1+ (or (position #\/ program :from-end t) -1)))))
+    (cond ((search "sbcl" name) :sbcl)
+          ((search "miser" name) :miser)
+          (t (fail "Don't know how to run ~a. The name should contain sbcl or ~
+                    miser. For an executable that was saved by SBCL, use ~
+                    --core." program)))))
+
+(defun find-lisp (options)
+  "Return the program."
+  (let* ((lisp (getf options :lisp))
+         (core (getf options :core))
+         (candidates (cond (lisp (list lisp))
+                           ((null core) '("sbcl" "miser"))
+                           ((eql (search ".mir" core :from-end t)
+                                 (- (length core) 4))
+                            '("miser"))
+                           (t '("sbcl")))))
+    (or (find-if (lambda (program)
+                   (run-shell "command -v \"$1\"" program))
+                 candidates)
+        (fail "Can't find ~{~a~^ or ~}; see --lisp." candidates))))
+
+(defun lisp-command (options boot-file)
+  "Return the command line for the new Lisp as a list."
+  (let ((lisp (find-lisp options))
+        (core (and (getf options :core)
+                   (existing-file (getf options :core))))
+        (args (getf options :lisp-args)))
+    (ecase (lisp-kind lisp)
+      ;; All runtime options must precede the toplevel options.
+      (:sbcl `(,lisp "--noinform" ,@(and core (list "--core" core))
+                     ,@args "--load" ,boot-file))
+      (:miser `(,lisp ,@(and core (list core)) ,@args "-l" ,boot-file)))))
+
+(defun portable-string (string)
+  "Return a Lisp expression, as a string, that evaluates to STRING.
+It's plain ASCII, so it doesn't depend on the Lisp's default encoding."
+  (format nil "(cl:map 'cl:string 'cl:code-char '(~{~d~^ ~}))"
+          (map 'list #'char-code string)))
+
+(defun write-boot-file (file name root)
+  (with-open-file (stream (native-pathname file) :direction :output)
+    (format stream "~
+\(cl:let ((cl:*readtable* (cl:copy-readtable cl:nil))
+         (cl:*package* (cl:find-package :cl-user)))
+  (cl:load (cl:funcall #+sbcl 'sb-ext:parse-native-namestring
+                       #+miser 'miser-sys:parse-native-namestring
+                       ~a)))
+\(cl:funcall (cl:intern \"BOOT\" :swank-cli-boot)
+            :name ~a
+            :root ~a)~%"
+            (portable-string (native-name (merge-pathnames "server.lisp"
+                                                        *directory*)))
+            (portable-string name)
+            (portable-string root))))
+
+(defun native-name (pathname)
+  #+sbcl (sb-ext:native-namestring pathname)
+  #+miser (miser-sys:native-namestring pathname))
+
+(defparameter *launch-script* "
+# $1: root  $2: log  $3: file for the PID  Others: the command
+cd \"$1\" || exit 1
+log=$2 pid=$3
+shift 3
+# Survive the terminal and the process group of whoever started us.
+if command -v setsid >/dev/null 2>&1; then
+    detach=setsid
+else
+    detach=nohup
+fi
+$detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
+    </dev/null >\"$log\" 2>&1 &
+")
+
+(defun file-contents (name)
+  "Return the contents of the file or nil."
+  (with-open-file (stream (native-pathname name)
+                          :element-type '(unsigned-byte 8)
+                          :if-does-not-exist nil)
+    (and stream
+         ;; Logs aren't necessarily valid UTF-8.
+         (let ((octets (read-octets stream)))
+           (handler-case (decode-utf8 octets)
+             (client-error () (map 'string #'code-char octets)))))))
+
+(defun last-lines (string count)
+  (let ((position (length string)))
+    (loop repeat (1+ count)
+          while position
+          do (setf position (position #\Newline string :end position
+                                                       :from-end t)))
+    (if position (subseq string (1+ position)) string)))
+
+(defun launch (options name root)
+  "Start a Lisp. Return its session and the name of the log."
+  (let* ((directory (merge-pathnames
+                     (make-pathname :directory '(:relative ".slime" "cli"
+                                                 "log"))
+                     (user-homedir-pathname)))
+         (base (format nil "~a~(~36r~)" (native-name directory)
+                       (random (expt 36 8) (make-random-state t))))
+         (log (format nil "~a.log" base))
+         (boot-file (format nil "~a.lisp" base))
+         (pid-file (format nil "~a.pid" base))
+         (command (lisp-command options boot-file))
+         (pid nil)
+         (exited nil)
+         (session nil))
+    (ensure-directories-exist directory)
+    ;; The log could contain anything.
+    (run-shell "chmod 700 \"$1\"" (native-name directory))
+    (write-boot-file boot-file name root)
+    (unwind-protect
+         (progn
+           (unless (apply #'run-shell *launch-script* root log pid-file command)
+             (fail "Can't start ~a in ~a." (first command) root))
+           (wait-until
+            (let ((next-check 0))
+              (lambda ()
+                (unless pid
+                  (setf pid (ignore-errors
+                             (parse-integer (file-contents pid-file)))))
+                (when pid
+                  (setf session (find pid (read-sessions)
+                                      :key (lambda (s) (getf s :pid))))
+                  (when (and (null session)
+                             (> (get-internal-real-time) next-check))
+                    (setf next-check (+ (get-internal-real-time)
+                                        internal-time-units-per-second)
+                          exited (not (run-shell "kill -0 \"$1\" 2>/dev/null"
+                                                 (princ-to-string pid))))))
+                (or session exited)))
+            (getf options :start-timeout 120))
+           (unless session
+             (when (and pid (not exited))
+               (run-shell "kill \"$1\"" (princ-to-string pid)))
+             (fail "The Lisp ~:[wasn't ready in time, so it was killed~;exited ~
+                    before it was ready~].~@[ Was ~a saved with its own ~
+                    :toplevel? Then that must call (swank-cli:serve).~]~%~
+                    End of the log, ~a:~%~a"
+                   exited (getf options :core) log
+                   (last-lines (or (file-contents log) "") 20)))
+           (values session log))
+      (ignore-errors (delete-file (native-pathname boot-file)))
+      (ignore-errors (delete-file (native-pathname pid-file))))))
+
+(defun steps-source (steps)
+  "Return the source code for the first job."
+  (format nil "~{~a~%~}"
+          (loop for (kind value) in steps
+                collect (ecase kind
+                          (:eval value)
+                          (:load (format nil "(swank-cli:load-file ~a)"
+                                         (portable-string
+                                          (existing-file value))))
+                          (:system (format nil "(swank-cli:load-system ~a)"
+                                           (portable-string value)))))))
+
+(defun start (options)
+  #+(or win32 windows)
+  (fail "The start command doesn't work on Windows yet. Start the Lisp ~
+         yourself and evaluate there:~%  ~
+         (swank:swank-require :swank-cli) (swank-cli:serve)")
+  (let* ((root (normalize-directory
+                (absolute-name (getf options :root (current-directory)))))
+         (sessions (remove-if-not #'alive-p (read-sessions)))
+         (same-root (remove root sessions
+                            :test-not #'equal
+                            :key (lambda (s)
+                                   (normalize-directory (getf s :root)))))
+         (names (loop for s in sessions collect (getf s :name)))
+         (name (getf options :name))
+         (steps (getf options :steps))
+         ;; Notice mistakes before starting anything.
+         (source (and steps (steps-source steps))))
+    (when (and same-root (not (getf options :new)))
+      (fail "There is already a session for ~a:~%~a~%Use it, stop it, or ~
+             start another one with --new."
+            root (format-sessions same-root)))
+    (cond ((null name)
+           (let ((base (subseq root (1+ (or (position #\/ root :from-end t
+                                                               :end (1- (length root)))
+                                            -1))
+                               (max 0 (1- (length root))))))
+             (setf name (loop for i from 1
+                              for name = (if (= i 1)
+                                             base
+                                             (format nil "~a-~d" base i))
+                              unless (member name names :test #'equal)
+                                return name))))
+          ((member name names :test #'equal)
+           (fail "There is already a session named ~a." name)))
+    (multiple-value-bind (session log) (launch options name root)
+      (out "started session ~a (~a): ~a, pid ~d~%log: ~a~%"
+           (getf session :name) (getf session :id) (getf session :lisp)
+           (getf session :pid) log)
+      (cond (source
+             (let ((reply (request-session session options :eval
+                                           :source source
+                                           :wait (wait-time options)
+                                           :limit (limit options))))
+               (prog1 (print-job reply)
+                 (print-others reply))))
+            (t 0)))))
+
+
 ;;;; Commands
 
 (defvar *commands* '()
@@ -583,10 +873,21 @@ Exit status:
                                       (sessions-hint)))))
     0))
 
+(define-command "start" (options)
+  (start options))
+
 (define-command "stop" (options)
-  (request options :quit)
-  (out "stopped~%")
-  0)
+  (let ((session (choose-session options)))
+    (request-session session options :quit)
+    (cond ((wait-until (lambda ()
+                         (not (find (getf session :id) (read-sessions)
+                                    :key (lambda (s) (getf s :id))
+                                    :test #'equal)))
+                       20)
+           (out "~a stopped~%" (getf session :name))
+           0)
+          (t (fail "~a doesn't stop; its PID is ~d." (getf session :name)
+                   (getf session :pid))))))
 
 (defun parse-frame (string)
   "Parse THREAD:N."
