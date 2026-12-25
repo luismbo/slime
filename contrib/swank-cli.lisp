@@ -1,0 +1,874 @@
+;;; swank-cli.lisp --- Serve requests of the swank-cli command
+;;
+;; This code has been placed in the Public Domain.  All warranties
+;; are disclaimed.
+;;
+;;; Commentary:
+;;
+;; swank-cli lets programs that can't hold a connection to Emacs's
+;; server, such as shell scripts and LLM agents, evaluate and debug
+;; code in a running Lisp.  Every request uses a connection of its own,
+;; so everything that should outlast a request is kept here:
+;;
+;; - A job evaluates code in its own thread.  If there is an error, the
+;;   thread waits in the debugger until some later request resumes it.
+;;
+;; - The session file tells clients how to find this Lisp, and the
+;;   secret that they need to connect to it.
+;;
+;; Call (swank-cli:serve) to make the current Lisp available.
+;;
+;; After the greeting, see SWANK:*CLIENT-HANDLERS*, the client sends one
+;; packet with a request (OPERATION . PLIST).  The reply is also a single
+;; packet: (:ok . PLIST) or (:error MESSAGE).
+;;
+;; Stopped threads are named by strings: "j7" is the thread of job 7;
+;; "d3" is debuggee 3, for threads that don't belong to a job.  Replies
+;; describe a stop with a number, :STOP, which changes each time that a
+;; thread stops.
+
+(defpackage :swank-cli
+  (:use :cl)
+  (:import-from :swank/backend
+                #:with-lock #:make-lock #:spawn #:current-thread
+                #:thread-alive-p #:thread-name)
+  (:import-from :swank
+                #:debuggee.id #:debuggee.thread #:debuggee.level
+                #:debuggee.condition #:debuggee-owner #:list-debuggees
+                #:call-in-debugger)
+  (:export #:serve
+           #:stop-serving
+           #:*sessions-directory*
+           #:*max-finished-jobs*
+           #:*max-finished-size*))
+
+(in-package :swank-cli)
+
+(defconstant protocol-version 1)
+
+(define-condition request-error (simple-error) ()
+  (:documentation "An error that is the client's fault."))
+
+(defun fail (control &rest args)
+  (error 'request-error :format-control control :format-arguments args))
+
+
+(defvar *session* nil
+  "A plist that describes this session, or nil.")
+
+
+;;;; Printing
+
+(defparameter *max-printed-length* 200000
+  "Printed representations are truncated to this many characters.")
+
+(defun print-to-string (object &optional (length *max-printed-length*))
+  (swank::without-printing-errors (:object object :stream nil)
+    (swank::with-string-stream (stream :length length)
+      (let ((*print-readably* nil))
+        (prin1 object stream)))))
+
+(defun type-string (object)
+  (let ((*package* (find-package :keyword)))
+    (princ-to-string (type-of object))))
+
+(defun truncated (string limit)
+  (if (and limit (> (length string) limit))
+      (subseq string 0 limit)
+      string))
+
+
+;;;; Output
+
+(defparameter *max-output-length* 1000000
+  "Only this many of the last characters written by a job are kept.")
+
+(defstruct (output (:constructor %make-output))
+  (lock (make-lock :name "swank-cli output"))
+  (chunks '())                          ; most recent first
+  (kept 0)                              ; total length of chunks
+  (total 0)
+  (sink nil))
+
+(defun make-output ()
+  (let ((output (%make-output)))
+    (setf (output-sink output)
+          (swank/backend:make-output-stream
+           (lambda (string) (add-output output string))))
+    output))
+
+(defun add-output (output string)
+  (with-lock (output-lock output)
+    (push (copy-seq string) (output-chunks output))
+    (incf (output-kept output) (length string))
+    (incf (output-total output) (length string))
+    ;; Consolidate only sometimes, to make this cheap on average.
+    (when (> (output-kept output) (* 2 *max-output-length*))
+      (let ((string (join-chunks output)))
+        (setf string (subseq string (- (length string) *max-output-length*))
+              (output-chunks output) (list string)
+              (output-kept output) (length string))))))
+
+(defun join-chunks (output)
+  (let ((result (make-string (output-kept output)))
+        (end (output-kept output)))
+    (dolist (chunk (output-chunks output) result)
+      (decf end (length chunk))
+      (replace result chunk :start1 end))))
+
+(defun output-plist (output &key start limit)
+  "Describe LIMIT characters of OUTPUT from START or else at the end."
+  (ignore-errors (finish-output (output-sink output)))
+  (with-lock (output-lock output)
+    (let* ((string (join-chunks output))
+           (total (output-total output))
+           (dropped (- total (length string)))
+           (limit (or limit (length string)))
+           (start (max dropped (min total (or start (- total limit)))))
+           (end (min total (+ start limit))))
+      (list :output (subseq string (- start dropped) (- end dropped))
+            :output-start start
+            :output-total total))))
+
+
+;;;; Jobs
+
+(defstruct job
+  (id     (error "missing") :type integer :read-only t)
+  (source (error "missing") :type string :read-only t)
+  (output (make-output) :read-only t)
+  (start-time (get-internal-real-time) :read-only t)
+  (end-time nil)
+  (thread nil)
+  ;; :done, :failed (couldn't read the source), :aborted, or :running,
+  ;; which includes being stopped in the debugger.
+  (state :running)
+  ;; Printed representations.
+  (values '())
+  ;; Explanation if :failed.
+  (message nil))
+
+(defvar *lock* (make-lock :name "swank-cli"))
+(defvar *jobs* '() "All jobs that we know of, most recent first.")
+(defvar *job-counter* 0)
+(defparameter *max-finished-jobs* 100
+  "Forget the oldest finished jobs if there are more than this.")
+(defparameter *max-finished-size* 10000000
+  "Forget the oldest finished jobs if the text that we keep for all of
+them, mostly output, is longer than this many characters.")
+
+(defun job-name (job)
+  (format nil "j~d" (job-id job)))
+
+(defun finished-p (job)
+  (not (eq (job-state job) :running)))
+
+(defun list-jobs ()
+  (with-lock *lock* (copy-list *jobs*)))
+
+(defun job-size (job)
+  "Return the number of characters kept for JOB, which is finished."
+  (+ (length (job-source job))
+     (output-kept (job-output job))
+     (length (job-message job))
+     (reduce #'+ (job-values job) :key #'length)))
+
+(defun forget-old-jobs ()
+  "Enforce the limits for finished jobs, but keep the most recent one."
+  (with-lock *lock*
+    (let ((count 0)
+          (size 0))
+      (setf *jobs*
+            (remove-if (lambda (job)
+                         (and (finished-p job)
+                              (progn (incf count)
+                                     (incf size (job-size job))
+                                     (and (> count 1)
+                                          (or (> count *max-finished-jobs*)
+                                              (> size *max-finished-size*))))))
+                       *jobs*)))))
+
+(defun start-job (source package readtable)
+  (let ((job (with-lock *lock*
+               (let ((job (make-job :id (incf *job-counter*) :source source)))
+                 (push job *jobs*)
+                 job))))
+    (setf (job-thread job)
+          (spawn (lambda () (run-job job package readtable))
+                 :name (format nil "swank-cli ~a" (job-name job))))
+    job))
+
+(defun run-job (job package readtable)
+  (setf (job-thread job) (current-thread))
+  (let* ((state :aborted)
+         (values '())
+         (message nil)
+         (output (output-sink (job-output job)))
+         ;; Nobody will ever answer, so don't wait.
+         (io (make-two-way-stream (make-string-input-stream "") output))
+         (*standard-output* output)
+         (*error-output* output)
+         (*trace-output* output)
+         (*standard-input* io)
+         (*query-io* io)
+         (*debug-io* io)
+         (*terminal-io* io)
+         (*package* package)
+         (*readtable* readtable)
+         (swank:*park-debuggers* :always))
+    (unwind-protect
+         (with-simple-restart (abort "Abort job ~a." (job-name job))
+           (let ((swank:*sldb-quit-restart* (find-restart 'abort)))
+             (swank/backend:call-with-debugger-hook
+              #'swank:swank-debugger-hook
+              (lambda ()
+                (multiple-value-setq (state values message)
+                  (eval-source (job-source job)))
+                (setf values (mapcar #'print-to-string values))))))
+      (ignore-errors (finish-output output))
+      (setf (job-values job) values
+            (job-message job) message
+            (job-end-time job) (get-internal-real-time)
+            ;; Others only look at the rest if this has changed.
+            (job-state job) state)
+      (forget-old-jobs))))
+
+(defun eval-source (string)
+  "Read and evaluate the forms in STRING, one at a time.
+Return :done and the list of values of the last form, or :failed, nil,
+and a message."
+  (let ((position 0)
+        (count 0)
+        (values '()))
+    (loop
+      (multiple-value-bind (form end)
+          (handler-case (read-from-string string nil string :start position)
+            ((or reader-error end-of-file package-error) (c)
+              (return (values :failed nil
+                              (read-error-message c string position count)))))
+        (when (eq form string)
+          (return (if (zerop count)
+                      (values :failed nil "There is nothing to evaluate.")
+                      (values :done values nil))))
+        (setf values (multiple-value-list (eval form))
+              position end)
+        (incf count)))))
+
+(defun read-error-message (condition string position count)
+  (let* ((start (or (position-if-not (lambda (c)
+                                       (member c '(#\Space #\Tab #\Newline
+                                                   #\Return #\Page)))
+                                     string :start position)
+                    position))
+         (newline (position #\Newline string :end start :from-end t)))
+    (format nil "~a~%in the form at line ~d, column ~d. ~
+                 ~[Nothing was evaluated.~;The form before it was evaluated.~
+                 ~:;The ~:*~d forms before it were evaluated.~]"
+            (if (typep condition 'end-of-file)
+                "End of input: unbalanced parentheses or quotes"
+                (swank::safe-condition-message condition))
+            (1+ (count #\Newline string :end start))
+            (if newline (- start newline) (1+ start))
+            count)))
+
+
+;;;; Stopped threads
+
+(defparameter *debugger-timeout* 10
+  "How many seconds to wait for a stopped thread's cooperation.")
+
+(defun thread-debuggee (thread)
+  "Return the innermost debuggee for THREAD, or nil."
+  (find thread (list-debuggees) :key #'debuggee.thread))
+
+(defun job-debuggee (job)
+  (and (not (finished-p job))
+       (job-thread job)
+       (thread-debuggee (job-thread job))))
+
+(defun debuggee-name (debuggee)
+  (let ((job (find (debuggee.thread debuggee) (list-jobs)
+                   :key #'job-thread)))
+    (if job
+        (job-name job)
+        (format nil "d~d" (debuggee.id debuggee)))))
+
+(defun parse-name (name)
+  "Return the kind, :job or :debuggee, and number."
+  (let ((id (and (stringp name)
+                 (> (length name) 1)
+                 (every #'digit-char-p (subseq name 1))
+                 (parse-integer name :start 1))))
+    (cond ((and id (char-equal (char name 0) #\j)) (values :job id))
+          ((and id (char-equal (char name 0) #\d)) (values :debuggee id))
+          (t (fail "Not the name of a job or stopped thread: ~a" name)))))
+
+(defun find-job (name)
+  (multiple-value-bind (kind id) (parse-name name)
+    (or (and (eq kind :job)
+             (find id (list-jobs) :key #'job-id))
+        (fail "There is no job ~a." name))))
+
+(defun find-stopped (name stop)
+  "Return the debuggee and, if there is one, the job named by NAME.
+STOP, if non-nil, is the number of the stop that the client knows."
+  (multiple-value-bind (kind id) (parse-name name)
+    (let* ((job (and (eq kind :job) (find-job name)))
+           (debuggee (if job
+                         (job-debuggee job)
+                         (swank:find-debuggee id))))
+      (unless debuggee
+        (fail "~a isn't stopped~@[; its state is ~(~a~)~]."
+              name (and job (job-state job))))
+      (let ((innermost (thread-debuggee (debuggee.thread debuggee))))
+        (unless (or (null innermost) (eq innermost debuggee))
+          (fail "~a is waiting for a nested debugger, ~a."
+                name (debuggee-name innermost))))
+      (when (and stop (/= stop (debuggee.id debuggee)))
+        (fail "~a has moved on: it's at stop ~d now, not ~d."
+              name (debuggee.id debuggee) stop))
+      (values debuggee job))))
+
+(defun check-owner (debuggee take-over)
+  "Don't resume a thread that the user is debugging in Emacs.
+TAKE-OVER should be the number of the stop if the user permits it."
+  (when (and (debuggee-owner debuggee)
+             (not (eql take-over (debuggee.id debuggee))))
+    (fail "~a is open in the user's Emacs. Nothing was changed.~@
+           Ask the user first. If they agree, repeat the request with ~
+           take-over ~d."
+          (debuggee-name debuggee) (debuggee.id debuggee))))
+
+(defun call-debuggee (debuggee function)
+  "Like CALL-IN-DEBUGGER but return FUNCTION's values.
+Return :EXITED if FUNCTION resumed the thread."
+  (let ((name (debuggee-name debuggee)))
+    (multiple-value-bind (state value)
+        (call-in-debugger debuggee function :timeout *debugger-timeout*)
+      (ecase state
+        (:ok (values-list value))
+        (:exited :exited)
+        (:error (fail "~a~%   [Condition of type ~a]"
+                      (swank::safe-condition-message value)
+                      (type-string value)))
+        (:gone (fail "~a has just been resumed by someone else." name))
+        (:cancelled (fail "~a is busy; try again later." name))
+        (:running (fail "~a is still working on this; it can't be cancelled."
+                        name))))))
+
+(defun find-frame (n)
+  "Signal an error unless frame N exists.  For use in the debugger."
+  (unless (and (integerp n) (<= 0 n)
+               ;; Some backends signal an error.
+               (ignore-errors (swank:backtrace n (1+ n))))
+    (fail "There is no frame ~a." n)))
+
+(defun stop-plist (start end)
+  "Describe the current stop.  For use in the debugger."
+  (list :condition (swank::safe-condition-message
+                    swank::*swank-debugger-condition*)
+        :condition-type (type-string swank::*swank-debugger-condition*)
+        :restarts (swank::format-restarts-for-emacs)
+        :frames (loop for (n string) in (swank:backtrace start end)
+                      collect (list n string))))
+
+(defun debuggee-plist (debuggee &key (start 0) (end 5))
+  (list* :stop (debuggee.id debuggee)
+         :level (debuggee.level debuggee)
+         :thread (thread-name (debuggee.thread debuggee))
+         :in-emacs (and (debuggee-owner debuggee) t)
+         (multiple-value-bind (state value)
+             (call-in-debugger debuggee (lambda () (stop-plist start end))
+                               :timeout *debugger-timeout*)
+           (case state
+             (:ok (first value))
+             (t (list :unavailable state))))))
+
+(defun job-plist (job &key limit (details t))
+  (let* ((state (job-state job))
+         (debuggee (job-debuggee job)))
+    (append
+     (list :job (job-name job)
+           :state (if debuggee :stopped state)
+           :seconds (float (/ (- (or (job-end-time job)
+                                     (get-internal-real-time))
+                                 (job-start-time job))
+                              internal-time-units-per-second)
+                           1d0))
+     (cond ((not details)
+            (list :source (truncated (job-source job) 80)
+                  :stop (and debuggee (debuggee.id debuggee))))
+           (t
+            (append
+             (output-plist (job-output job) :limit limit)
+             (ecase state
+               (:running (and debuggee (debuggee-plist debuggee)))
+               (:done
+                (list :values (loop for value in (job-values job)
+                                    collect (truncated value limit))
+                      :values-total (loop for value in (job-values job)
+                                          sum (length value))))
+               (:failed (list :message (job-message job)))
+               (:aborted '()))))))))
+
+(defun other-stops (name)
+  "Describe all stopped threads, except for the one called NAME."
+  (let ((seen '()))
+    (loop for debuggee in (list-debuggees)
+          for thread = (debuggee.thread debuggee)
+          for other = (debuggee-name debuggee)
+          unless (or (member thread seen) (equal other name))
+            collect (list :name other
+                          :stop (debuggee.id debuggee)
+                          :thread (thread-name thread)
+                          :in-emacs (and (debuggee-owner debuggee) t)
+                          :condition-type (type-string
+                                           (debuggee.condition debuggee)))
+          do (push thread seen))))
+
+
+;;;; Waiting
+
+(defun wait-until (predicate seconds)
+  "Wait up to SECONDS for PREDICATE to become true.  Return its value."
+  (let ((deadline (+ (get-internal-real-time)
+                     (* seconds internal-time-units-per-second))))
+    (loop for delay = 1/1000 then (min 1/20 (* delay 3/2))
+          for result = (funcall predicate)
+          when (or result (>= (get-internal-real-time) deadline))
+            return result
+          do (sleep delay))))
+
+(defun wait-for-job (job seconds &optional old-stop)
+  "Wait until JOB is finished or stopped.
+OLD-STOP is the number of a stop that doesn't count, because the thread
+is about to leave it."
+  (wait-until (lambda ()
+                (or (finished-p job)
+                    (let ((debuggee (job-debuggee job)))
+                      (and debuggee
+                           (not (eql old-stop (debuggee.id debuggee)))))
+                    ;; Killed before it could do anything.
+                    (and (job-thread job)
+                         (not (thread-alive-p (job-thread job))))))
+              (or seconds 0)))
+
+(defun resumed (debuggee job wait limit)
+  "Return the reply after DEBUGGEE was resumed."
+  ;; Transfer of control may also have ended in the same debugger loop.
+  (multiple-value-bind (state)
+      (call-in-debugger debuggee (constantly t) :timeout *debugger-timeout*)
+    (when job
+      (wait-for-job job wait (and (not (eq state :ok))
+                                  (debuggee.id debuggee))))
+    (cond (job (job-plist job :limit limit))
+          (t (list :name (format nil "d~d" (debuggee.id debuggee))
+                   :state (if (eq state :ok) :stopped :resumed))))))
+
+
+;;;; Operations
+
+(defvar *operations* (make-hash-table)
+  "Maps keywords to functions that return a plist.")
+
+(defmacro define-operation (name (&rest args) &body body)
+  `(setf (gethash ,name *operations*)
+         (lambda (&key ,@args) ,@body)))
+
+(defun parse-package (name)
+  (cond ((null name) (find-package :cl-user))
+        ((find-package name))
+        ((find-package (string-upcase name)))
+        (t (fail "There is no package named ~a." name))))
+
+(define-operation :info ()
+  (session-plist *session*))
+
+(define-operation :eval (source package wait limit)
+  (check-type source string)
+  (let* ((package (parse-package package))
+         (job (start-job source package
+                         (swank::guess-buffer-readtable
+                          (package-name package)))))
+    (wait-for-job job wait)
+    (job-plist job :limit limit)))
+
+(define-operation :jobs ()
+  (list :jobs (loop for job in (list-jobs)
+                    collect (job-plist job :details nil))))
+
+(define-operation :wait (name wait limit)
+  (let ((job (find-job name)))
+    (wait-for-job job wait)
+    (job-plist job :limit limit)))
+
+(define-operation :output (name start limit)
+  (output-plist (job-output (find-job name)) :start start :limit limit))
+
+(define-operation :values (name)
+  (let ((job (find-job name)))
+    (list :values (job-values job))))
+
+(define-operation :backtrace (name stop (start 0) (end 20))
+  (list* :name name
+         (debuggee-plist (find-stopped name stop) :start start :end end)))
+
+(define-operation :frame (name stop (frame 0))
+  (call-debuggee
+   (find-stopped name stop)
+   (lambda ()
+     (find-frame frame)
+     (list :frame frame
+           :call (second (first (swank:backtrace frame (1+ frame))))
+           :package (swank:frame-package-name frame)
+           :locals (loop for local in (swank::frame-locals-for-emacs frame)
+                         collect (list (getf local :name)
+                                       (getf local :value)))
+           :location (location-plist (swank:frame-source-location frame))))))
+
+(defun read-one-form (source)
+  (let ((position 0) (forms '()))
+    (loop
+      (multiple-value-bind (form end)
+          (read-from-string source nil source :start position)
+        (when (eq form source)
+          (return))
+        (push form forms)
+        (setf position end)))
+    (case (length forms)
+      (0 (fail "There is nothing to evaluate."))
+      (1 (first forms))
+      (t `(progn ,@(nreverse forms))))))
+
+(define-operation :eval-in-frame (name stop (frame 0) source package limit)
+  (check-type source string)
+  (let* ((output (make-string-output-stream))
+         (debuggee (find-stopped name stop))
+         (result
+           (call-debuggee
+            debuggee
+            (lambda ()
+              (find-frame frame)
+              (let* ((*standard-output* output)
+                     (*error-output* output)
+                     (*trace-output* output)
+                     (*package* (cond (package (parse-package package))
+                                      ((swank/backend:frame-package frame))
+                                      (t *package*)))
+                     (form (read-one-form source)))
+                (loop for value in (multiple-value-list
+                                    (swank/backend:eval-in-frame
+                                     (swank::wrap-sldb-vars form) frame))
+                      collect (print-to-string value)))))))
+    (append (if (eq result :exited)
+                (list :name name :state :resumed)
+                (list :values (loop for value in result
+                                    collect (truncated value limit))
+                      :values-total (reduce #'+ result :key #'length)))
+            (let ((string (get-output-stream-string output)))
+              (list :output (truncated string limit)
+                    :output-start 0
+                    :output-total (length string))))))
+
+(defun find-nth-restart (restart)
+  "RESTART is an index or name.  For use in the debugger."
+  (or (typecase restart
+        (integer (and (not (minusp restart))
+                      (nth restart swank::*sldb-restarts*)))
+        (string (find restart swank::*sldb-restarts*
+                      :test #'string-equal
+                      :key (lambda (r) (string (restart-name r))))))
+      (fail "There is no restart ~a." restart)))
+
+(define-operation :restart (name stop take-over restart arguments package
+                                 wait limit)
+  (multiple-value-bind (debuggee job) (find-stopped name stop)
+    (check-owner debuggee take-over)
+    (let ((result
+            (call-debuggee
+             debuggee
+             (lambda ()
+               (let* ((*package* (if package (parse-package package) *package*))
+                      (restart (find-nth-restart restart))
+                      (arguments (loop for source in arguments
+                                       collect (eval (read-one-form source)))))
+                 (if arguments
+                     (apply #'invoke-restart restart arguments)
+                     (handler-case (invoke-restart-interactively restart)
+                       (end-of-file ()
+                         (fail "Restart ~a needs a value."
+                               (restart-name restart))))))))))
+      (unless (eq result :exited)
+        (fail "The restart returned without resuming ~a." name))
+      (resumed debuggee job wait limit))))
+
+(define-operation :return-from-frame (name stop take-over (frame 0) source
+                                           package wait limit)
+  (check-type source string)
+  (multiple-value-bind (debuggee job) (find-stopped name stop)
+    (check-owner debuggee take-over)
+    (let ((result (call-debuggee
+                   debuggee
+                   (lambda ()
+                     (find-frame frame)
+                     (let ((*package* (cond (package (parse-package package))
+                                            ((swank/backend:frame-package frame))
+                                            (t *package*))))
+                       (swank/backend:return-from-frame
+                        frame (read-one-form source)))))))
+      (unless (eq result :exited)
+        (fail "Can't return from frame ~d: ~a" frame result))
+      (resumed debuggee job wait limit))))
+
+(define-operation :interrupt (name wait limit)
+  (let ((job (find-job name)))
+    (when (or (finished-p job) (job-debuggee job))
+      (fail "~a isn't running." name))
+    (swank::queue-thread-interrupt (job-thread job)
+                                   (lambda ()
+                                     (swank:simple-break "Interrupted")))
+    (wait-for-job job wait)
+    (job-plist job :limit limit)))
+
+(define-operation :abort (name stop take-over wait limit)
+  (let ((job (and (eq (parse-name name) :job) (find-job name))))
+    (cond ((and job (finished-p job))
+           (fail "~a is already finished." name))
+          ((and job (not (job-debuggee job)))
+           (swank::queue-thread-interrupt (job-thread job)
+                                          #'swank:throw-to-toplevel)
+           (wait-for-job job wait)
+           (job-plist job :limit limit))
+          (t
+           (let ((debuggee (find-stopped name stop)))
+             (check-owner debuggee take-over)
+             (let ((result (call-debuggee debuggee #'swank:throw-to-toplevel)))
+               (unless (eq result :exited)
+                 (fail "Can't abort ~a: ~a" name result)))
+             (resumed debuggee job wait limit))))))
+
+(define-operation :quit ()
+  (unless (getf *session* :can-quit)
+    (fail "This Lisp wasn't started by swank-cli, so it won't quit."))
+  (spawn (lambda ()
+           (sleep 1/2)                  ; Let the reply get through.
+           (delete-session-file)
+           (swank/backend:quit-lisp))
+         :name "swank-cli quit")
+  (list :state :quitting))
+
+
+;;;; Source locations
+
+(defun location-plist (location)
+  "Convert LOCATION, in the format for Emacs, or return nil."
+  (when (eq (first location) :location)
+    (destructuring-bind (buffer position &optional hints) (rest location)
+      (let ((file (case (first buffer)
+                    (:file (second buffer))
+                    (:buffer-and-file (third buffer))))
+            (offset (case (first position)
+                      (:position (1- (second position)))
+                      (:offset (+ (1- (second position)) (third position)))))
+            (snippet (getf-assoc :snippet location hints)))
+        (append (and file
+                     (list :file file
+                           :line (and offset (file-line file offset))))
+                (and snippet
+                     (list :snippet (truncated snippet 200))))))))
+
+(defun getf-assoc (key location hints)
+  "Find the hint for KEY.  Backends don't agree on the format."
+  (or (second (find key (cddr location)
+                    :key (lambda (x) (and (consp x) (first x)))))
+      (ignore-errors (getf hints key))))
+
+(defun file-line (file offset)
+  "Return the number of the line at OFFSET characters into FILE."
+  (ignore-errors
+    (with-open-file (stream (swank/backend:filename-to-pathname file))
+      (1+ (loop repeat offset
+                count (eql (read-char stream) #\Newline))))))
+
+
+;;;; Requests
+
+(defun handle-client (stream)
+  "Serve the single request of an authenticated client."
+  (let ((reply (handler-case (handle-request (read-request stream))
+                 (request-error (c)
+                   (list :error (princ-to-string c)))
+                 (serious-condition (c)
+                   (list :error (format nil "~a~%   [Condition of type ~a]"
+                                        (swank::safe-condition-message c)
+                                        (type-string c)))))))
+    (swank/rpc:write-message reply swank::*swank-io-package* stream)))
+
+(defun read-request (stream)
+  (let ((packet (swank/rpc:read-packet stream)))
+    (with-standard-io-syntax
+      (let ((*read-eval* nil)
+            (*package* swank::*swank-io-package*))
+        (read-from-string packet)))))
+
+(defun handle-request (request)
+  (destructuring-bind (operation &rest args) request
+    (let ((function (gethash operation *operations*)))
+      (unless function
+        (fail "Unknown operation: ~s" operation))
+      (let ((plist (apply function args)))
+        `(:ok ,@plist
+              :others ,(other-stops (or (getf plist :job)
+                                        (getf args :name))))))))
+
+
+;;;; Sessions
+
+(defvar *sessions-directory*
+  (merge-pathnames (make-pathname :directory '(:relative ".slime" "cli"
+                                               "sessions"))
+                   (user-homedir-pathname))
+  "Each running session has a file in this directory.
+The files contain secrets, so only their owner may have access.")
+
+(defun session-plist (session)
+  "Return the parts of SESSION that aren't secret."
+  (loop for (key value) on session by #'cddr
+        unless (member key '(:secret :file))
+          append (list key value)))
+
+(defun random-hex-string (octets)
+  (format nil "~(~{~2,'0x~}~)" (coerce (random-octets octets) 'list)))
+
+(defun random-octets (count)
+  "Return a sequence of COUNT unpredictable octets."
+  #+miser
+  (miser-sys:os-random-bytes count)
+  #+(and sbcl win32)
+  ;; Seeded by the operating system.
+  (let ((state (sb-ext:seed-random-state t)))
+    (loop repeat count collect (random 256 state)))
+  #-(or miser (and sbcl win32))
+  (let ((octets (make-array count :element-type '(unsigned-byte 8))))
+    (with-open-file (stream "/dev/urandom" :element-type '(unsigned-byte 8))
+      (unless (= (read-sequence octets stream) count)
+        (error "Not enough random data")))
+    octets))
+
+(defun restrict-access (pathname mode)
+  "Set the Unix permissions of PATHNAME to MODE, an octal string.
+On Windows, files in the home directory are private by default."
+  (declare (ignorable pathname mode))
+  #+(and sbcl (not win32))
+  (sb-posix:chmod (sb-ext:native-namestring pathname)
+                  (parse-integer mode :radix 8))
+  #+(and miser (not windows))
+  (let* ((file (string-right-trim "/" (miser-sys:native-namestring pathname)))
+         (process (miser-sys:run-program (list "chmod" mode file)))
+         (code (miser-sys:process-exit-code process)))
+    (unless (eql code 0)
+      (error "Can't set the permissions of ~a" file)))
+  #-(or sbcl miser)
+  (error "Don't know how to protect ~a in this Lisp." pathname))
+
+(defun write-session-file (session)
+  (let* ((file (getf session :file))
+         (new (make-pathname :type "new" :defaults file)))
+    (ensure-directories-exist file)
+    ;; This protects the files in it from the start.
+    (restrict-access (make-pathname :name nil :type nil :defaults file) "700")
+    (with-open-file (stream new :direction :output
+                                :if-exists :supersede
+                                :external-format :utf-8)
+      (with-standard-io-syntax
+        (let ((*package* swank::*swank-io-package*)
+              (*print-readably* nil))
+          (prin1 (loop for (key value) on session by #'cddr
+                       unless (eq key :file)
+                         append (list key value))
+                 stream)
+          (terpri stream))))
+    (restrict-access new "600")
+    ;; Clients should never see an incomplete file.
+    (rename-file new file)))
+
+(defun delete-session-file ()
+  (let ((file (getf *session* :file)))
+    (when (and file (probe-file file))
+      (delete-file file))))
+
+(defun directory-name (directory)
+  "Return the last component of DIRECTORY, a string."
+  (let* ((directory (string-right-trim "/\\" directory))
+         (slash (position-if (lambda (c) (find c "/\\")) directory
+                             :from-end t)))
+    (if slash (subseq directory (1+ slash)) directory)))
+
+(defun serve (&key name root (other-threads :fallback) can-quit)
+  "Make this Lisp available to the swank-cli command.
+NAME and ROOT, a directory, help clients to choose a session.  They
+default to the current directory and its name.
+
+OTHER-THREADS determines who gets errors in threads that aren't used by
+Emacs or swank-cli.  With :FALLBACK, that's Emacs, or if it's not
+connected, swank-cli; :ALWAYS means swank-cli.  See
+SWANK:*PARK-DEBUGGERS*.
+
+If CAN-QUIT is true, clients may ask this Lisp to quit.
+
+Return a plist that describes the session."
+  (check-type other-threads (member :fallback :always))
+  (unless (eq (swank/backend:preferred-communication-style) :spawn)
+    (error "swank-cli needs a Lisp with threads."))
+  (with-lock *lock*
+    (unless *session*
+      (let* ((id (random-hex-string 4))
+             (secret (random-hex-string 32))
+             (root (if root
+                       (swank/backend:pathname-to-filename (truename root))
+                       (swank/backend:default-directory)))
+             (handler (cons "swank-cli" 'handle-client))
+             (port (swank:create-server :port 0 :style :spawn :dont-close t
+                                        :secret secret)))
+        (pushnew handler swank:*client-handlers* :test #'equal)
+        (setf *session*
+              (list :version protocol-version
+                    :id id
+                    :name (or name (directory-name root))
+                    :root root
+                    :pid (swank/backend:getpid)
+                    ;; Home directories can be shared between machines.
+                    :host (machine-instance)
+                    :port port
+                    :lisp (format nil "~a ~a" (lisp-implementation-type)
+                                  (lisp-implementation-version))
+                    :start-time (get-universal-time)
+                    :can-quit (and can-quit t)
+                    :secret secret
+                    :file (make-pathname :name id :type "sexp" :version nil
+                                         :defaults *sessions-directory*)))
+        (handler-bind ((error (lambda (c)
+                                (declare (ignore c))
+                                (setf *session* nil)
+                                (swank:stop-server port))))
+          (write-session-file *session*))
+        (setf swank:*park-debuggers* other-threads)
+        (swank/backend:install-debugger-globally #'swank:swank-debugger-hook)
+        (add-exit-hook)))
+    (session-plist *session*)))
+
+(defun stop-serving ()
+  "Undo the effect of SERVE.  Jobs continue to run."
+  (with-lock *lock*
+    (when *session*
+      (delete-session-file)
+      (swank:stop-server (getf *session* :port))
+      (setf *session* nil
+            swank:*park-debuggers* nil)
+      t)))
+
+(defun add-exit-hook ()
+  #+sbcl (pushnew 'delete-session-file sb-ext:*exit-hooks*)
+  #+miser (pushnew 'delete-session-file miser-sys:*exit-hooks*))
+
+(provide :swank-cli)
