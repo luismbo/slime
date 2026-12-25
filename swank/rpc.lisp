@@ -26,9 +26,13 @@
         (error 'swank-reader-error 
                :packet packet :cause c)))))
 
-(defun read-packet (stream)
+(defun read-packet (stream &optional max-length)
+  "Read a packet from STREAM and return its payload as a string.
+Signal an error if the payload is longer than MAX-LENGTH octets."
   (let* ((length (parse-header stream))
-         (octets (read-chunk stream length)))
+         (octets (if (and max-length (> length max-length))
+                     (error "Packet too long: ~D" length)
+                     (read-chunk stream length))))
     (handler-case (swank/backend:utf8-to-string octets)
       (error (c) 
         (error 'swank-reader-error 

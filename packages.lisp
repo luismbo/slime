@@ -150,6 +150,8 @@
            #:print-indentation-lossage
            #:invoke-slime-debugger
            #:swank-debugger-hook
+           #:*client-handlers*
+           #:*authentication-timeout*
            #:emacs-inspect
            ;;#:inspect-slot-for-emacs
            ;; These are user-configurable variables:
