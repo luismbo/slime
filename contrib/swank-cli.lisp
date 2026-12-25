@@ -592,6 +592,11 @@ is about to leave it."
                       (restart (find-nth-restart restart))
                       (arguments (loop for source in arguments
                                        collect (eval (read-one-form source)))))
+                 ;; Some Lisps would unwind before noticing the problem.
+                 (when (and (null arguments)
+                            (member (restart-name restart)
+                                    '(use-value store-value)))
+                   (fail "Restart ~a needs a value." (restart-name restart)))
                  (if arguments
                      (apply #'invoke-restart restart arguments)
                      (handler-case (invoke-restart-interactively restart)
