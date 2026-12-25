@@ -1,0 +1,766 @@
+;;;; swank-cli.lisp --- The client of contrib/swank-cli.lisp
+;;;
+;;; This code has been placed in the Public Domain.  All warranties
+;;; are disclaimed.
+;;;
+;;; Each run sends one request to a Lisp that has called
+;;; (swank-cli:serve) and prints the reply.  See contrib/swank-cli.lisp
+;;; for the protocol.
+
+(in-package :swank-cli-client)
+
+(defparameter *usage* "Usage: swank-cli COMMAND [ARGUMENT...] [OPTION...]
+
+Evaluate and debug code in a running Lisp.
+
+Sessions:
+  list                       List the Lisps that can be used.
+  stop                       Make a Lisp that was started by swank-cli quit.
+
+Evaluation:
+  eval [FORM]                Evaluate FORM in a new job and wait for it.
+  jobs                       List the jobs.
+  wait JOB                   Wait until JOB is finished or stopped.
+  output JOB                 Print the output of JOB.
+  values JOB                 Print the complete values of JOB.
+  interrupt JOB              Stop JOB in the debugger.
+  abort JOB                  Abort JOB.
+
+Debugging. THREAD is a stopped job, like j7, or other thread, like d3:
+  backtrace THREAD           Print the condition, restarts, and frames.
+  frame THREAD N             Print the source and variables of frame N.
+  eval --frame THREAD:N [FORM]
+                             Evaluate FORM in frame N.
+  restart THREAD R [VALUE]   Invoke restart R, a number or name. VALUE is
+                             a form.
+  return THREAD N [FORM]     Return the value of FORM from frame N.
+  abort THREAD               Abort what the thread is doing.
+
+Forms are read from standard input if they are omitted or \"-\". That
+avoids problems with quoting:
+
+  swank-cli eval <<'EOF'
+  (format t \"it's ~a%\" 100)
+  EOF
+
+VALUE isn't read from standard input unless it is \"-\".
+
+Options:
+  -s, --session NAME         Use the session with this name or id. Default:
+                             $SWANK_CLI_SESSION, or else the session whose
+                             root contains the current directory.
+  -p, --package NAME         Evaluate in this package. Default: CL-USER, or
+                             the package of the frame.
+  -f, --file FILE            Read the form from FILE, encoded in UTF-8 or
+                             UTF-16.
+  -t, --timeout SECONDS      Don't wait longer for jobs. They continue to
+                             run. Default: 30.
+  -l, --limit N              Print at most N characters of the output and of
+                             each value. 0 means no limit. Default: 4000.
+      --start N, --end N     The range of characters or frames to print.
+      --stop N               Fail if the thread isn't at stop N any more.
+      --take-over N          Resume a thread that is open in the user's
+                             Emacs. Only use this with the user's permission.
+      --                     The rest are arguments, not options.
+
+Exit status:
+  0  Success; the job is finished.
+  1  Error.
+  2  The job is stopped in the debugger.
+  3  The job is still running.
+")
+
+(define-condition client-error (simple-error) ())
+
+(defun fail (control &rest args)
+  (error 'client-error :format-control control :format-arguments args))
+
+
+;;;; The operating system
+
+(defun arguments ()
+  (rest (member "--swank-cli-arguments"
+                #+sbcl sb-ext:*posix-argv* #+miser miser-sys:*command-line*
+                :test #'string=)))
+
+(defun getenv (name)
+  (let ((value #+sbcl (sb-ext:posix-getenv name)
+               #+miser (miser-sys:getenv name)))
+    (and (plusp (length value)) value)))
+
+(defun exit (code)
+  (finish-output *standard-output*)
+  (finish-output *error-output*)
+  #+sbcl (sb-ext:exit :code code :abort t)
+  #+miser (miser-sys:exit :code code :abort t))
+
+(defun current-directory ()
+  #+sbcl (sb-unix:posix-getcwd)
+  #+miser (miser-sys:native-namestring (miser-sys:current-directory)))
+
+(defun native-pathname (name)
+  #+sbcl (sb-ext:parse-native-namestring name)
+  #+miser (miser-sys:parse-native-namestring name))
+
+(defun make-fd-stream (fd direction)
+  "Return a binary stream for FD."
+  #+sbcl (sb-sys:make-fd-stream fd direction t :buffering :full
+                                               :element-type '(unsigned-byte 8))
+  #+miser (miser-sys:make-fd-stream fd :direction (ecase direction
+                                                    (:input :input)
+                                                    (:output :output))
+                                       :element-type '(unsigned-byte 8)))
+
+(defun connect (port timeout)
+  "Return a binary stream, or nil if nobody listens on PORT."
+  #+sbcl
+  (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
+                               :type :stream :protocol :tcp)))
+    (handler-case (sb-bsd-sockets:socket-connect socket #(127 0 0 1) port)
+      (sb-bsd-sockets:connection-refused-error ()
+        (return-from connect nil)))
+    (sb-bsd-sockets:socket-make-stream socket :input t :output t
+                                              :element-type '(unsigned-byte 8)
+                                              :buffering :full
+                                              :timeout timeout))
+  #+miser
+  (handler-case
+      (miser-socket:socket-stream
+       (miser-socket:tcp-connect "127.0.0.1" port
+                                 :element-type '(unsigned-byte 8)
+                                 :receive-timeout timeout))
+    (miser-socket:connection-refused-error () nil)))
+
+(defmacro with-timeout-handler (form &body body)
+  "Return the value of FORM or, if reading times out, of BODY."
+  `(handler-case ,form
+     (#+sbcl sb-sys:io-timeout #+miser miser-socket:socket-timeout-error ()
+       ,@body)))
+
+
+;;;; Character encoding
+
+(defun encode-utf8 (string)
+  (let ((octets (make-array (length string) :element-type '(unsigned-byte 8)
+                                            :adjustable t :fill-pointer 0)))
+    (flet ((out (octet) (vector-push-extend octet octets (1+ (length octets)))))
+      (loop for char across string
+            for code = (char-code char)
+            do (cond ((< code #x80) (out code))
+                     (t (let ((n (cond ((< code #x800) 1)
+                                       ((< code #x10000) 2)
+                                       (t 3))))
+                          (out (logior (aref #(#xC0 #xE0 #xF0) (1- n))
+                                       (ash code (* -6 n))))
+                          (loop for i from (1- n) downto 0
+                                do (out (logior #x80 (ldb (byte 6 (* 6 i))
+                                                          code)))))))))
+    (coerce octets '(simple-array (unsigned-byte 8) (*)))))
+
+(defun decode-utf8 (octets &optional (start 0))
+  "Signal an error if OCTETS is invalid."
+  (let ((i start)
+        (end (length octets)))
+    (flet ((bad () (fail "This isn't valid UTF-8, at octet ~d." i)))
+      (with-output-to-string (out)
+        (loop while (< i end)
+              do (let* ((first (aref octets i))
+                        (n (cond ((< first #x80) 0)
+                                 ((<= #xC2 first #xDF) 1)
+                                 ((<= #xE0 first #xEF) 2)
+                                 ((<= #xF0 first #xF4) 3)
+                                 (t (bad))))
+                        (code (if (zerop n)
+                                  first
+                                  (ldb (byte (- 6 n) 0) first))))
+                   (when (>= (+ i n) end)
+                     (bad))
+                   (loop for j from (1+ i) to (+ i n)
+                         for octet = (aref octets j)
+                         do (unless (= (ldb (byte 2 6) octet) #b10)
+                              (bad))
+                            (setf code (logior (ash code 6)
+                                               (ldb (byte 6 0) octet))))
+                   (when (or (< code (aref #(0 #x80 #x800 #x10000) n))
+                             (<= #xD800 code #xDFFF)
+                             (> code #x10FFFF))
+                     (bad))
+                   (write-char (code-char code) out)
+                   (incf i (1+ n))))))))
+
+(defun decode-utf16 (octets start big-endian)
+  (let ((i start))
+    (labels ((bad () (fail "This isn't valid UTF-16, at octet ~d." i))
+             (unit ()
+               (when (>= (1+ i) (length octets))
+                 (bad))
+               (let ((a (aref octets i)) (b (aref octets (1+ i))))
+                 (incf i 2)
+                 (if big-endian (+ (* 256 a) b) (+ a (* 256 b))))))
+      (with-output-to-string (out)
+        (loop while (< i (length octets))
+              do (let ((code (unit)))
+                   (when (<= #xD800 code #xDBFF)
+                     (let ((low (unit)))
+                       (unless (<= #xDC00 low #xDFFF)
+                         (bad))
+                       (setf code (+ #x10000 (ash (- code #xD800) 10)
+                                     (- low #xDC00)))))
+                   (when (<= #xD800 code #xDFFF)
+                     (bad))
+                   (write-char (code-char code) out)))))))
+
+(defun decode-text (octets)
+  "Decode the contents of a file, dealing with the ways of Windows."
+  (flet ((bom-p (&rest bom)
+           (and (>= (length octets) (length bom))
+                (every #'= bom octets))))
+    (let ((string (cond ((bom-p #xEF #xBB #xBF) (decode-utf8 octets 3))
+                        ((bom-p #xFF #xFE) (decode-utf16 octets 2 nil))
+                        ((bom-p #xFE #xFF) (decode-utf16 octets 2 t))
+                        (t (decode-utf8 octets)))))
+      (with-output-to-string (out)
+        (loop for (char next) on (coerce string 'list)
+              unless (and (eql char #\Return) (eql next #\Newline))
+                do (write-char char out))))))
+
+(defun read-octets (stream)
+  (let ((buffer (make-array 4096 :element-type '(unsigned-byte 8)))
+        (fill 0))
+    (loop
+      (let ((end (read-sequence buffer stream :start fill)))
+        (when (< end (length buffer))
+          (return (subseq buffer 0 end)))
+        (setf fill end
+              buffer (replace (make-array (* 2 end)
+                                          :element-type '(unsigned-byte 8))
+                              buffer))))))
+
+(defvar *output* (make-string-output-stream)
+  "Replies are collected here to be written as UTF-8 in any locale.")
+
+(defun flush-output ()
+  (let ((stream (make-fd-stream 1 :output)))
+    (write-sequence (encode-utf8 (get-output-stream-string *output*)) stream)
+    (finish-output stream)))
+
+(defun out (control &rest args)
+  (apply #'format *output* control args))
+
+
+;;;; Command line
+
+(defparameter *options*
+  '((:session "-s" "--session")
+    (:package "-p" "--package")
+    (:file "-f" "--file")
+    (:timeout "-t" "--timeout" number)
+    (:limit "-l" "--limit" integer)
+    (:frame nil "--frame")
+    (:start nil "--start" integer)
+    (:end nil "--end" integer)
+    (:stop nil "--stop" integer)
+    (:take-over nil "--take-over" integer))
+  "List of (KEY SHORT LONG [TYPE]).")
+
+(defun parse-number (string type what)
+  "Parse a non-negative number. TYPE is INTEGER or NUMBER."
+  (let* ((dot (and (eq type 'number) (position #\. string)))
+         (digits (remove #\. string :count (if dot 1 0))))
+    (unless (and (plusp (length digits)) (every #'digit-char-p digits))
+      (fail "~a should be a number, not ~s." what string))
+    (/ (parse-integer digits)
+       (if dot (expt 10 (- (length string) dot 1)) 1))))
+
+(defun parse-arguments (arguments)
+  "Return the list of positional arguments and the plist of options."
+  (let ((positional '())
+        (options '()))
+    (loop while arguments
+          do (let* ((argument (pop arguments))
+                    (equals (and (eql 0 (search "--" argument))
+                                 (position #\= argument)))
+                    (name (subseq argument 0 equals))
+                    (option (find-if (lambda (option)
+                                       (member name (subseq option 1 3)
+                                               :test #'equal))
+                                     *options*)))
+               (cond (option
+                      (destructuring-bind (key short long &optional type) option
+                        (declare (ignore short))
+                        (unless (or equals arguments)
+                          (fail "~a needs a value." long))
+                        (let ((value (if equals
+                                         (subseq argument (1+ equals))
+                                         (pop arguments))))
+                          (setf (getf options key)
+                                (if type
+                                    (parse-number value type long)
+                                    value)))))
+                     ((string= argument "--")
+                      (setf positional (append (reverse arguments) positional)
+                            arguments '()))
+                     ((member argument '("-h" "--help") :test #'string=)
+                      (setf (getf options :help) t))
+                     ((and (> (length argument) 1)
+                           (char= (char argument 0) #\-)
+                           ;; Not a negative number.
+                           (not (digit-char-p (char argument 1))))
+                      (fail "Unknown option: ~a. See swank-cli help." argument))
+                     (t (push argument positional)))))
+    (values (nreverse positional) options)))
+
+(defun read-source (argument options)
+  "Return the form in ARGUMENT, the file from OPTIONS, or standard input."
+  (let* ((file (getf options :file))
+         (source
+           (cond ((and argument file)
+                  (fail "Give either a form or --file, not both."))
+                 (file
+                  (with-open-file (stream (native-pathname file)
+                                          :element-type '(unsigned-byte 8)
+                                          :if-does-not-exist nil)
+                    (unless stream
+                      (fail "There is no file ~a." file))
+                    (decode-text (read-octets stream))))
+                 ((and argument (string/= argument "-"))
+                  argument)
+                 (t
+                  (let ((stream (make-fd-stream 0 :input)))
+                    (decode-text (read-octets stream)))))))
+    (when (every (lambda (c) (find c '(#\Space #\Tab #\Newline #\Return)))
+                 source)
+      (fail "There is nothing to evaluate. Pass a form as argument, on ~
+             standard input, or with --file."))
+    source))
+
+
+;;;; Sessions
+
+(defun sessions-directory ()
+  (merge-pathnames (make-pathname :directory '(:relative ".slime" "cli"
+                                               "sessions"))
+                   (user-homedir-pathname)))
+
+(defun read-data (string)
+  (with-standard-io-syntax
+    (let ((*read-eval* nil)
+          (*read-default-float-format* 'double-float))
+      (read-from-string string))))
+
+(defun read-sessions ()
+  "Return the sessions on this machine, dead or alive."
+  (loop for file in (directory (merge-pathnames "*.sexp" (sessions-directory)))
+        ;; Files can be deleted at any time.
+        for session = (ignore-errors
+                       (with-open-file (stream file :element-type '(unsigned-byte 8))
+                         (read-data (decode-utf8 (read-octets stream)))))
+        when (and session (equal (getf session :host) (machine-instance)))
+          collect (list* :file file session)))
+
+(defun normalize-directory (name)
+  "Make directory names comparable."
+  (let ((name (string-right-trim "/" (substitute #\/ #\\ name))))
+    #+(or win32 windows) (setf name (string-downcase name))
+    (concatenate 'string name "/")))
+
+(defun root-depth (session directory)
+  "Return a number, if DIRECTORY is inside of SESSION's root."
+  (let ((root (normalize-directory (getf session :root)))
+        (directory (normalize-directory directory)))
+    (and (eql (length root) (or (mismatch root directory) (length root)))
+         (length root))))
+
+(defun matching-sessions (options)
+  "Return the sessions that the user could mean and a description."
+  (let ((sessions (read-sessions))
+        (name (or (getf options :session) (getenv "SWANK_CLI_SESSION"))))
+    (if name
+        (values (or (remove name sessions :test-not #'equal
+                                          :key (lambda (s) (getf s :id)))
+                    (remove name sessions :test-not #'equal
+                                          :key (lambda (s) (getf s :name))))
+                (format nil "named ~a" name))
+        (let* ((directory (current-directory))
+               (depths (loop for session in sessions
+                             collect (root-depth session directory)))
+               (deepest (reduce #'max (remove nil depths) :initial-value 0)))
+          (values (loop for session in sessions
+                        for depth in depths
+                        when (eql depth deepest)
+                          collect session)
+                  (format nil "for ~a" directory))))))
+
+(defun alive-p (session)
+  "Ask SESSION if it's there."
+  (handler-case
+      (let ((reply (send-request session '(:info) 5)))
+        (and (eq (first reply) :ok)
+             (equal (getf (rest reply) :id) (getf session :id))))
+    (error () nil)))
+
+(defun choose-session (options)
+  (multiple-value-bind (sessions description) (matching-sessions options)
+    ;; With a single candidate, save the time to ask.
+    (let ((alive (if (rest sessions)
+                     (remove-if-not #'alive-p sessions)
+                     sessions)))
+      (cond ((null alive)
+             (fail "There is no session ~a.~%~a" description
+                   (sessions-hint)))
+            ((rest alive)
+             (fail "There are several sessions ~a. Choose one with ~
+                    --session ID:~%~a"
+                   description (format-sessions alive)))
+            (t (first alive))))))
+
+(defun sessions-hint ()
+  (let ((alive (remove-if-not #'alive-p (read-sessions))))
+    (if alive
+        (format nil "Others can be chosen with --session NAME:~%~a"
+                (format-sessions alive))
+        "To make a running Lisp available, evaluate there:
+  (swank:swank-require :swank-cli) (swank-cli:serve)")))
+
+(defun format-sessions (sessions)
+  (format nil "~{~a~^~%~}"
+          (loop for s in sessions
+                collect (format nil "  ~a  ~a  pid ~d  ~a  ~a" (getf s :id)
+                                (getf s :name) (getf s :pid)
+                                (getf s :lisp) (getf s :root)))))
+
+
+;;;; Requests
+
+(defun write-packet (stream string)
+  (let ((octets (encode-utf8 string)))
+    (when (> (length octets) #xFFFFFF)
+      (fail "The form is too long."))
+    (write-sequence (encode-utf8 (format nil "~6,'0x" (length octets))) stream)
+    (write-sequence octets stream)))
+
+(defun read-chunk (stream length)
+  (let ((octets (make-array length :element-type '(unsigned-byte 8))))
+    (unless (= (read-sequence octets stream) length)
+      (fail "The Lisp closed the connection."))
+    octets))
+
+(defun read-packet (stream)
+  (let ((length (parse-integer (decode-utf8 (read-chunk stream 6)) :radix 16)))
+    (decode-utf8 (read-chunk stream length))))
+
+(defun send-request (session request timeout)
+  "Return the reply.  Signal an error after TIMEOUT seconds."
+  (let ((stream (connect (getf session :port) timeout)))
+    (unless stream
+      ;; The Lisp has crashed, or it would have deleted the file.
+      (ignore-errors (delete-file (getf session :file)))
+      (fail "Session ~a isn't running any more." (getf session :name)))
+    (unwind-protect
+         (with-timeout-handler
+             (progn
+               (write-packet stream (format nil ":swank-cli ~a"
+                                            (getf session :secret)))
+               (write-packet stream
+                             (with-standard-io-syntax
+                               (let ((*print-readably* nil))
+                                 (prin1-to-string request))))
+               (finish-output stream)
+               (read-data (read-packet stream)))
+           (fail "Session ~a doesn't answer." (getf session :name)))
+      (ignore-errors (close stream :abort t)))))
+
+(defun request (options operation &rest args)
+  "Return the plist of the reply."
+  (let ((reply (send-request
+                (choose-session options)
+                (cons operation (loop for (key value) on args by #'cddr
+                                      when value
+                                        append (list key value)))
+                ;; The Lisp doesn't always answer in time.
+                (+ 60 (wait-time options)))))
+    (if (eq (first reply) :ok)
+        (rest reply)
+        (fail "~a" (second reply)))))
+
+(defun wait-time (options)
+  (getf options :timeout 30))
+
+(defun limit (options)
+  (let ((limit (getf options :limit 4000)))
+    (and (plusp limit) limit)))
+
+
+;;;; Printing replies
+
+(defun print-text (text)
+  (out "~a~:[~%~;~]" text
+       (or (string= text "")
+           (char= (char text (1- (length text))) #\Newline))))
+
+(defun print-output (reply name)
+  (let* ((output (getf reply :output ""))
+         (start (getf reply :output-start 0))
+         (total (getf reply :output-total 0)))
+    (when (plusp start)
+      (out "[~d of ~d characters of output omitted~@[; to see them: ~
+            swank-cli output ~a --start 0~]]~%"
+           start total name))
+    (print-text output)))
+
+(defun print-values (reply name)
+  (let ((values (getf reply :values)))
+    (out "~:[; No values~%~;~:*~{=> ~a~%~}~]" values)
+    (when (> (getf reply :values-total 0) (reduce #'+ values :key #'length))
+      (out "[values truncated~:[; see --limit~;~:*; to see them: swank-cli ~
+            values ~a~]]~%"
+           name))))
+
+(defun print-stop (reply name)
+  "Print the debugger's state."
+  (out "~a stopped~:[~; (open in the user's Emacs)~]: ~a~%" name
+       (getf reply :in-emacs)
+       (or (getf reply :condition) "the thread is busy"))
+  (when (getf reply :condition)
+    (out "   [Condition of type ~a]~%" (getf reply :condition-type)))
+  (out "stop ~d, level ~d, thread ~s~%" (getf reply :stop)
+       (getf reply :level) (getf reply :thread))
+  (out "restarts:~%")
+  (loop for (restart description) in (getf reply :restarts)
+        for i from 0
+        do (out "  ~d: [~a] ~a~%" i (string-left-trim "*" restart) description))
+  (out "frames:~%~:{  ~d: ~a~%~}" (getf reply :frames))
+  (out "[see: swank-cli backtrace ~a | frame ~:*~a N | eval --frame ~:*~a:N ~
+        | restart ~:*~a R | abort ~:*~a]~%"
+       name))
+
+(defun print-others (reply)
+  (dolist (other (getf reply :others))
+    (out "note: thread ~s is stopped~:[~; in the user's Emacs~]: ~a ~a~%"
+         (getf other :thread) (getf other :in-emacs)
+         (getf other :name) (getf other :condition-type))))
+
+(defun print-job (reply)
+  "Print the state of a job and return the exit status."
+  (let ((name (or (getf reply :job) (getf reply :name))))
+    (when (getf reply :output)
+      (print-output reply name))
+    (ecase (getf reply :state)
+      (:done (print-values reply name) 0)
+      (:failed (out "~a~%" (getf reply :message)) 1)
+      (:aborted (out "~a aborted~%" name) 1)
+      (:running (out "~a still running [to go on waiting: swank-cli wait ~
+                      ~:*~a]~%"
+                     name)
+       3)
+      (:stopped (if (getf reply :stop)
+                    (print-stop reply name)
+                    (out "~a still stopped~%" name))
+       2)
+      (:resumed (out "~a resumed~%" name) 0))))
+
+
+;;;; Commands
+
+(defvar *commands* '()
+  "List of (NAME MIN MAX FUNCTION).")
+
+(defmacro define-command (name (options &rest args) &body body)
+  "Define a command. BODY returns the exit status."
+  (let* ((optional (position '&optional args))
+         (required (or optional (length args))))
+    `(push (list ,name ,required
+                 ,(if optional (1- (length args)) required)
+                 (lambda (,options ,@args)
+                   (declare (ignorable ,options))
+                   ,@body))
+           *commands*)))
+
+(define-command "list" (options)
+  (let ((sessions (remove-if-not #'alive-p (read-sessions))))
+    (cond (sessions (out "~a~%" (format-sessions sessions)))
+          (t (out "~a~%" (concatenate 'string "There are no sessions. "
+                                      (sessions-hint)))))
+    0))
+
+(define-command "stop" (options)
+  (request options :quit)
+  (out "stopped~%")
+  0)
+
+(defun parse-frame (string)
+  "Parse THREAD:N."
+  (let ((colon (position #\: string)))
+    (unless colon
+      (fail "--frame should be like j7:0, not ~a." string))
+    (values (subseq string 0 colon)
+            (parse-number (subseq string (1+ colon)) 'integer "The frame"))))
+
+(define-command "eval" (options &optional form)
+  (let ((source (read-source form options))
+        (frame (getf options :frame)))
+    (if frame
+        (multiple-value-bind (name n) (parse-frame frame)
+          (let ((reply (request options :eval-in-frame
+                                :name name :frame n :source source
+                                :package (getf options :package)
+                                :stop (getf options :stop)
+                                :limit (limit options))))
+            (print-output reply nil)
+            (prog1 (cond ((getf reply :state) (out "~a resumed~%" name) 0)
+                         (t (print-values reply nil) 0))
+              (print-others (remove-other reply name)))))
+        (let ((reply (request options :eval
+                              :source source
+                              :package (getf options :package)
+                              :wait (wait-time options)
+                              :limit (limit options))))
+          (prog1 (print-job reply)
+            (print-others reply))))))
+
+(defun remove-other (reply name)
+  (list :others (remove name (getf reply :others)
+                        :key (lambda (other) (getf other :name))
+                        :test #'equal)))
+
+(define-command "jobs" (options)
+  (let ((reply (request options :jobs)))
+    (dolist (job (getf reply :jobs))
+      (out "~a  ~(~a~)  ~,1fs  ~a~%" (getf job :job) (getf job :state)
+           (getf job :seconds)
+           (substitute #\Space #\Newline (getf job :source))))
+    (loop for other in (getf reply :others)
+          when (char= (char (getf other :name) 0) #\d)
+            do (print-others (list :others (list other))))
+    0))
+
+(define-command "wait" (options name)
+  (let ((reply (request options :wait :name name :wait (wait-time options)
+                                      :limit (limit options))))
+    (prog1 (print-job reply)
+      (print-others reply))))
+
+(define-command "output" (options name)
+  (let* ((start (or (getf options :start) (and (getf options :end) 0)))
+         (end (getf options :end))
+         (limit (if end (max 0 (- end start)) (limit options)))
+         (reply (request options :output :name name :start start
+                                         :limit limit))
+         (next (+ (getf reply :output-start) (length (getf reply :output)))))
+    (when (and start (> (getf reply :output-start) start))
+      (out "[only the end of the output was kept, from ~d]~%"
+           (getf reply :output-start)))
+    (cond (start (print-text (getf reply :output)))
+          (t (print-output reply name)))
+    (when (< next (getf reply :output-total))
+      (out "[~d more characters: swank-cli output ~a --start ~d]~%"
+           (- (getf reply :output-total) next) name next))
+    0))
+
+(define-command "values" (options name)
+  (print-values (request options :values :name name) name)
+  0)
+
+(define-command "backtrace" (options name)
+  (let ((start (getf options :start 0)))
+    (print-stop (request options :backtrace
+                         :name name :stop (getf options :stop)
+                         :start start
+                         :end (getf options :end (+ start 20)))
+                name)
+    0))
+
+(define-command "frame" (options name n)
+  (let* ((reply (request options :frame
+                         :name name :stop (getf options :stop)
+                         :frame (parse-number n 'integer "The frame")))
+         (location (getf reply :location)))
+    (out "~d: ~a~%package: ~a~%" (getf reply :frame) (getf reply :call)
+         (getf reply :package))
+    (when (getf location :file)
+      (out "source: ~a~@[:~d~]~%" (getf location :file) (getf location :line)))
+    (when (getf location :snippet)
+      (print-text (getf location :snippet)))
+    (out "variables:~:[ none available~%~;~:*~%~:{  ~a = ~a~%~}~]"
+         (getf reply :locals))
+    0))
+
+(define-command "restart" (options name restart &optional value)
+  (let ((reply (request options :restart
+                        :name name :stop (getf options :stop)
+                        :take-over (getf options :take-over)
+                        :restart (if (every #'digit-char-p restart)
+                                     (parse-integer restart)
+                                     restart)
+                        :arguments (and (or value (getf options :file))
+                                        (list (read-source value options)))
+                        :package (getf options :package)
+                        :wait (wait-time options)
+                        :limit (limit options))))
+    (prog1 (print-job reply)
+      (print-others reply))))
+
+(define-command "return" (options name n &optional form)
+  (let ((reply (request options :return-from-frame
+                        :name name :stop (getf options :stop)
+                        :take-over (getf options :take-over)
+                        :frame (parse-number n 'integer "The frame")
+                        :source (read-source form options)
+                        :package (getf options :package)
+                        :wait (wait-time options)
+                        :limit (limit options))))
+    (prog1 (print-job reply)
+      (print-others reply))))
+
+(define-command "interrupt" (options name)
+  (let ((reply (request options :interrupt
+                        :name name :wait (wait-time options)
+                        :limit (limit options))))
+    (prog1 (print-job reply)
+      (print-others reply))))
+
+(define-command "abort" (options name)
+  (let ((reply (request options :abort
+                        :name name :stop (getf options :stop)
+                        :take-over (getf options :take-over)
+                        :wait (wait-time options) :limit (limit options))))
+    (prog1 (let ((status (print-job reply)))
+             ;; That's what we wanted.
+             (if (eq (getf reply :state) :aborted) 0 status))
+      (print-others reply))))
+
+(define-command "help" (options)
+  (out "~a" *usage*)
+  0)
+
+(defun run (arguments)
+  "Return the exit status."
+  (multiple-value-bind (positional options) (parse-arguments arguments)
+    (let ((name (first positional))
+          (args (rest positional)))
+      (cond ((or (null name) (getf options :help))
+             (out "~a" *usage*)
+             (if (getf options :help) 0 1))
+            (t
+             (destructuring-bind (&optional found min max function)
+                 (assoc name *commands* :test #'string=)
+               (unless found
+                 (fail "Unknown command: ~a. See swank-cli help." name))
+               (when (< (length args) min)
+                 (fail "~a needs more arguments. See swank-cli help." name))
+               (when (> (length args) max)
+                 (fail "~a has too many arguments. A form should be a single ~
+                        one; use quotes or standard input."
+                       name))
+               (apply function options args)))))))
+
+(defun main ()
+  (exit (handler-case (prog1 (run (arguments))
+                        (flush-output))
+          (client-error (c)
+            (format *error-output* "swank-cli: ~a~%" c)
+            1)
+          (error (c)
+            (format *error-output* "swank-cli: ~a~%   [Condition of type ~a]~%"
+                    c (type-of c))
+            1))))

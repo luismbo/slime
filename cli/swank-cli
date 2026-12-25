@@ -1,0 +1,44 @@
+#!/bin/sh
+# swank-cli --- Evaluate and debug code in a running Lisp.
+#
+# Runs client.lisp in the first Lisp that is available:
+#   1. $SWANK_CLI_LISP
+#   2. the first line of ~/.slime/cli/lisp
+#   3. miser or sbcl, from $PATH
+# It can be another Lisp than the one that you want to talk to.
+
+self=$0
+while [ -h "$self" ]; do
+    link=$(readlink "$self")
+    case $link in
+        /*) self=$link ;;
+        *) self=$(dirname "$self")/$link ;;
+    esac
+done
+client=$(dirname "$self")/client.lisp
+
+lisp=$SWANK_CLI_LISP
+if [ -z "$lisp" ] && [ -r "$HOME/.slime/cli/lisp" ]; then
+    read -r lisp < "$HOME/.slime/cli/lisp"
+fi
+if [ -z "$lisp" ]; then
+    for candidate in miser sbcl; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            lisp=$candidate
+            break
+        fi
+    done
+fi
+
+case ${lisp##*/} in
+    '')
+        echo "swank-cli: can't find miser or sbcl; set SWANK_CLI_LISP" >&2
+        exit 1 ;;
+    *miser*)
+        exec "$lisp" "$client" --swank-cli-arguments "$@" ;;
+    *sbcl*)
+        exec "$lisp" --script "$client" --swank-cli-arguments "$@" ;;
+    *)
+        echo "swank-cli: don't know how to run $lisp; use miser or sbcl" >&2
+        exit 1 ;;
+esac

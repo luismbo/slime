@@ -234,6 +234,7 @@ Contributed Packages
 * xterm-color:: 
 * slime-fancy::
 * Quicklisp::
+* swank-cli::
 
 REPL: the ``top level''
 
@@ -2140,6 +2141,7 @@ particular packages do.
 * SLIME Enhanced M-.::
 * slime-fancy::
 * Quicklisp::
+* swank-cli::
 @end menu
 
 @node Loading Contribs
@@ -3226,6 +3228,52 @@ The package installs the following REPL shortcuts (@pxref{Shortcuts}):
 @item quicklisp-quickload (aka ql)
 Load a Quicklisp system.
 @end table
+
+@node swank-cli
+@section swank-cli
+
+The command @file{cli/swank-cli} evaluates and debugs code in a running
+Lisp from a shell. It's meant for scripts and for programs like LLM
+agents, which can't hold a connection like Emacs does. It works with SBCL
+and Miser, and needs threads.
+
+First make the Lisp available, for instance from the REPL:
+
+@example
+(swank:swank-require :swank-cli)
+(swank-cli:serve)
+@end example
+
+@code{swank-cli:serve} records the session in a file below
+@file{~/.slime/cli/sessions/} which only you can read, as it contains the
+secret needed to connect. By default, the command uses the session whose
+root, the directory that was current when calling @code{serve}, contains
+the shell's current directory.
+
+@example
+$ swank-cli eval -p my-app <<'EOF'
+(checkout *cart*)
+EOF
+j7 stopped: arithmetic error DIVISION-BY-ZERO signalled
+...
+$ swank-cli eval --frame j7:1 '(length items)'
+=> 0
+$ swank-cli return j7 1 0
+=> 0
+@end example
+
+Each evaluation is a @dfn{job} with its own thread. If there's an error,
+the thread waits in the debugger until it's resumed by another command.
+The exit status is 0 if the job is finished, 2 if it's stopped in the
+debugger, and 3 if it's still running. @kbd{swank-cli help} describes all
+commands.
+
+swank-cli can also examine threads that are being debugged in Emacs, but
+refuses to resume them unless it's told that you agree.
+
+The command itself runs in the Lisp named by the environment variable
+@code{SWANK_CLI_LISP}, or by the first line of @file{~/.slime/cli/lisp},
+or else in @command{miser} or @command{sbcl}.
 
 @c -----------------------
 @node Credits
