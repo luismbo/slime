@@ -187,6 +187,21 @@ Return nil if nothing appropriate is available."
             "~%Error ~A ~A:~%  ~A~%"
             context pathname condition)))
 
+(defun compile-file-atomically (src dest quiet)
+  "Compile SRC to DEST.
+Other processes that are loading Swank shouldn't see incomplete files."
+  #-(or (and sbcl (not win32)) miser)
+  (compile-file src :output-file dest :print nil :verbose (not quiet))
+  #+(or (and sbcl (not win32)) miser)
+  (let* ((temporary (make-pathname
+                     :name (format nil "~a-~36r" (pathname-name dest)
+                                   (random (expt 36 8) (make-random-state t)))
+                     :defaults dest))
+         (output (compile-file src :output-file temporary :print nil
+                                   :verbose (not quiet))))
+    (and output
+         (rename-file output dest))))
+
 (defun compile-files (files fasl-dir load quiet)
   "Compile each file in FILES if the source is newer than its
 corresponding binary, or the file preceding it was recompiled.
@@ -209,8 +224,7 @@ If LOAD is true, load the fasl file."
             ;; everything after this too.
             (setf needs-recompile t
                   state :compile)
-            (or (compile-file src :output-file dest :print nil
-                                  :verbose (not quiet))
+            (or (compile-file-atomically src dest quiet)
                 ;; An implementation may not necessarily signal a
                 ;; condition itself when COMPILE-FILE fails (e.g. ECL)
                 (error "COMPILE-FILE returned NIL.")))

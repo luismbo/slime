@@ -95,6 +95,17 @@
       (with-client (s port)
         (check (answers-p s))))))
 
+(deftest stop-server-quietly ()
+  ;; The thread that accepts connections shouldn't end up in the debugger.
+  (loop repeat 50
+        do (with-server (port :dont-close t :secret "sesame")
+             (check port)))
+  (check (wait-until
+          (lambda ()
+            (notany (lambda (thread)
+                      (eql 0 (search "Swank " (swank/backend:thread-name thread))))
+                    (swank/backend:all-threads))))))
+
 (deftest invalid-secret-argument ()
   (check (nth-value 1 (ignore-errors
                        (swank:create-server :port 0 :secret "")))))
