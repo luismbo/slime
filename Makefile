@@ -59,6 +59,7 @@ check: compile
 #
 check-swank:
 	$(LISP) --load test/swank-server-tests.lisp </dev/null
+	$(LISP) --load test/swank-cli-tests.lisp </dev/null
 
 # run tests interactively
 #

@@ -271,6 +271,7 @@ If LOAD is true, load the fasl file."
     swank-trace-dialog
     swank-macrostep
     swank-quicklisp
+    swank-cli
     swank-indentation)
   "List of names for contrib modules.")
 

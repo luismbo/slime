@@ -78,5 +78,6 @@
                (:file "swank-sbcl-exts" :if-feature :sbcl)
                (:file "swank-mrepl")
                (:file "swank-trace-dialog")
+               (:file "swank-cli")
                (:file "swank-macrostep")
                (:file "swank-quicklisp")))
