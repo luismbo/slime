@@ -22,6 +22,7 @@ Main targets\n\
 all        -- see compile\n\
 compile    -- compile .el files\n\
 check      -- run tests in batch mode\n\
+check-swank -- run tests of the Lisp side, without Emacs\n\
 clean      -- delete generated files\n\
 doc-help   -- print help about doc targets\n\
 help-vars  -- print info about variables\n\
@@ -53,6 +54,11 @@ check: compile
 		--eval "(slime-setup)"					\
 		--eval "(setq inferior-lisp-program \"$(LISP)\")"	\
 		--eval '(slime-batch-test (quote $(SELECTOR)))'
+
+# Tests for the Lisp side, without Emacs
+#
+check-swank:
+	$(LISP) --load test/swank-server-tests.lisp </dev/null
 
 # run tests interactively
 #
@@ -110,4 +116,4 @@ doc-%:
 	$(MAKE) -C doc $(@:doc-%=%)
 doc: doc-help
 
-.PHONY: clean elpa compile check doc dist
+.PHONY: clean elpa compile check check-swank doc dist
