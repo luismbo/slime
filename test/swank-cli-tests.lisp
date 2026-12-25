@@ -300,6 +300,40 @@
                             :state)))
       (check (no-debuggees-p)))))
 
+(defun event-frames (event)
+  "Return the frame descriptions of EVENT, (:debug THREAD LEVEL CONDITION ...)."
+  (mapcar #'second (sixth (let ((*package* (find-package :keyword)))
+                            (read-from-string event)))))
+
+(deftest-cli handoff-keeps-the-stack ()
+  (let* ((reply (ev "(list (buggy 5) 1)"))
+         (job (name reply)))
+    (check (failed-p (request :handoff :name job) "isn't connected"))
+    (with-server (port :dont-close t :secret "sesame")
+      (with-client (s port "sesame")
+        (check (answers-p s))
+        (let* ((handoff (request :handoff :name job :message "Look!"))
+               (event (read-event s "(:debug ")))
+          (check (equal (list job) (get-ok handoff :name)))
+          (check (> (first (get-ok handoff :stop)) (first (get-ok reply :stop))))
+          (check (search "Look!" event))
+          (check (equal (mapcar #'second (first (get-ok reply :frames)))
+                        (subseq (event-frames event) 0 5)))
+          (check (failed-p (request :handoff :name job) "already open"))
+          ;; The note is only for this debugger.
+          (check (equal '("bad 10") (get-ok (request :backtrace :name job)
+                                            :condition))))
+        ;; It isn't stranded without Emacs.
+        (close s)
+        (check (wait-until (lambda () (null swank::*connections*))))
+        (check (equal '(:stopped nil)
+                      (get-ok (request :wait :name job :wait 5)
+                              :state :in-emacs)))))
+    (check (equal '(:done ("(100 1)"))
+                  (get-ok (request :restart :name job :restart 0
+                                            :arguments '("99") :wait 10)
+                          :state :values)))))
+
 (deftest-cli permission-for-emacs-debuggers ()
   (with-server (port :dont-close t :secret "sesame")
     (with-client (s port "sesame")

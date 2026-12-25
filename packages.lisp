@@ -159,6 +159,7 @@
            #:debuggee.condition
            #:debuggee.connection
            #:call-in-debugger
+           #:hand-over-debuggee
            #:*park-debuggers*
            #:*client-handlers*
            #:*authentication-timeout*

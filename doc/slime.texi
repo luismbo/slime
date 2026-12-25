@@ -3282,8 +3282,30 @@ The exit status is 0 if the job is finished, 2 if it's stopped in the
 debugger, and 3 if it's still running. @kbd{swank-cli help} describes all
 commands.
 
-swank-cli can also examine threads that are being debugged in Emacs, but
-refuses to resume them unless it's told that you agree.
+LLM agents should read the output of @kbd{swank-cli guide} first. You can
+tell them so in the file with instructions for your project.
+
+The contrib @code{slime-cli} lets you and an agent work on the same
+problem. Enable it by adding it to @code{slime-contribs}.
+
+@table @kbd
+@item M-x slime-cli-serve
+Make the current Lisp available to swank-cli.
+
+@item M-x slime-cli-share
+In a debugger buffer, copy a command that shows this debugger to the kill
+ring. Paste it to the agent. Both of you can use the debugger, but
+swank-cli refuses to resume the thread unless it's told that you agree.
+
+@item M-x slime-connect-session
+Connect to a Lisp that is available to swank-cli, for example one that
+was started by @command{swank-cli start}.
+
+@item M-x slime-cli-debug
+Debug a thread that was stopped by an error in a swank-cli command. An
+agent can also open such a debugger in Emacs with
+@command{swank-cli handoff}.
+@end table
 
 The command itself runs in the Lisp named by the environment variable
 @code{SWANK_CLI_LISP}, or by the first line of @file{~/.slime/cli/lisp},

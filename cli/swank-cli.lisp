@@ -22,7 +22,8 @@ Sessions:
 Evaluation:
   eval [FORM]                Evaluate FORM in a new job and wait for it.
   jobs                       List the jobs.
-  wait JOB                   Wait until JOB is finished or stopped.
+  wait JOB                   Wait until JOB is finished or stopped, but not
+                             while it's open in the user's Emacs.
   output JOB                 Print the output of JOB.
   values JOB                 Print the complete values of JOB.
   interrupt JOB              Stop JOB in the debugger.
@@ -37,6 +38,11 @@ Debugging. THREAD is a stopped job, like j7, or other thread, like d3:
                              a form.
   return THREAD N [FORM]     Return the value of FORM from frame N.
   abort THREAD               Abort what the thread is doing.
+  handoff THREAD [-m TEXT]   Open the debugger in the user's Emacs, to ask
+                             for help. TEXT is displayed there. Afterwards,
+                             use wait to find out when the user is done.
+
+  guide                      Print advice for LLM agents.
 
 Forms are read from standard input if they are omitted or \"-\". That
 avoids problems with quoting:
@@ -284,6 +290,7 @@ Exit status:
     (:timeout "-t" "--timeout" number)
     (:limit "-l" "--limit" integer)
     (:frame nil "--frame")
+    (:message "-m" "--message")
     (:start nil "--start" integer)
     (:end nil "--end" integer)
     (:stop nil "--stop" integer)
@@ -1029,6 +1036,21 @@ $detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
              ;; That's what we wanted.
              (if (eq (getf reply :state) :aborted) 0 status))
       (print-others reply))))
+
+(define-command "handoff" (options name)
+  (let ((reply (request options :handoff
+                        :name name :stop (getf options :stop)
+                        :message (getf options :message))))
+    (out "~a is open in the user's Emacs now, at stop ~d~%~
+          [to wait for the user: swank-cli wait ~a]~%"
+         (getf reply :name) (getf reply :stop) (getf reply :name))
+    (print-others (remove-other reply (getf reply :name)))
+    0))
+
+(define-command "guide" (options)
+  (out "~a" (file-contents (native-name (merge-pathnames "guide.md"
+                                                         *directory*))))
+  0)
 
 (define-command "help" (options)
   (out "~a" *usage*)
