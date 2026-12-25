@@ -150,6 +150,16 @@
            #:print-indentation-lossage
            #:invoke-slime-debugger
            #:swank-debugger-hook
+           #:list-debuggees
+           #:find-debuggee
+           #:debuggee-owner
+           #:debuggee.id
+           #:debuggee.thread
+           #:debuggee.level
+           #:debuggee.condition
+           #:debuggee.connection
+           #:call-in-debugger
+           #:*park-debuggers*
            #:*client-handlers*
            #:*authentication-timeout*
            #:emacs-inspect

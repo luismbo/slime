@@ -1163,7 +1163,7 @@ event was found."
   (without-slime-interrupts
     (let ((c *emacs-connection*))
       (etypecase c
-        (multithreaded-connection
+        ((or null multithreaded-connection) ; NIL when parked.
          (receive-if (lambda (e) (event-match-p e pattern)) timeout))
         (singlethreaded-connection
          (wait-for-event/event-loop c pattern timeout))))))
@@ -2163,16 +2163,30 @@ at least SECONDS."
 
 ;;;; Debugger
 
+(defvar *park-debuggers* nil
+  "What to do with errors in threads that don't belong to a connection.
+A parked thread waits in the debugger, without telling Emacs, until
+someone resumes it with CALL-IN-DEBUGGER.  This requires threads.
+
+nil        -- use the DEFAULT-CONNECTION; if there is none, decline
+:fallback  -- use the DEFAULT-CONNECTION; if there is none, park
+:always    -- park")
+
 (defun invoke-slime-debugger (condition)
   "Sends a message to Emacs declaring that the debugger has been entered,
 then waits to handle further requests from Emacs. Eventually returns
-after Emacs causes a restart to be invoked."
+after Emacs causes a restart to be invoked.
+See *PARK-DEBUGGERS* for what happens without Emacs."
   (without-slime-interrupts
     (cond (*emacs-connection*
            (debug-in-emacs condition))
+          ((eq *park-debuggers* :always)
+           (debug-in-emacs condition))
           ((default-connection)
            (with-connection ((default-connection))
-             (debug-in-emacs condition))))))
+             (debug-in-emacs condition)))
+          (*park-debuggers*
+           (debug-in-emacs condition)))))
 
 (define-condition invoke-default-debugger () ())
 
@@ -2225,42 +2239,187 @@ after Emacs causes a restart to be invoked."
         (*print-readably* nil)
         (*read-suppress* nil)
         (*sldb-stepping-p* nil))
-    (force-user-output)
+    (when *emacs-connection*
+      (force-user-output))
     (call-with-debugging-environment
      (lambda ()
-       (sldb-loop *sldb-level*)))))
+       (call-with-debuggee condition #'sldb-loop)))))
 
-(defun sldb-loop (level)
-  (unwind-protect
-       (loop
-        (with-simple-restart (abort "Return to sldb level ~D." level)
-          (send-to-emacs
-           (list* :debug (current-thread-id) level
-                  (debugger-info-for-emacs 0 *sldb-initial-frames*)))
-          (send-to-emacs
-           (list :debug-activate (current-thread-id) level nil))
-          (loop
-           (handler-case
-               (dcase (wait-for-event
-                                  `(or (:emacs-rex . _)
-                                       (:sldb-return ,(1+ level))))
-                 ((:emacs-rex &rest args) (apply #'eval-for-emacs args))
-                 ((:sldb-return _) (declare (ignore _)) (return nil)))
-             (sldb-condition (c)
-               (handle-sldb-condition c))))))
-    (send-to-emacs `(:debug-return
-                     ,(current-thread-id) ,level ,*sldb-stepping-p*))
-    (wait-for-event `(:sldb-return ,(1+ level)) t) ; clean event-queue
-    (when (> level 1)
-      (send-event (current-thread) `(:sldb-return ,level)))))
+(defun sldb-loop (debuggee)
+  "Process requests until a restart is invoked.
+Requests come from Emacs, unless DEBUGGEE is parked, and from other
+threads by way of CALL-IN-DEBUGGER."
+  (let ((level (debuggee.level debuggee))
+        (id (debuggee.id debuggee)))
+    (unwind-protect
+         (loop
+          (with-simple-restart (abort "Return to sldb level ~D." level)
+            (when *emacs-connection*
+              (send-to-emacs
+               (list* :debug (current-thread-id) level
+                      (debugger-info-for-emacs 0 *sldb-initial-frames*)))
+              (send-to-emacs
+               (list :debug-activate (current-thread-id) level nil)))
+            (loop
+             (handler-case
+                 (dcase (wait-for-event
+                         `(or (:emacs-rex . _)
+                              (:sldb-call ,id _)
+                              (:sldb-return ,(1+ level))))
+                   ((:emacs-rex &rest args) (apply #'eval-for-emacs args))
+                   ((:sldb-call _ call)
+                    (declare (ignore _))
+                    (run-debugger-call call))
+                   ((:sldb-return _) (declare (ignore _)) (return nil)))
+               (sldb-condition (c)
+                 (handle-sldb-condition c))))))
+      (when *emacs-connection*
+        (send-to-emacs `(:debug-return
+                         ,(current-thread-id) ,level ,*sldb-stepping-p*)))
+      (wait-for-event `(:sldb-return ,(1+ level)) t) ; clean event-queue
+      (when (> level 1)
+        (if *emacs-connection*
+            (send-event (current-thread) `(:sldb-return ,level))
+            (send (current-thread) `(:sldb-return ,level)))))))
 
 (defun handle-sldb-condition (condition)
   "Handle an internal debugger condition.
 Rather than recursively debug the debugger (a dangerous idea!), these
 conditions are simply reported."
   (let ((real-condition (original-condition condition)))
-    (send-to-emacs `(:debug-condition ,(current-thread-id)
-                                      ,(princ-to-string real-condition)))))
+    (when *emacs-connection*
+      (send-to-emacs `(:debug-condition ,(current-thread-id)
+                                      ,(princ-to-string real-condition))))))
+
+;;;;;; Sharing the debugger
+;;;
+;;; Threads other than Emacs's can also look at a stopped thread. They
+;;; send functions to be executed in the debugger loop, i.e. in the
+;;; same context as requests from Emacs, which can go on using the
+;;; debugger.
+
+(defstruct (debuggee (:conc-name debuggee.))
+  "A thread that is waiting in SLDB-LOOP, at some level."
+  ;; Never reused, so it also tells this stop from later ones.
+  (id         (missing-arg) :type integer :read-only t)
+  (thread     (missing-arg) :read-only t)
+  (level      (missing-arg) :type integer :read-only t)
+  (condition  (missing-arg) :read-only t)
+  ;; nil if parked.
+  (connection nil :read-only t))
+
+(defvar *debuggees-lock* (make-lock :name "debuggees lock"))
+(defvar *debuggees* '()
+  "The currently active debuggees, most recent first.")
+(defvar *debuggee-counter* 0)
+
+(defun call-with-debuggee (condition function)
+  "Call FUNCTION with a debuggee which is registered in the meantime."
+  (let ((debuggee nil))
+    (unwind-protect
+         (progn
+           (with-lock *debuggees-lock*
+             (setf debuggee (make-debuggee :id (incf *debuggee-counter*)
+                                           :thread (current-thread)
+                                           :level *sldb-level*
+                                           :condition condition
+                                           :connection *emacs-connection*))
+             (push debuggee *debuggees*))
+           (funcall function debuggee))
+      (with-lock *debuggees-lock*
+        (setf *debuggees* (remove debuggee *debuggees*))))))
+
+(defun list-debuggees ()
+  "Return a list of the active debuggees, most recent first.
+If a thread occurs more than once only the first of its debuggees, the
+one with the highest level, will respond to CALL-IN-DEBUGGER."
+  (with-lock *debuggees-lock*
+    (remove-if-not #'thread-alive-p *debuggees* :key #'debuggee.thread)))
+
+(defun find-debuggee (id)
+  (find id (list-debuggees) :key #'debuggee.id))
+
+(defun debuggee-owner (debuggee)
+  "Return the open connection that is showing DEBUGGEE, or nil."
+  (find (debuggee.connection debuggee) *connections*))
+
+(defstruct (debugger-call (:conc-name debugger-call.))
+  (function (missing-arg) :type function :read-only t)
+  (lock (make-lock :name "debugger call lock") :read-only t)
+  ;; :pending -> :running -> :ok | :error | :exited
+  ;;          -> :cancelled
+  (state :pending :type symbol)
+  (value nil))
+
+(defun advance-debugger-call (call from to &optional value)
+  "Atomically change CALL's state.  Return nil if it wasn't FROM."
+  (with-lock (debugger-call.lock call)
+    (when (eq (debugger-call.state call) from)
+      (setf (debugger-call.value call) value
+            (debugger-call.state call) to)
+      t)))
+
+(defun run-debugger-call (call)
+  (when (advance-debugger-call call :pending :running)
+    (let ((state :exited)
+          (value nil)
+          (*buffer-package* *package*)
+          (*buffer-readtable* *readtable*))
+      (unwind-protect
+           (handler-case
+               (setf value (multiple-value-list
+                            (with-slime-interrupts
+                              (funcall (debugger-call.function call))))
+                     state :ok)
+             ;; Don't debug the debugger.
+             (sldb-condition (c)
+               (setf value (original-condition c)
+                     state :error))
+             (serious-condition (c)
+               (setf value c
+                     state :error)))
+        (advance-debugger-call call :running state value)))))
+
+(defun call-in-debugger (debuggee function &key timeout)
+  "Call FUNCTION, without arguments, in the debugger loop of DEBUGGEE.
+FUNCTION may use the functions that Emacs uses for debugging, such as
+BACKTRACE, FRAME-LOCALS-FOR-EMACS or INVOKE-NTH-RESTART.  Give up
+after TIMEOUT seconds, if non-nil.  Return two values:
+
+:ok        LIST       -- FUNCTION returned the values in LIST
+:error     CONDITION  -- FUNCTION signalled CONDITION
+:exited    nil        -- FUNCTION left the debugger, e.g. by a restart
+:gone      nil        -- the debugger was left before calling FUNCTION
+:cancelled nil        -- timeout; FUNCTION wasn't and won't be called
+:running   nil        -- timeout; FUNCTION has been called but it isn't
+                         finished"
+  (let* ((thread (debuggee.thread debuggee))
+         (call (make-debugger-call :function function))
+         (deadline (and timeout
+                        (+ (get-internal-real-time)
+                           (* timeout internal-time-units-per-second)))))
+    (when (typep (debuggee.connection debuggee) 'singlethreaded-connection)
+      (error "Can't share the debugger of a single-threaded connection."))
+    (when (eq thread (current-thread))
+      (error "Can't wait for a call in the current thread."))
+    (send thread `(:sldb-call ,(debuggee.id debuggee) ,call))
+    ;; RECEIVE-IF has no real timeouts, so poll.
+    (loop for delay = 1/1000 then (min 1/20 (* delay 2))
+          for state = (debugger-call.state call)
+          do (cond ((member state '(:ok :error :exited))
+                    (return (values state (debugger-call.value call))))
+                   ((and (not (find-debuggee (debuggee.id debuggee)))
+                         (advance-debugger-call call :pending :cancelled))
+                    (return (values :gone nil)))
+                   ((not (thread-alive-p thread))
+                    ;; Killed, perhaps before it could tell.
+                    (advance-debugger-call call :running :exited))
+                   ((and deadline (>= (get-internal-real-time) deadline))
+                    (cond ((advance-debugger-call call :pending :cancelled)
+                           (return (values :cancelled nil)))
+                          ((eq (debugger-call.state call) :running)
+                           (return (values :running nil)))))
+                   (t (sleep delay))))))
 
 (defun %%condition-message (condition)
   (let ((limit (ash 1 16)))
