@@ -2207,14 +2207,32 @@ after Emacs causes a restart to be invoked.
 See *PARK-DEBUGGERS* for what happens without Emacs."
   (without-slime-interrupts
     (cond (*emacs-connection*
-           (debug-in-emacs condition))
+           (debug-with-connection condition *emacs-connection*))
           ((eq *park-debuggers* :always)
-           (debug-in-emacs condition))
+           (debug-with-connection condition nil))
           ((default-connection)
-           (with-connection ((default-connection))
-             (debug-in-emacs condition)))
+           (debug-with-connection condition (default-connection)))
           (*park-debuggers*
-           (debug-in-emacs condition)))))
+           (debug-with-connection condition nil)))))
+
+(defvar *debugger-note* nil
+  "A string that Emacs should display with the condition, or nil.")
+
+(defun debug-with-connection (condition connection)
+  "Debug CONDITION in the Emacs of CONNECTION or, if it's nil, park.
+HAND-OVER-DEBUGGEE can change the connection later."
+  ;; Rebind the note, so that nested debuggers don't show it.
+  (let ((*debugger-note* nil))
+    (loop
+     (destructuring-bind (new-connection note)
+         (catch 'hand-over
+           (return
+             (if connection
+                 (with-connection (connection)
+                   (debug-in-emacs condition))
+                 (debug-in-emacs condition))))
+       (setf connection new-connection
+             *debugger-note* note)))))
 
 (define-condition invoke-default-debugger () ())
 
@@ -2371,6 +2389,14 @@ one with the highest level, will respond to CALL-IN-DEBUGGER."
   "Return the open connection that is showing DEBUGGEE, or nil."
   (find (debuggee.connection debuggee) *connections*))
 
+(defun hand-over-debuggee (debuggee connection &key note timeout)
+  "Let the Emacs of CONNECTION debug DEBUGGEE, displaying the string NOTE.
+Return the same as CALL-IN-DEBUGGER, i.e. :EXITED if it works.  The
+thread will be a new debuggee, as the old one ends."
+  (call-in-debugger debuggee
+                    (lambda () (throw 'hand-over (list connection note)))
+                    :timeout timeout))
+
 (defstruct (debugger-call (:conc-name debugger-call.))
   (function (missing-arg) :type function :read-only t)
   (lock (make-lock :name "debugger call lock") :read-only t)
@@ -2475,7 +2501,8 @@ after TIMEOUT seconds, if non-nil.  Return two values:
   (funcall *sldb-condition-printer* condition))
 
 (defun debugger-condition-for-emacs ()
-  (list (safe-condition-message *swank-debugger-condition*)
+  (list (format nil "~@[~a~%~%~]~a" *debugger-note*
+                (safe-condition-message *swank-debugger-condition*))
         (format nil "   [Condition of type ~S]"
                 (type-of *swank-debugger-condition*))
         (condition-extras *swank-debugger-condition*)))

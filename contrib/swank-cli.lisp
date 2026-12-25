@@ -40,6 +40,9 @@
            #:stop-serving
            #:load-file
            #:load-system
+           #:share-debugger
+           #:stopped-threads
+           #:debug-in-emacs
            #:*sessions-directory*
            #:*max-finished-jobs*
            #:*max-finished-size*))
@@ -347,7 +350,7 @@ TAKE-OVER should be the number of the stop if the user permits it."
              (not (eql take-over (debuggee.id debuggee))))
     (fail "~a is open in the user's Emacs. Nothing was changed.~@
            Ask the user first. If they agree, repeat the request with ~
-           take-over ~d."
+           --take-over ~d."
           (debuggee-name debuggee) (debuggee.id debuggee))))
 
 (defun call-debuggee (debuggee function)
@@ -458,7 +461,9 @@ is about to leave it."
                 (or (finished-p job)
                     (let ((debuggee (job-debuggee job)))
                       (and debuggee
-                           (not (eql old-stop (debuggee.id debuggee)))))
+                           (not (eql old-stop (debuggee.id debuggee)))
+                           ;; The user will do something about it.
+                           (not (debuggee-owner debuggee))))
                     ;; Killed before it could do anything.
                     (and (job-thread job)
                          (not (thread-alive-p (job-thread job))))))
@@ -509,9 +514,53 @@ is about to leave it."
                     collect (job-plist job :details nil))))
 
 (define-operation :wait (name wait limit)
-  (let ((job (find-job name)))
-    (wait-for-job job wait)
-    (job-plist job :limit limit)))
+  (multiple-value-bind (kind id) (parse-name name)
+    (cond ((eq kind :job)
+           (let ((job (find-job name)))
+             (wait-for-job job wait)
+             (job-plist job :limit limit)))
+          (t
+           ;; Wait for the user, if the thread is open in Emacs.
+           (flet ((debuggee () (swank:find-debuggee id)))
+             (wait-until (lambda ()
+                           (let ((debuggee (debuggee)))
+                             (not (and debuggee (debuggee-owner debuggee)))))
+                         (or wait 0))
+             (let ((debuggee (debuggee)))
+               (list* :name name
+                      (if debuggee
+                          (list* :state :stopped (debuggee-plist debuggee))
+                          (list :state :resumed)))))))))
+
+(defun hand-over (debuggee connection note)
+  "Open DEBUGGEE in Emacs and return the new debuggee."
+  (let ((name (debuggee-name debuggee))
+        (thread (debuggee.thread debuggee)))
+    (when (debuggee-owner debuggee)
+      (fail "~a is already open in Emacs." name))
+    (unless (eq :exited (swank:hand-over-debuggee
+                         debuggee connection
+                         :note note :timeout *debugger-timeout*))
+      (fail "~a is busy; try again later." name))
+    (or (wait-until (lambda ()
+                      (let ((new (thread-debuggee thread)))
+                        (and new (not (eq new debuggee)) new)))
+                    *debugger-timeout*)
+        (fail "~a was resumed." name))))
+
+(define-operation :handoff (name stop message)
+  (let ((debuggee (find-stopped name stop))
+        (connection (swank::default-connection)))
+    (unless connection
+      (fail "The user's Emacs isn't connected to this Lisp. Ask them to use~%  ~
+             M-x slime-connect-session RET ~a RET~%~
+             and then repeat this command."
+            (getf *session* :name)))
+    (let ((new (hand-over debuggee connection
+                          (format nil "[swank-cli] ~a"
+                                  (or message "Please have a look at this.")))))
+      (list :name (debuggee-name new)
+            :stop (debuggee.id new)))))
 
 (define-operation :output (name start limit)
   (output-plist (job-output (find-job name)) :start start :limit limit))
@@ -672,6 +721,31 @@ is about to leave it."
            (swank/backend:quit-lisp))
          :name "swank-cli quit")
   (list :state :quitting))
+
+
+;;;; For Emacs
+
+(defun share-debugger ()
+  "Let swank-cli use the debugger that is calling this.
+Return what a client needs to know to find it."
+  (let ((session (serve))
+        (debuggee (thread-debuggee (current-thread))))
+    (list :id (getf session :id)
+          :session (getf session :name)
+          :thread (and debuggee (debuggee-name debuggee)))))
+
+(defun stopped-threads ()
+  "Return a list of (NAME DESCRIPTION) for threads that aren't open in Emacs."
+  (loop for plist in (other-stops nil)
+        unless (getf plist :in-emacs)
+          collect (list (getf plist :name)
+                        (format nil "~a ~a" (getf plist :thread)
+                                (getf plist :condition-type)))))
+
+(defun debug-in-emacs (name)
+  "Open the thread called NAME in the Emacs that is calling this."
+  (hand-over (find-stopped name nil) swank::*emacs-connection* nil)
+  t)
 
 
 ;;;; Loading applications

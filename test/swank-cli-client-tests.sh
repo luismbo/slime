@@ -21,6 +21,8 @@ check 1 'too many arguments' eval '(+' 1 '2)'
 check 1 'should be a number' eval -t soon 1
 check 1 'nothing to evaluate' eval </dev/null
 
+check 0 '^# Using swank-cli' guide
+
 ## Start a server
 
 cat > "$tmp/server.lisp" <<EOF
@@ -138,6 +140,7 @@ check 1 'needs a value' restart "$job" 0
 check 0 '=> 100' restart "$job" use-value 99 --stop "$stop"
 check 1 "isn't stopped" backtrace "$job"
 
+check 1 'M-x slime-connect-session RET app RET' handoff "$(swank_cli eval '(buggy 1)' | sed -n 's/^\(j[0-9]*\) stopped.*/\1/p')" -m 'help'
 check 2 'stopped' eval '(list (buggy 5))'
 check 0 '=> ("a%b")' return "$(stopped_job)" "$(buggy_frame)" <<'EOF'
 "a%b"

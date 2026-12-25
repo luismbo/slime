@@ -1431,16 +1431,21 @@ The default condition handler for timer functions (see
   "List of functions called when a slime network connection closes.
 The functions are called with the process as their argument.")
 
+(defvar slime-server-secret nil
+  "If non-nil, use this secret instead of the contents of ~/.slime-secret.
+Bind this to connect to a server that has its own secret.")
+
 (defun slime-secret ()
   "Find the magic secret from the user's home directory.
 Return nil if the file doesn't exist or is empty; otherwise the
 first line of the file."
-  (condition-case _err
-      (with-temp-buffer
-	(insert-file-contents "~/.slime-secret")
-	(goto-char (point-min))
-	(buffer-substring (point-min) (line-end-position)))
-    (file-error nil)))
+  (or slime-server-secret
+      (condition-case _err
+          (with-temp-buffer
+            (insert-file-contents "~/.slime-secret")
+            (goto-char (point-min))
+            (buffer-substring (point-min) (line-end-position)))
+        (file-error nil))))
 
 ;;; Interface
 
