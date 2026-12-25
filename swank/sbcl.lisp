@@ -152,6 +152,10 @@
                            ((:line) :line))))
 
 
+(defimplementation set-stream-timeout (stream timeout)
+  (setf (sb-impl::fd-stream-timeout stream)
+        (and timeout (coerce timeout 'single-float))))
+
 ;; The SIGIO stuff should probably be removed as it's unlikey that
 ;; anybody uses it.
 #-(or win32 haiku)

@@ -652,17 +652,23 @@ This is the entry point for Emacs."
                         (style *communication-style*)
                         (dont-close *dont-close*)
                         interface
-                        backlog)
+                        backlog
+                        secret)
   "Start a SWANK server on PORT running in STYLE.
 If DONT-CLOSE is true then the listen socket will accept multiple
 connections, otherwise it will be closed after the first.
 
+If SECRET, a non-empty string, is supplied then clients must send it
+before anything else.  It takes the place of the contents of
+~/.slime-secret, see SLIME-SECRET.
+
 Optionally, an INTERFACE could be specified and swank will bind
 the PORT on this interface. By default, interface is \"localhost\"."
+  (check-type secret (or null (and string (not (string 0)))))
   (let ((*loopback-interface* (or interface
                                   *loopback-interface*)))
     (setup-server port #'simple-announce-function
-                  style dont-close backlog)))
+                  style dont-close backlog secret)))
 
 (defun find-external-format-or-lose (coding-system)
   (or (find-external-format coding-system)
@@ -690,12 +696,13 @@ e.g.: (restart-loop (http-request url) (use-value (new) (setq url new)))"
 ;; interrupting the listener thread doesn't work on ccl
 (defvar *main-thread-used* (or #+ccl t))
 
-(defun setup-server (port announce-fn style dont-close backlog)
+(defun setup-server (port announce-fn style dont-close backlog
+                     &optional secret)
   (init-log-output)
   (let* ((socket (socket-quest port backlog))
          (port (local-port socket)))
     (funcall announce-fn port)
-    (labels ((serve () (accept-connections socket style dont-close))
+    (labels ((serve () (accept-connections socket style dont-close secret))
              (note () (add-server socket port (current-thread)))
              (serve-loop () (note) (loop do (serve) while dont-close)))
       (ecase style
@@ -717,31 +724,52 @@ e.g.: (restart-loop (http-request url) (use-value (new) (setq url new)))"
 
 (defun restart-server (&key (port default-server-port)
                        (style *communication-style*)
-                       (dont-close *dont-close*))
+                       (dont-close *dont-close*)
+                       secret)
   "Stop the server listening on PORT, then start a new SWANK server
 on PORT running in STYLE. If DONT-CLOSE is true then the listen socket
 will accept multiple connections, otherwise it will be closed after the
-first."
+first.  SECRET is as for CREATE-SERVER; the old server's isn't reused."
   (stop-server port)
   (sleep 5)
-  (create-server :port port :style style :dont-close dont-close))
+  (create-server :port port :style style :dont-close dont-close
+                 :secret secret))
 
-(defun accept-connections (socket style dont-close)
+(defun accept-connections (socket style dont-close &optional secret)
+  "Accept a client on SOCKET and serve it.
+Clients that fail to authenticate are dropped and never affect the
+server.  If DONT-CLOSE is false, wait for the first client that does
+become a connection and then close SOCKET."
+  (cond ((and dont-close (eq style :spawn))
+         ;; Don't let a slow client keep the others waiting.
+         (let ((client (accept-client socket)))
+           (spawn (lambda ()
+                    (when (authenticate-client client secret)
+                      (serve-requests (make-connection socket client style))))
+                  :name "swank-handshake")))
+        (dont-close
+         (let ((client (accept-client socket)))
+           (when (authenticate-client client secret)
+             (serve-requests (make-connection socket client style)))))
+        (t
+         (accept-single-connection socket style secret))))
+
+(defun accept-client (socket)
+  (accept-connection socket :external-format nil :buffering t))
+
+(defun accept-single-connection (socket style secret)
   (let (connection)
     (unwind-protect
-         (let ((client (accept-connection socket :external-format nil
-                                                 :buffering t)))
-           (authenticate-client client)
-           (when (and (not dont-close)
-                      (eq style :spawn)
+         (let ((client (loop for client = (accept-client socket)
+                             when (authenticate-client client secret)
+                               return client)))
+           (when (and (eq style :spawn)
                       (not *main-thread-used*))
              (setf *main-thread* (current-thread)
                    *main-thread-used* nil))
            (serve-requests (setf connection (make-connection socket client style))))
-      (unless dont-close
-        (%stop-server :socket socket)))
-    (when (and (not dont-close)
-               connection
+      (%stop-server :socket socket))
+    (when (and connection
                (eq style :spawn))
       (with-connection (connection)
         (loop
@@ -754,14 +782,71 @@ first."
             (unless *main-thread*
               (return)))))))))
 
-(defun authenticate-client (stream)
-  (let ((secret (slime-secret)))
-    (when secret
-      (set-stream-timeout stream 20)
-      (let ((first-val (read-packet stream)))
-        (unless (and (stringp first-val) (string= first-val secret))
-          (error "Incoming connection doesn't know the password.")))
-      (set-stream-timeout stream nil))))
+;;;;;; Authentication
+;;;
+;;; If the server has a secret, then the first packet sent by a client
+;;; must be either the secret itself or, for clients that don't speak
+;;; the Emacs protocol, ":NAME SECRET" where NAME is a key in
+;;; *CLIENT-HANDLERS*.  Until we have seen the secret the client can't
+;;; be trusted: in particular, don't pass its data to the Lisp reader.
+
+(defvar *client-handlers* '()
+  "An alist (NAME . FUNCTION) of handlers for non-Emacs clients.
+After such a client has authenticated itself, FUNCTION is called with
+the client's binary stream, which is closed when FUNCTION returns.  No
+connection structure is created, so these clients are never used as the
+DEFAULT-CONNECTION.")
+
+(defparameter *authentication-timeout* 20
+  "Number of seconds to wait for a client to send the secret.")
+
+(defconstant max-secret-packet-length 4096
+  "Don't read longer packets from unauthenticated clients.")
+
+(defun authenticate-client (stream &optional (secret nil))
+  "Return true if STREAM should be used for a connection to Emacs.
+Otherwise the client has already been dealt with and STREAM is closed.
+SECRET defaults to the value of SLIME-SECRET."
+  (let ((emacsp nil))
+    (unwind-protect
+         (handler-case
+             (let ((handler (identify-client stream
+                                             (or secret (slime-secret)))))
+               (if handler
+                   (funcall handler stream)
+                   (setf emacsp t)))
+           (error (c)
+             (format *log-output* "~&;; swank: dropped client: ~a~%"
+                     (escape-non-ascii (safe-condition-message c)))
+             (finish-output *log-output*)))
+      (unless emacsp
+        (ignore-errors (close stream))))
+    emacsp))
+
+(defun identify-client (stream secret)
+  "Check that the client knows SECRET, if there is one.
+Return nil for Emacs or a function from *CLIENT-HANDLERS*."
+  (when secret
+    (set-stream-timeout stream *authentication-timeout*)
+    (let* ((packet (read-packet stream max-secret-packet-length))
+           (handler nil)
+           (ok (secret-equal packet secret)))
+      (loop for (name . function) in *client-handlers*
+            when (secret-equal packet (format nil ":~a ~a" name secret))
+              do (setf handler function
+                       ok t))
+      (unless ok
+        (error "Incoming connection doesn't know the password."))
+      (set-stream-timeout stream nil)
+      handler)))
+
+(defun secret-equal (string secret)
+  "Like STRING= but don't reveal the position of the first mismatch."
+  (and (= (length string) (length secret))
+       (zerop (reduce #'logior
+                      (map 'list (lambda (a b)
+                                   (logxor (char-code a) (char-code b)))
+                           string secret)))))
 
 (defun slime-secret ()
   "Finds the magic secret from the user's home directory.  Returns nil

@@ -1989,6 +1989,12 @@ Boolean indicating if the server will continue to accept connections
 after the first one (default: @code{NIL}). For ``long-running'' lisp processes
 to which you want to be able to connect from time to time,
 specify @code{:dont-close t}
+@item :SECRET
+A non-empty string that clients must send before anything else. By
+default, the first line of @file{~/.slime-secret} is used, if that file
+exists. @SLIME{} always sends the contents of that file, so to connect
+from Emacs the two must agree. Clients that don't know the secret are
+disconnected.
 @end table
 
 So the more complete example will be

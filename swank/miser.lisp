@@ -44,12 +44,25 @@
 (defimplementation close-socket (socket)
   (net:socket-close socket))
 
+;; Miser has no accessor for a stream's socket. The stream keeps the socket
+;; alive, so a strong reference here would in turn keep the key alive.
+(defvar *stream-sockets* (make-hash-table :test 'eq :weakness ':key :synchronized t))
+
 (defimplementation accept-connection (socket &key external-format buffering timeout)
-  (net:socket-stream
-   (net:tcp-accept socket :timeout timeout
-                   :element-type (if external-format 'character '(unsigned-byte 8))
-                   :external-format (or external-format ':utf-8)
-                   :buffering (case buffering ((nil) ':none) (:line ':line) (t ':full)))))
+  (let* ((client (net:tcp-accept
+                  socket :timeout timeout
+                         :element-type (if external-format 'character '(unsigned-byte 8))
+                         :external-format (or external-format ':utf-8)
+                         :buffering (case buffering ((nil) ':none) (:line ':line) (t ':full))))
+         (stream (net:socket-stream client)))
+    (setf (gethash stream *stream-sockets*) (miser-ext:make-weak-pointer client))
+    stream))
+
+(defimplementation set-stream-timeout (stream timeout)
+  (let* ((pointer (gethash stream *stream-sockets*))
+         (socket (and pointer (miser-ext:weak-pointer-value pointer))))
+    (when socket
+      (setf (net:socket-option socket ':receive-timeout) timeout))))
 
 (defimplementation string-to-utf8 (string) (miser-ext:string-to-octets string))
 (defimplementation utf8-to-string (octets) (miser-ext:octets-to-string octets))
