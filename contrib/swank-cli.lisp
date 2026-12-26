@@ -906,20 +906,16 @@ worked."
                  (swank::*buffer-readtable* *readtable*)
                  ;; We only want this if there's nothing better.
                  (*standard-output* log)
-                 (*error-output* log)
-                 (aborting nil))
+                 (*error-output* log))
              (handler-bind ((error
                               (lambda (c)
                                 ;; There's nothing to debug if the syntax
-                                ;; is wrong.  On Windows, SBCL can then fail
-                                ;; to delete the incomplete output.
+                                ;; is wrong.
                                 (when (or (typep c '(or reader-error
                                                      end-of-file))
-                                          (and aborting
-                                               (typep c 'file-error)))
+                                          (undeleted-output-p c))
                                   (let ((restart (find-restart 'abort c)))
                                     (when restart
-                                      (setf aborting t)
                                       (invoke-restart restart)))))))
                (swank:compile-file-for-emacs
                 name nil
@@ -956,6 +952,15 @@ worked."
                                        fasl)))
            (format t "to load it anyway: (swank-cli:load-file ~s)~%" fasl)))
     success))
+
+(defun undeleted-output-p (condition)
+  "On Windows, SBCL can fail to delete the output of a failed compilation."
+  (declare (ignorable condition))
+  #+(and sbcl win32)
+  (and (typep condition 'file-error)
+       (search "Couldn't remove" (princ-to-string condition))
+       (equal (pathname-type (file-error-pathname condition))
+              (pathname-type (compile-file-pathname "x")))))
 
 (defun indent-lines (string)
   (with-output-to-string (out)
