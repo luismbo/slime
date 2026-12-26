@@ -3271,6 +3271,14 @@ $ swank-cli start --core my-app.core
 $ swank-cli start --system my-app --eval '(my-app:init)'
 @end example
 
+If ASDF doesn't find your systems, use @code{--asdf-tree @var{directory}}
+to search a directory and everything below it, or @code{--asdf-dir
+@var{directory}} for a single directory:
+
+@example
+$ swank-cli start --asdf-tree ~/src --system my-app
+@end example
+
 The core doesn't need to contain Swank. If it was saved with its own
 @code{:toplevel} function, that function must call
 @code{(swank-cli:serve :can-quit t)}. @command{swank-cli stop} makes the
