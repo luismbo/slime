@@ -1007,7 +1007,9 @@ The processing is done in the extent of the toplevel restart."
     (format *log-output* "~&;; swank:close-connection: ~A~%"
             (escape-non-ascii (safe-condition-message condition)))
     (stop-serving-requests c)
-    (close (connection.socket-io c))
+    ;; Emacs is gone, so there's no point in flushing output, and Miser can
+    ;; hang if it tries.
+    (close (connection.socket-io c) :abort t)
     (setf *connections* (remove c *connections*))
     (run-hook *connection-closed-hook* c)
     (when (and condition (not (typep condition 'end-of-file)))
