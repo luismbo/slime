@@ -80,6 +80,12 @@ Starting a Lisp:
                              Load a file, load a system with Quicklisp or
                              ASDF, or evaluate a form. These can be combined
                              and are executed in order, as the first job.
+      --asdf-tree DIR        Let ASDF find systems in DIR and all directories
+                             below it, for example --asdf-tree ~/src
+      --asdf-dir DIR         Let ASDF find systems in DIR only. Both can be
+                             repeated; the first match wins. They come before
+                             ASDF's usual configuration and apply to all
+                             steps, regardless of the order.
       --name NAME            Name the session. Default: the directory's name.
       --root DIRECTORY       The session is for this directory and everything
                              below. Default: the current directory.
@@ -314,6 +320,8 @@ Exit status:
     (:load nil "--load" step)
     (:system nil "--system" step)
     (:eval nil "--eval" step)
+    (:tree nil "--asdf-tree" registry)
+    (:directory nil "--asdf-dir" registry)
     (:name nil "--name")
     (:root nil "--root")
     (:new nil "--new" flag)
@@ -324,7 +332,8 @@ Exit status:
     (:external nil "--external" flag))
   "List of (KEY SHORT LONG [TYPE]).
 Values of type LIST are collected in a list. Those of type STEP are
-collected in the list :STEPS, as (KEY VALUE).")
+collected in the list :STEPS, as (KEY VALUE), and those of type REGISTRY
+likewise in :REGISTRY.")
 
 (defun parse-number (string type what)
   "Parse a non-negative number. TYPE is INTEGER or NUMBER."
@@ -365,6 +374,9 @@ collected in the list :STEPS, as (KEY VALUE).")
                             (step (setf (getf options :steps)
                                         (append (getf options :steps)
                                                 (list (list key value)))))
+                            (registry (setf (getf options :registry)
+                                            (append (getf options :registry)
+                                                    (list (list key value)))))
                             (t (setf (getf options key)
                                      (parse-number value type long)))))))
                      ((string= argument "--")
@@ -830,9 +842,30 @@ $detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
       (ignore-errors (delete-file (native-pathname boot-file)))
       (ignore-errors (delete-file (native-pathname pid-file))))))
 
-(defun steps-source (steps)
+(defun existing-directory (name)
+  "Return the absolute name of a directory that must exist."
+  (let ((name (without-dots
+               (absolute-name
+                ;; Shells don't expand this in --asdf-tree=~/src.
+                (if (and (eql 0 (search "~/" (format nil "~a/" name)))
+                         (getenv "HOME"))
+                    (format nil "~a~a" (getenv "HOME") (subseq name 1))
+                    name)))))
+    (unless (run-shell "test -d \"$1\"" name)
+      (fail "There is no directory ~a." name))
+    name))
+
+(defun registry-source (entries)
+  "Return the source code that configures ASDF."
+  (format nil "(swank-cli:add-source-registry~{ '(:~(~a~) ~a)~})~%"
+          (loop for (kind name) in entries
+                collect kind
+                collect (quoted (existing-directory name)))))
+
+(defun steps-source (steps registry)
   "Return the source code for the first job."
-  (format nil "~{~a~%~}"
+  (format nil "~@[~a~]~{~a~%~}"
+          (and registry (registry-source registry))
           (loop for (kind value) in steps
                 collect (ecase kind
                           (:eval value)
@@ -863,7 +896,8 @@ $detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
          (name (getf options :name))
          (steps (getf options :steps))
          ;; Notice mistakes before starting anything.
-         (source (and steps (steps-source steps))))
+         (registry (getf options :registry))
+         (source (and (or steps registry) (steps-source steps registry))))
     (when (and same-root (not (getf options :new)))
       (fail "There is already a session for ~a:~%~a~%Use it, stop it, or ~
              start another one with --new."

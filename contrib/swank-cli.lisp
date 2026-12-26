@@ -40,6 +40,7 @@
            #:stop-serving
            #:load-file
            #:load-system
+           #:add-source-registry
            #:compile-and-load
            #:share-debugger
            #:stopped-threads
@@ -760,11 +761,46 @@ Return what a client needs to know to find it."
   (cond ((find-package :ql)
          (funcall (read-from-string "ql:quickload") name))
         (t
-         ;; CLISP's compiler would try to load a constant module.
-         (let ((module "asdf"))
-           (declare (notinline require))
-           (funcall 'require module))
+         (require-asdf)
          (funcall (read-from-string "asdf:load-system") name))))
+
+(defun require-asdf ()
+  (unless (find-package :asdf)
+    ;; CLISP's compiler would try to load a constant module.
+    (let ((module "asdf"))
+      (declare (notinline require))
+      (funcall 'require module))))
+
+(defun add-source-registry (&rest entries)
+  "Let ASDF search for systems in ENTRIES before other places.
+Each entry is (:TREE DIRECTORY), which includes subdirectories, or
+\(:DIRECTORY DIRECTORY).  DIRECTORY is a native name.  The existing
+configuration remains in effect."
+  (require-asdf)
+  (let* ((initialize (read-from-string "asdf:initialize-source-registry"))
+         ;; This is in different packages, depending on ASDF's version.
+         (parameter (find-symbol "*SOURCE-REGISTRY-PARAMETER*"
+                                 (symbol-package initialize)))
+         (old (and parameter (boundp parameter) (symbol-value parameter)))
+         (old (if (stringp old)
+                  (funcall (find-symbol "PARSE-SOURCE-REGISTRY-STRING"
+                                        (symbol-package initialize))
+                           old)
+                  old)))
+    (funcall initialize
+             `(:source-registry
+               ,@(loop for (kind name) in entries
+                       collect (list kind (existing-directory name)))
+               ,@(if (and (consp old) (eq (first old) :source-registry))
+                     (rest old)
+                     '(:inherit-configuration)))))
+  (values))
+
+(defun existing-directory (name)
+  (let ((pathname (swank/backend:filename-to-pathname
+                   (format nil "~a/" (string-right-trim "/" name)))))
+    (or (ignore-errors (probe-file pathname))
+        (error "There is no directory ~a." name))))
 
 
 ;;;; Source locations

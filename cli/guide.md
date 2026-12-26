@@ -9,10 +9,14 @@ redefine just that function; don't restart the Lisp.
     swank-cli list
     swank-cli start --system my-app         # or --load FILE, --eval FORM
     swank-cli start --core my-app.core      # from a saved core
+    swank-cli start --asdf-tree ~/src --system my-app   # where ASDF searches
 
 Commands use the session whose root contains the current directory. Use
 `--session NAME` for others. Prefer an existing session. Only `stop`
 sessions that you started: the user may be working in the others.
+
+To let ASDF search more directories in a running session, evaluate
+`(swank-cli:add-source-registry '(:tree "/home/me/src"))`.
 
 ## Evaluate
 

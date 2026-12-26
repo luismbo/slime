@@ -114,6 +114,41 @@ for name in one two; do
     check 0 'stopped' stop -s "$name"
 done
 
+## Where ASDF searches
+
+system () { # DIRECTORY NAME DEPENDENCIES VALUE
+    mkdir -p "$1"
+    echo "(asdf:defsystem \"$2\" :depends-on ($3) :components ((:file \"$2\")))" > "$1/$2.asd"
+    echo "(defparameter cl-user::*$2* $4)" > "$1/$2.lisp"
+}
+system "tree/deep/a [b] é/main" main '"dep"' '(list :main cl-user::*dep*)'
+system tree/x/dep dep '' :dep-in-tree
+system flat dep '' :dep-in-flat
+system flat/below hidden '' :hidden
+system env fromenv '' :fromenv
+check 0 '=> (:MAIN :DEP-IN-TREE)' start --lisp "$server_lisp" \
+      --system main --eval '*main*' --asdf-tree tree
+check 0 'stopped' stop
+check 0 '=> (:MAIN :DEP-IN-FLAT)' start --lisp "$server_lisp" \
+      --asdf-dir=flat --asdf-tree=tree --eval '(asdf:load-system "main")' --eval '*main*'
+check 0 '=> NIL' eval '(asdf:find-system "hidden" nil)'
+check 0 '' eval "(swank-cli:add-source-registry '(:tree \"$tmp/app/flat\"))"
+check 0 '=> :HIDDEN' eval '(asdf:load-system "hidden") *hidden*'
+check 0 '#<.*main' eval '(asdf:find-system "main" nil)'
+check 2 'no directory /nope' eval "(swank-cli:add-source-registry '(:tree \"/nope\"))"
+check 0 'stopped' stop
+export CL_SOURCE_REGISTRY="$tmp/app/env"
+mkdir -p "$HOME/src"
+cp -r tree "$HOME/src/tree"
+check 0 '=> (:FROMENV (:MAIN :DEP-IN-TREE))' start --lisp "$server_lisp" \
+      --asdf-tree=~/src --system fromenv --system main --eval '(list *fromenv* *main*)'
+check 0 'stopped' stop
+unset CL_SOURCE_REGISTRY
+check 0 'started session' start --lisp "$server_lisp" --asdf-tree tree
+check 0 '=> :DEP-IN-TREE' eval '(asdf:load-system "dep") *dep*'
+check 0 'stopped' stop
+check 1 'There is no directory' start --lisp "$server_lisp" --asdf-tree nope
+
 ## With a core
 
 save_core "$core" ''
