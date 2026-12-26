@@ -906,13 +906,21 @@ worked."
                  (swank::*buffer-readtable* *readtable*)
                  ;; We only want this if there's nothing better.
                  (*standard-output* log)
-                 (*error-output* log))
-             (handler-bind (((or reader-error end-of-file)
-                              ;; There's nothing to debug.
+                 (*error-output* log)
+                 (aborting nil))
+             (handler-bind ((error
                               (lambda (c)
-                                (let ((restart (find-restart 'abort c)))
-                                  (when restart
-                                    (invoke-restart restart))))))
+                                ;; There's nothing to debug if the syntax
+                                ;; is wrong.  On Windows, SBCL can then fail
+                                ;; to delete the incomplete output.
+                                (when (or (typep c '(or reader-error
+                                                     end-of-file))
+                                          (and aborting
+                                               (typep c 'file-error)))
+                                  (let ((restart (find-restart 'abort c)))
+                                    (when restart
+                                      (setf aborting t)
+                                      (invoke-restart restart)))))))
                (swank:compile-file-for-emacs
                 name nil
                 :fasl-directory (compiled-directory name)
