@@ -856,6 +856,8 @@ SECRET defaults to the value of SLIME-SECRET."
 Return nil for Emacs or a function from *CLIENT-HANDLERS*."
   (when secret
     (set-stream-timeout stream *authentication-timeout*)
+    (unless (wait-for-first-input stream *authentication-timeout*)
+      (error "Timeout during authentication."))
     (let* ((packet (read-packet stream max-secret-packet-length))
            (handler nil)
            (ok (secret-equal packet secret)))

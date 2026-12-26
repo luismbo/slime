@@ -382,6 +382,13 @@ BUFFERING can be one of:
   "Return one of the symbols :spawn, :sigio, :fd-handler, or NIL."
   nil)
 
+(definterface wait-for-first-input (stream timeout)
+  "Wait until something can be read from STREAM, a new socket stream.
+Return false after TIMEOUT seconds.  This is for Lisps where
+SET-STREAM-TIMEOUT has no effect on input; others return immediately."
+  (declare (ignore stream timeout))
+  t)
+
 (definterface set-stream-timeout (stream timeout)
   "Set the 'stream 'timeout.  The timeout is either the real number
   specifying the timeout in seconds or 'nil for no timeout."

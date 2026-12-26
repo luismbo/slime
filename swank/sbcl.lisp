@@ -156,6 +156,18 @@
   (setf (sb-impl::fd-stream-timeout stream)
         (and timeout (coerce timeout 'single-float))))
 
+;; On Windows, SBCL ignores the timeout of the stream for input.
+#+win32
+(defimplementation wait-for-first-input (stream timeout)
+  (loop with end = (+ (get-internal-real-time)
+                      (* timeout internal-time-units-per-second))
+        ;; This is also true at the end of the file.
+        when (sb-win32:handle-listen (sb-sys:fd-stream-fd stream))
+          return t
+        when (> (get-internal-real-time) end)
+          return nil
+        do (sleep 0.02)))
+
 ;; The SIGIO stuff should probably be removed as it's unlikey that
 ;; anybody uses it.
 #-(or win32 haiku)
@@ -1847,7 +1859,8 @@ stack."
 
 (defimplementation quit-lisp ()
   #+#.(swank/backend:with-symbol 'exit 'sb-ext)
-  (sb-ext:exit)
+  ;; On Windows, threads that wait for connections can't be interrupted.
+  (sb-ext:exit #+win32 :timeout #+win32 5)
   #-#.(swank/backend:with-symbol 'exit 'sb-ext)
   (progn
     #+sb-thread

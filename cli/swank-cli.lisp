@@ -156,8 +156,16 @@ Exit status:
 
 (defun make-fd-stream (fd direction)
   "Return a binary stream for FD."
-  #+sbcl (sb-sys:make-fd-stream fd direction t :buffering :full
-                                               :element-type '(unsigned-byte 8))
+  #+sbcl
+  (let ((standard-stream (ecase direction
+                           (:input sb-sys:*stdin*)
+                           (:output sb-sys:*stdout*))))
+    (declare (ignorable standard-stream))
+    ;; On Windows, SBCL needs a handle here.
+    #+win32 (when (typep standard-stream 'sb-sys:fd-stream)
+              (setf fd (sb-sys:fd-stream-fd standard-stream)))
+    (sb-sys:make-fd-stream fd direction t :buffering :full
+                                          :element-type '(unsigned-byte 8)))
   #+miser (miser-sys:make-fd-stream fd :direction (ecase direction
                                                     (:input :input)
                                                     (:output :output))
@@ -531,6 +539,16 @@ likewise in :REGISTRY.")
   (let ((length (parse-integer (decode-utf8 (read-chunk stream 6)) :radix 16)))
     (decode-utf8 (read-chunk stream length))))
 
+#+(and sbcl win32)
+(defun wait-for-reply (stream timeout)
+  "On Windows, SBCL ignores the timeout of the stream for input."
+  (loop with end = (+ (get-internal-real-time)
+                      (* timeout internal-time-units-per-second))
+        until (sb-win32:handle-listen (sb-sys:fd-stream-fd stream))
+        do (when (> (get-internal-real-time) end)
+             (error 'sb-sys:io-timeout :stream stream :direction :input))
+           (sleep 0.01)))
+
 (defun send-request (session request timeout)
   "Return the reply.  Signal an error after TIMEOUT seconds."
   (let ((stream (connect (getf session :port) timeout)))
@@ -548,6 +566,7 @@ likewise in :REGISTRY.")
                                (let ((*print-readably* nil))
                                  (prin1-to-string request))))
                (finish-output stream)
+               #+(and sbcl win32) (wait-for-reply stream timeout)
                (read-data (read-packet stream)))
            (fail "Session ~a doesn't answer." (getf session :name)))
       (ignore-errors (close stream :abort t)))))
@@ -672,7 +691,7 @@ likewise in :REGISTRY.")
           ;; Windows
           (eql 1 (position #\: name)))
       name
-      (format nil "~a/~a" (string-right-trim "/" (current-directory)) name)))
+      (format nil "~a/~a" (string-right-trim "/\\" (current-directory)) name)))
 
 (defun without-dots (name)
   "Resolve . and .. in the absolute NAME like the shell's cd does."
