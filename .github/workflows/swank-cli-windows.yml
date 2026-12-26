@@ -1,0 +1,77 @@
+name: swank-cli on Windows
+
+on:
+  pull_request:
+    paths: &paths
+    - '.github/workflows/swank-cli-windows.yml'
+    - 'cli/**'
+    - 'contrib/swank-cli.lisp'
+    - 'packages.lisp'
+    - 'swank-loader.lisp'
+    - 'swank.lisp'
+    - 'swank/**'
+    - 'test/swank-*'
+    - 'test/util.*'
+  push:
+    paths: *paths
+
+permissions:
+  contents: read
+
+env:
+  SBCL_URL: https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.11/sbcl-2.6.11-x86-64-windows-binary.msi
+  SBCL_SHA256: 6e95e95b6b86f479d91d72b58cd4d693d9cce734320f1875f8c88703364bc4e4
+  MISER_URL: https://github.com/coalton-lang/miser/releases/download/v0.4.1/miser-windows-x64-static-v0.4.1.zip
+  MISER_SHA256: c4f23639721575d342e00a210f425aa7fa4b69b5fdc972b485c7555647f54129
+
+jobs:
+  test:
+    name: ${{ matrix.server }} server, ${{ matrix.client }} client
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        server: [sbcl, miser]
+        client: [sbcl, miser]
+      fail-fast: false
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install SBCL and Miser
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        function Fetch($url, $file, $hash) {
+            # Invoke-WebRequest gets a web page from SourceForge.
+            curl.exe -sSfL --retry 3 -o $file $url
+            if ($LASTEXITCODE) { throw "Can't download $url" }
+            if ((Get-FileHash $file).Hash -ne $hash) { throw "$file has changed" }
+        }
+        cd $env:RUNNER_TEMP
+        Fetch $env:SBCL_URL sbcl.msi $env:SBCL_SHA256
+        Fetch $env:MISER_URL miser.zip $env:MISER_SHA256
+        $p = Start-Process msiexec -ArgumentList '/i', 'sbcl.msi', '/qn' -Wait -PassThru
+        if ($p.ExitCode) { throw "msiexec: $($p.ExitCode)" }
+        Expand-Archive miser.zip miser
+        foreach ($name in 'sbcl.exe', 'miser.exe') {
+            $exe = Get-ChildItem $env:ProgramFiles, miser -Recurse -Filter $name -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            if (!$exe) { throw "No $name" }
+            $exe.DirectoryName >> $env:GITHUB_PATH
+            & $exe.FullName --version
+        }
+    - name: Test the server
+      if: matrix.server == matrix.client
+      shell: pwsh
+      timeout-minutes: 5
+      run: |
+        $failed = 0
+        foreach ($test in 'server', 'cli') {
+            $null | & ${{ matrix.server }} --load test/swank-$test-tests.lisp
+            if ($LASTEXITCODE) { "::error::swank-$test-tests failed"; $failed = 1 }
+        }
+        exit $failed
+    - name: Test the command
+      if: always()
+      shell: pwsh
+      timeout-minutes: 8
+      run: ./test/swank-cli-windows-tests.ps1 ${{ matrix.server }} ${{ matrix.client }}
