@@ -159,6 +159,7 @@ try {
     Check 1 'There is no file' @('compile', 'nope.lisp')
     [IO.File]::WriteAllText("$app\broken.lisp", "(defun broken (x)`r`n  (list x)`r`n")
     Check 1 'failed, not loaded' @('compile', 'broken.lisp')
+    Check 1 'broken\.lisp:[123]: .*error' @('compile', 'broken.lisp')
 
     Check 0 'win-app stopped' @('stop')
     if (!$process.WaitForExit(15000)) { $script:failures++; 'FAILED: the server is still running' }
