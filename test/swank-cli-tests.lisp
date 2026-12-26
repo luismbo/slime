@@ -172,7 +172,9 @@
                                                  :values)))))))
   ;; Circular structure doesn't take forever.
   (check (equal '(:done) (get-ok (ev "(let ((x (list 1))) (setf (cdr x) x))"
-                                     :limit 10)
+                                     :limit 10
+                                     ;; Miser needs 2 seconds, if it's idle.
+                                     :wait 30)
                                  :state))))
 
 (deftest-cli running-jobs ()

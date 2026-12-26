@@ -40,6 +40,7 @@
            #:stop-serving
            #:load-file
            #:load-system
+           #:compile-and-load
            #:share-debugger
            #:stopped-threads
            #:debug-in-emacs
@@ -771,32 +772,248 @@ Return what a client needs to know to find it."
 (defun location-plist (location)
   "Convert LOCATION, in the format for Emacs, or return nil."
   (when (eq (first location) :location)
-    (destructuring-bind (buffer position &optional hints) (rest location)
-      (let ((file (case (first buffer)
-                    (:file (second buffer))
-                    (:buffer-and-file (third buffer))))
-            (offset (case (first position)
-                      (:position (1- (second position)))
-                      (:offset (+ (1- (second position)) (third position)))))
-            (snippet (getf-assoc :snippet location hints)))
+    (let ((file (location-file location))
+          (snippet (location-snippet location)))
+      (multiple-value-bind (text offset) (location-text location)
         (append (and file
                      (list :file file
-                           :line (and offset (file-line file offset))))
+                           :line (and offset
+                                      (1+ (count #\Newline text :end offset)))))
                 (and snippet
                      (list :snippet (truncated snippet 200))))))))
 
-(defun getf-assoc (key location hints)
-  "Find the hint for KEY.  Backends don't agree on the format."
-  (or (second (find key (cddr location)
-                    :key (lambda (x) (and (consp x) (first x)))))
-      (ignore-errors (getf hints key))))
+(defun location-file (location)
+  (let ((buffer (second location)))
+    (case (first buffer)
+      (:file (second buffer))
+      (:buffer-and-file (third buffer)))))
 
-(defun file-line (file offset)
-  "Return the number of the line at OFFSET characters into FILE."
-  (ignore-errors
-    (with-open-file (stream (swank/backend:filename-to-pathname file))
-      (1+ (loop repeat offset
-                count (eql (read-char stream) #\Newline))))))
+(defun location-snippet (location)
+  "Find the hint :SNIPPET.  Backends don't agree on the format."
+  (or (second (find :snippet (cddr location)
+                    :key (lambda (x) (and (consp x) (first x)))))
+      (ignore-errors (getf (fourth location) :snippet))))
+
+(defun location-text (location)
+  "Return the text of LOCATION's file and the offset into it, or nil."
+  (let ((file (location-file location))
+        (position (third location)))
+    (when file
+      (ignore-errors
+       (let* ((octets (file-octets file))
+              (text (decode octets)))
+         (case (first position)
+           ;; Octets, starting with 1.
+           (:position
+            (let ((end (min (max 0 (1- (second position))) (length octets))))
+              (values text (length (decode (subseq octets 0 end))))))
+           ;; Characters.
+           (:offset
+            (values text (min (+ (1- (second position)) (third position))
+                              (length text))))))))))
+
+(defun file-octets (name)
+  (with-open-file (stream (swank/backend:filename-to-pathname name)
+                          :element-type '(unsigned-byte 8))
+    (let ((octets (make-array (file-length stream)
+                              :element-type '(unsigned-byte 8))))
+      (read-sequence octets stream)
+      octets)))
+
+(defun decode (octets)
+  "Return OCTETS as a string without carriage returns before newlines."
+  (let ((string (swank/backend:utf8-to-string octets)))
+    (if (search '(#\Return #\Newline) string)
+        (with-output-to-string (out)
+          (loop for i from 0 below (length string)
+                for char = (char string i)
+                unless (and (char= char #\Return)
+                            (< (1+ i) (length string))
+                            (char= (char string (1+ i)) #\Newline))
+                  do (write-char char out)))
+        string)))
+
+(defun format-location (location)
+  "Return LOCATION as FILE:LINE, or an explanation why there is none."
+  (let ((plist (location-plist location)))
+    (cond ((getf plist :file)
+           (format nil "~a~@[:~d~]" (getf plist :file) (getf plist :line)))
+          ((eq (first location) :error)
+           (second location))
+          (t "location unknown"))))
+
+(defun location-definition (location)
+  "Return the source code of the form at LOCATION, or nil."
+  (multiple-value-bind (text offset) (location-text location)
+    (or (and offset
+             (ignore-errors
+              (let ((*read-suppress* t)
+                    (*readtable* (copy-readtable nil))
+                    (start (position #\( text :start offset)))
+                (subseq text start
+                        (nth-value 1 (read-from-string text t nil
+                                                       :start start))))))
+        (location-snippet location))))
+
+
+;;;; Compiling files
+
+(defun compile-and-load (name &key debug (load t) notes)
+  "Compile the file with the native NAME and print what the compiler says.
+If there's no failure, load the result, unless LOAD is false.  If DEBUG
+is true, preserve as much as possible for the debugger.  If NOTES is
+true, print less important remarks, too.  Return true if everything
+worked."
+  (let* ((log (make-string-output-stream))
+         (result
+           (let ((swank::*buffer-package* *package*)
+                 (swank::*buffer-readtable* *readtable*)
+                 ;; We only want this if there's nothing better.
+                 (*standard-output* log)
+                 (*error-output* log))
+             (handler-bind (((or reader-error end-of-file)
+                              ;; There's nothing to debug.
+                              (lambda (c)
+                                (let ((restart (find-restart 'abort c)))
+                                  (when restart
+                                    (invoke-restart restart))))))
+               (swank:compile-file-for-emacs
+                name nil
+                :fasl-directory (compiled-directory name)
+                :policy (and debug '((debug . 3)))))))
+         (messages (swank::compilation-result-notes result))
+         (success (swank::compilation-result-successp result))
+         (fasl (swank::compilation-result-faslfile result))
+         (counts '()))
+    (dolist (message messages)
+      (destructuring-bind (&key ((:message text)) severity location
+                           &allow-other-keys)
+          message
+        (incf (getf counts severity 0))
+        (when (or notes (member severity '(:error :read-error :warning
+                                           :style-warning)))
+          (format t "~a: ~(~a~): ~a~%" (format-location location) severity
+                  (indent-lines (string-trim '(#\Newline #\Space) text))))))
+    (when (and (not success) (null messages))
+      (write-string (get-output-stream-string log)))
+    (format t "~&~:[failed~;compiled~]~:[~;, not loaded~]~
+               ~{; ~d ~(~a~)~:*~:*~[s~;~:;s~]~*~}~@[~a~]~%"
+            success (not (and success load))
+            (loop for (severity count) on counts by #'cddr
+                  append (list count severity))
+            (and (not notes)
+                 (set-difference (loop for (severity) on counts by #'cddr
+                                       collect severity)
+                                 '(:error :read-error :warning :style-warning))
+                 " [--notes shows all]"))
+    (cond ((and success load)
+           (load (swank/backend:filename-to-pathname fasl)))
+          ((and fasl load (probe-file (swank/backend:filename-to-pathname
+                                       fasl)))
+           (format t "to load it anyway: (swank-cli:load-file ~s)~%" fasl)))
+    success))
+
+(defun indent-lines (string)
+  (with-output-to-string (out)
+    (loop for char across string
+          do (write-char char out)
+             (when (char= char #\Newline)
+               (write-string "    " out)))))
+
+(defun compiled-directory (name)
+  "Return where to put the compiled version of the source file NAME.
+Don't litter the source directory."
+  (let* ((lisp (format nil "~a-~a" (lisp-implementation-type)
+                       (lisp-implementation-version)))
+         (directory (format nil "~a~a/~a"
+                            (native-name
+                             (merge-pathnames
+                              (make-pathname :directory '(:relative ".slime" "cli"
+                                                          "compiled"))
+                              (user-homedir-pathname)))
+                            (substitute-if-not
+                             #\_ (lambda (c) (or (alphanumericp c) (find c ".-")))
+                             lisp)
+                            (string-left-trim
+                             "/" (remove #\: (substitute #\/ #\\ name)))))
+         (directory (subseq directory 0 (1+ (position #\/ directory
+                                                      :from-end t)))))
+    (ensure-directories-exist (swank/backend:filename-to-pathname directory))
+    directory))
+
+(define-operation :compile (file debug no-load notes wait limit)
+  (check-type file string)
+  (let* ((package (find-package :cl-user))
+         (source (with-standard-io-syntax
+                   (let ((*print-readably* nil)
+                         (*print-case* :downcase)
+                         (*package* package))
+                     (prin1-to-string
+                      `(compile-and-load ,file
+                                         ,@(and debug '(:debug t))
+                                         ,@(and no-load '(:load nil))
+                                         ,@(and notes '(:notes t)))))))
+         (job (start-job source package (copy-readtable nil))))
+    (wait-for-job job wait)
+    (job-plist job :limit limit)))
+
+
+;;;; Looking things up
+
+(defmacro with-query ((package) &body body)
+  "Execute BODY in PACKAGE and return its output as plist."
+  `(let* ((*package* (parse-package ,package))
+          (swank::*buffer-package* *package*)
+          (swank::*buffer-readtable* (swank::guess-buffer-readtable
+                                      (package-name *package*))))
+     (list :text (truncated (with-output-to-string (*standard-output*)
+                              ,@body)
+                            *max-printed-length*))))
+
+(define-operation :describe (symbol package)
+  (with-query (package)
+    (write-string (swank:describe-symbol symbol))))
+
+(define-operation :apropos (string package external)
+  (with-query (nil)
+    (let ((matches (swank:apropos-list-for-emacs
+                    string external nil
+                    (and package (package-name (parse-package package))))))
+      (dolist (match matches)
+        (destructuring-bind (&key designator &allow-other-keys) match
+          (format t "~a~%" designator)
+          (loop for (kind documentation) on match by #'cddr
+                unless (eq kind :designator)
+                  do (format t "  ~(~a~)~@[: ~a~]~%" kind
+                             (and (stringp documentation) documentation)))))
+      (unless matches
+        (format t "Nothing found.~%")))))
+
+(define-operation :xref (type name package)
+  (with-query (package)
+    ;; Don't let a typo look like an unused function.
+    (unless (nth-value 1 (swank::parse-symbol name))
+      (unless (find #\( name)
+        (fail "There is no symbol ~a in package ~a." name
+              (package-name *package*))))
+    (let ((xrefs (swank:xref type name)))
+      (cond ((eq xrefs :not-implemented)
+             (fail "This Lisp can't tell."))
+            ((null xrefs)
+             (format t "None known.~%"))
+            (t
+             (loop for (name location) in xrefs
+                   do (format t "~a  ~a~%" name (format-location location))))))))
+
+(define-operation :source (name package)
+  (with-query (package)
+    (let ((definitions (swank:find-definitions-for-emacs name)))
+      (unless definitions
+        (fail "There are no definitions of ~a in package ~a." name
+              (package-name *package*)))
+      (loop for (name location) in definitions
+            do (format t "~a  ~a~%~@[~a~%~]~%" name (format-location location)
+                       (location-definition location))))))
 
 
 ;;;; Requests

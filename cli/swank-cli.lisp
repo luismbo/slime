@@ -21,6 +21,10 @@ Sessions:
 
 Evaluation:
   eval [FORM]                Evaluate FORM in a new job and wait for it.
+  compile FILE               Compile FILE, print warnings, and load it unless
+                             there was a failure.
+                             --debug: preserve variables for the debugger.
+                             --no-load: only compile. --notes: print all.
   jobs                       List the jobs.
   wait JOB                   Wait until JOB is finished or stopped, but not
                              while it's open in the user's Emacs.
@@ -28,6 +32,15 @@ Evaluation:
   values JOB                 Print the complete values of JOB.
   interrupt JOB              Stop JOB in the debugger.
   abort JOB                  Abort JOB.
+
+Looking things up:
+  describe SYMBOL            Describe SYMBOL.
+  apropos STRING             List symbols that contain STRING, everywhere or
+                             in --package. --external: only exported ones.
+  source NAME                Print the source code of the definitions of NAME.
+  who-calls NAME             List the functions that call NAME. There are also
+                             calls-who, who-references, who-binds, who-sets,
+                             who-macroexpands, and who-specializes.
 
 Debugging. THREAD is a stopped job, like j7, or other thread, like d3:
   backtrace THREAD           Print the condition, restarts, and frames.
@@ -304,7 +317,11 @@ Exit status:
     (:name nil "--name")
     (:root nil "--root")
     (:new nil "--new" flag)
-    (:start-timeout nil "--start-timeout" number))
+    (:start-timeout nil "--start-timeout" number)
+    (:debug nil "--debug" flag)
+    (:no-load nil "--no-load" flag)
+    (:notes nil "--notes" flag)
+    (:external nil "--external" flag))
   "List of (KEY SHORT LONG [TYPE]).
 Values of type LIST are collected in a list. Those of type STEP are
 collected in the list :STEPS, as (KEY VALUE).")
@@ -639,14 +656,30 @@ collected in the list :STEPS, as (KEY VALUE).")
 
 (defun absolute-name (name)
   "Make the native file NAME absolute."
-  (if (eql 0 (position #\/ name))
+  (if (or (find (char name 0) "/\\")
+          ;; Windows
+          (eql 1 (position #\: name)))
       name
       (format nil "~a/~a" (string-right-trim "/" (current-directory)) name)))
 
+(defun without-dots (name)
+  "Resolve . and .. in the absolute NAME like the shell's cd does."
+  (let ((parts '()))
+    (loop for start = 0 then (1+ end)
+          for end = (position #\/ name :start start)
+          for part = (subseq name start end)
+          do (cond ((member part '("" ".") :test #'string=))
+                   ((string= part "..") (pop parts))
+                   (t (push part parts)))
+          while end)
+    (format nil "/~{~a~^/~}" (reverse parts))))
+
 (defun existing-file (name)
   (let ((name (absolute-name name)))
-    (unless (run-shell "test -r \"$1\"" name)
-      (fail "There is no file ~a." name))
+    (with-open-file (stream (native-pathname name) :if-does-not-exist nil
+                                                   :element-type '(unsigned-byte 8))
+      (unless stream
+        (fail "There is no file ~a." name)))
     name))
 
 (defun lisp-kind (program)
@@ -804,10 +837,14 @@ $detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
                 collect (ecase kind
                           (:eval value)
                           (:load (format nil "(swank-cli:load-file ~a)"
-                                         (portable-string
-                                          (existing-file value))))
+                                         (quoted (existing-file value))))
                           (:system (format nil "(swank-cli:load-system ~a)"
-                                           (portable-string value)))))))
+                                           (quoted value)))))))
+
+(defun quoted (string)
+  (with-standard-io-syntax
+    (let ((*print-readably* nil))
+      (prin1-to-string string))))
 
 (defun start (options)
   #+(or win32 windows)
@@ -815,7 +852,8 @@ $detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
          yourself and evaluate there:~%  ~
          (swank:swank-require :swank-cli) (swank-cli:serve)")
   (let* ((root (normalize-directory
-                (absolute-name (getf options :root (current-directory)))))
+                (without-dots
+                 (absolute-name (getf options :root (current-directory))))))
          (sessions (remove-if-not #'alive-p (read-sessions)))
          (same-root (remove root sessions
                             :test-not #'equal
@@ -1036,6 +1074,58 @@ $detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
              ;; That's what we wanted.
              (if (eq (getf reply :state) :aborted) 0 status))
       (print-others reply))))
+
+(define-command "compile" (options file)
+  (let ((reply (request options :compile
+                        :file (existing-file file)
+                        :debug (getf options :debug)
+                        :no-load (getf options :no-load)
+                        :notes (getf options :notes)
+                        :wait (wait-time options)
+                        :limit (limit options))))
+    (prog1 (cond ((eq (getf reply :state) :done)
+                  (print-output reply (getf reply :job))
+                  (if (equal (getf reply :values) '("T")) 0 1))
+                 (t (print-job reply)))
+      (print-others reply))))
+
+(defun print-query (options &rest request)
+  "Print the text that is the reply."
+  (let* ((text (getf (apply #'request options request) :text))
+         (limit (limit options)))
+    (cond ((and limit (> (length text) limit))
+           (print-text (subseq text 0 limit))
+           (out "[~d more characters; see --limit]~%" (- (length text) limit)))
+          (t (print-text text)))
+    0))
+
+(define-command "describe" (options symbol)
+  (print-query options :describe :symbol symbol
+                                 :package (getf options :package)))
+
+(define-command "apropos" (options string)
+  (print-query options :apropos :string string
+                                :package (getf options :package)
+                                :external (getf options :external)))
+
+(define-command "source" (options name)
+  (print-query options :source :name name :package (getf options :package)))
+
+(macrolet ((define (&rest types)
+             `(progn
+                ,@(loop for (name type) in types
+                        collect `(define-command ,name (options name)
+                                   (print-query options :xref
+                                                :type ,type :name name
+                                                :package (getf options
+                                                               :package)))))))
+  (define ("who-calls" :calls)
+          ("calls-who" :calls-who)
+          ("who-references" :references)
+          ("who-binds" :binds)
+          ("who-sets" :sets)
+          ("who-macroexpands" :macroexpands)
+          ("who-specializes" :specializes)))
 
 (define-command "handoff" (options name)
   (let ((reply (request options :handoff

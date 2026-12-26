@@ -3282,6 +3282,13 @@ The exit status is 0 if the job is finished, 2 if it's stopped in the
 debugger, and 3 if it's still running. @kbd{swank-cli help} describes all
 commands.
 
+@kbd{swank-cli compile @var{file}} compiles and loads a file and prints
+the compiler's warnings with their lines. With @code{--debug}, more
+variables are available in the debugger. The commands @code{source},
+@code{describe}, @code{apropos}, and @code{who-calls} look things up in
+the running Lisp. Compiled files are stored below
+@file{~/.slime/cli/compiled/}.
+
 LLM agents should read the output of @kbd{swank-cli guide} first. You can
 tell them so in the file with instructions for your project.
 

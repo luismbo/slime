@@ -29,18 +29,24 @@ Pass code on standard input, so that the shell doesn't touch it:
   command.
 - Printed output comes first, then a line like `=> 42` for each value of
   the last form.
-- To load a changed file: `swank-cli eval '(load "src/file.lisp")'`. Relative
-  names are relative to the session's root.
-- For local variables in the debugger, compile the code in question with
-  `(declaim (optimize (debug 3)))`, or put `(declare (optimize (debug 3)))`
-  in the function.
-- `describe`, `apropos-list`, `documentation`, and `macroexpand-1` are good
-  ways to explore.
+- After editing a file, use `swank-cli compile src/file.lisp`. It prints
+  warnings with their lines and loads the file unless compilation failed.
+- If the debugger doesn't show the local variables that you need, compile the
+  file again with `--debug`.
 
 The exit status is 0 if the job is finished, 1 for errors in the command or
 its syntax, 2 if the job is stopped in the debugger, and 3 if it's still
 running. Then use `swank-cli wait j7`; don't evaluate the code again.
 `swank-cli interrupt j7` shows where a job is stuck.
+
+## Explore
+
+    swank-cli source -p shop checkout       # definitions, with file and line
+    swank-cli who-calls -p shop checkout
+    swank-cli describe -p shop checkout
+    swank-cli apropos -p shop cart
+
+These describe the code that is loaded, which can differ from the files.
 
 ## Debug
 

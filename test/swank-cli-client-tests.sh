@@ -117,6 +117,69 @@ check 2 'stopped: Interrupted' interrupt "$job"
 check 0 'aborted' abort "$job"
 check 1 'already finished' abort "$job"
 
+## Compiling and looking things up
+
+cat > code.lisp <<'EOF'
+(defpackage :code (:use :cl) (:export #:callee))
+(in-package :code)
+;; ééé: characters aren't octets
+(defun callee (x)
+  "Add one to X, naïvely."
+  (+ x 1))
+
+(defun caller (y)
+  (let ((unused 1))
+    (callee 2)))
+EOF
+cp code.lisp crlf.lisp
+sed -i 's/$/\r/; s/:code/:crlf/' crlf.lisp
+check 0 'code.lisp:\(8\|9\): style-warning: .*UNUSED.* never used' compile code.lisp
+check 0 'compiled, not loaded; 2 style-warnings' compile code.lisp --no-load
+check 0 'crlf.lisp:\(8\|9\): style-warning: .*UNUSED' compile crlf.lisp
+[ -z "$(ls | grep 'code\.[^l]')" ] ||
+    { echo "FAILED: compiled files in source directory"; failures=$((failures + 1)); }
+check 0 'code.lisp:4$' source code:callee
+check 0 '^  (+ x 1))$' source code:callee
+check 0 'crlf.lisp:8$' source -p crlf caller
+check 1 'no definitions' source no-such-function
+check 0 'CALLER.*code.lisp:\(8\|10\)$' who-calls callee -p code
+check 0 'None known' who-calls caller -p code
+check 1 'no symbol' who-calls calle -p code
+check 0 'naïvely' describe code:callee
+check 1 'Unknown symbol' describe code:nope
+check 0 '^CODE:CALLEE$' apropos calle -p code
+check 0 'function: Add one' apropos calle -p code --external
+check 0 'Nothing found' apropos no-such-thing-at-all
+cat > vars.lisp <<'EOF'
+(in-package :cl-user)
+(defun keeps-variables (list)
+  (let ((total (reduce #'+ list)))
+    (/ total (- total total))))
+EOF
+check 0 '^compiled' compile vars.lisp --debug
+check 2 'stopped' eval '(list (keeps-variables (list 1 2 3)))'
+vars_job=$(stopped_job)
+vars_frame=$(swank_cli backtrace "$vars_job" |
+                 sed -n 's/^ *\([0-9]*\): (KEEPS-VARIABLES.*/\1/p' | head -n 1)
+check 0 '=> 6' eval --frame "$vars_job:$vars_frame" total
+check 0 'aborted' abort "$vars_job"
+cat > notes.lisp <<'EOF'
+(defun cl-user::noted (x) (declare (optimize (speed 3))) (+ x 1))
+EOF
+check 0 '^compiled' compile notes.lisp --notes
+printf '(in-package :cl-user)\n(defun broken (x)\n  (list x)\n' > broken.lisp
+check 1 'broken.lisp:[23]: .*error' compile broken.lisp
+check 1 'failed, not loaded' compile broken.lisp
+check 1 'There is no file' compile no-such-file.lisp
+echo '(eval-when (:compile-toplevel) (error "at compile time"))' > ct.lisp
+swank_cli compile ct.lisp >/dev/null 2>&1; [ $? != 0 ] ||
+    { echo "FAILED: compile-time error"; failures=$((failures + 1)); }
+swank_cli jobs | sed -n 's/^\(j[0-9]*\)  stopped.*/\1/p' |
+    while read -r job; do swank_cli abort "$job" >/dev/null; done
+echo '(defvar cl-user::*x* (error "at load time"))' > lt.lisp
+check 2 'at load time' compile lt.lisp
+check 0 'aborted' abort "$(stopped_job)"
+
 ## Debugging
 
 buggy_frame () { printf '%s\n' "$output" | sed -n 's/^ *\([0-9]*\): (.*BUGGY.*/\1/p' | head -n 1; }

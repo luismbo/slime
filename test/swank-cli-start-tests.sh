@@ -66,7 +66,8 @@ check 0 '=> "SHOP"' start --lisp "$server_lisp" --load app.lisp \
 check 0 '^started session app' eval '(format t "started session app")'
 check 0 "=> \"$tmp/app/\"" eval '(namestring (truename *default-pathname-defaults*))'
 check 1 'already a session for' start --lisp "$server_lisp"
-check 0 'started session app-2 ' start --lisp "$server_lisp" --new
+check 1 'already a session for' start --lisp "$server_lisp" --root .
+check 0 'started session app-2 ' start --lisp "$server_lisp" --new --root ../app/.
 check 1 'several sessions' eval 1
 check 0 'app-2 stopped' stop -s app-2
 check 0 'app stopped' stop
