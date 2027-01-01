@@ -43,14 +43,17 @@ function WriteFile($name, $text) {
 }
 
 # Load app.lisp, evaluate $forms, and save a core with $options.
+# SBCL can't save to a directory with a name like "App é", so move it there.
 function SaveCore($file, $options, $forms = '') {
-    $path = "$app\$file" -replace '\\', '/'
+    $path = "$tmp\$file" -replace '\\', '/'
     $save = if ($Server -match 'miser') { "(miser-exe:save-the-world `"$path`" :exit t $options)" }
             else { "(sb-ext:save-lisp-and-die `"$path`" $options)" }
     WriteFile 'save.lisp' "(load `"app.lisp`")`n$forms`n$save`n"
     $log = if ($Server -match 'miser') { $null | & $Server -l save.lisp 2>&1 }
            else { $null | & $Server --noinform --non-interactive --no-userinit --load save.lisp 2>&1 }
-    if (!(Test-Path -LiteralPath "$app\$file")) {
+    if (Test-Path "$tmp\$file") {
+        Move-Item "$tmp\$file" "$app\$file"
+    } else {
         $script:failures++
         "FAILED: can't save $file"
         $log | Select-Object -Last 30
