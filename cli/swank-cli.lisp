@@ -438,9 +438,20 @@ likewise in :REGISTRY.")
           (*read-default-float-format* 'double-float))
       (read-from-string string))))
 
+(defun session-files ()
+  ;; DIRECTORY can fail if some file is deleted at the same time.
+  (loop for tries from 20 downto 1
+        do (handler-case
+               (return (directory (merge-pathnames "*.sexp"
+                                                   (sessions-directory))))
+             (file-error (c)
+               (when (= tries 1)
+                 (error c))
+               (sleep 1/100)))))
+
 (defun read-sessions ()
   "Return the sessions on this machine, dead or alive."
-  (loop for file in (directory (merge-pathnames "*.sexp" (sessions-directory)))
+  (loop for file in (session-files)
         ;; Files can be deleted at any time.
         for session = (ignore-errors
                        (with-open-file (stream file :element-type '(unsigned-byte 8))

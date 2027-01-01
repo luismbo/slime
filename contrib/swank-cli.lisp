@@ -1190,8 +1190,14 @@ On Windows, files in the home directory are private by default."
 
 (defun delete-session-file ()
   (let ((file (getf *session* :file)))
-    (when (and file (probe-file file))
-      (delete-file file))))
+    ;; On Windows, this fails while a client is reading the file.
+    (loop for tries from 20 downto 1
+          while (and file (probe-file file))
+          do (handler-case (delete-file file)
+               (file-error (c)
+                 (when (= tries 1)
+                   (error c))
+                 (sleep 0.05))))))
 
 (defun directory-name (directory)
   "Return the last component of DIRECTORY, a string."
