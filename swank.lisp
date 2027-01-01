@@ -164,6 +164,9 @@ Backend code should treat the connection structure as opaque.")
   (trace-output     nil :type (or stream null))
   ;; A stream where we send REPL results.
   (repl-results     nil :type (or stream null))
+  ;; The values of *, **, and *** in the REPL.  Other threads can't
+  ;; necessarily see those variables.
+  (repl-values      '() :type list)
   ;; Cache of macro-indentation information that has been sent to Emacs.
   ;; This is used for preparing deltas to update Emacs's knowledge.
   ;; Maps: symbol -> indentation-specification

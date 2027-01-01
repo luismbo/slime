@@ -55,6 +55,9 @@ done
 ## Sessions
 
 check 0 '  app  pid' list
+check 1 "isn't connected to this Lisp" repl
+check 1 "isn't connected to this Lisp" repl propose '(+ 1 2)'
+check 1 'Unknown action: repl bogus' repl bogus
 ln -s "$here/../cli/swank-cli" "$tmp/link"
 [ "$("$tmp/link" eval 5)" = "=> 5" ] ||
     { echo "FAILED: calling a symbolic link"; failures=1; }

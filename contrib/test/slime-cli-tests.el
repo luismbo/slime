@@ -2,6 +2,10 @@
 (require 'slime-cli)
 (require 'slime-tests)
 
+;; Some of the tests need the REPL.  This must also load it, because
+;; `slime-setup' doesn't enable contribs that are already loaded.
+(slime-setup '(slime-repl slime-cli))
+
 ;; These use real session files, below $HOME.
 
 (defun slime-cli-tests--run (&rest args)
@@ -130,5 +134,127 @@ Emacs continues to serve Lisp in the meantime."
           (slime-check "It works" (equal 3 (slime-eval '(cl:+ 1 2))))
           (slime-disconnect))
       (slime-select-connection old-connection))))
+
+(defun slime-cli-tests--submit (&optional input)
+  "Submit the REPL's current input, or INPUT, and wait for the result."
+  (with-current-buffer (slime-output-buffer)
+    (goto-char (point-max))
+    (when input (insert input))
+    (call-interactively 'slime-repl-return))
+  (slime-sync-to-top-level 5))
+
+(defun slime-cli-tests--input ()
+  (with-current-buffer (slime-output-buffer)
+    (buffer-substring-no-properties slime-repl-input-start-mark (point-max))))
+
+(def-slime-test slime-cli-share-repl ()
+  "Let swank-cli read the REPL, but only if it's shared."
+  '(())
+  (let ((session (slime-cli-tests--session))
+        (kill-ring '()))
+    (with-current-buffer (slime-output-buffer)
+      (slime-repl-delete-current-input)
+      (slime-cli-shared-repl-mode -1)
+      (dolist (args '(("repl") ("repl" "propose" "(+ 1 2)")))
+        (slime-cli-tests--check 1 "M-x slime-cli-share"
+                                (append args (list "-s" session))))
+      (slime-check "Nothing was inserted" (equal "" (slime-cli-tests--input)))
+      (slime-cli-tests--submit "(list :first 1)")
+      (slime-cli-share)
+      (slime-wait-condition "command" (lambda () kill-ring) 10)
+      (slime-check ("Command: %S" (current-kill 0))
+        (string-suffix-p (concat " repl --session " session) (current-kill 0)))
+      (slime-cli-tests--submit "(progn (princ \"some output\") (list :second 2 3))")
+      (let ((output (slime-cli-tests--check
+                     0 "(:FIRST 1)\n.*> (progn .*\nsome output\n(:SECOND 2 3)\n\\[package: COMMON-LISP-USER]"
+                     (list "repl" "-s" session))))
+        (slime-check "The current prompt is omitted"
+          (not (string-match-p "> *\n\\[package" output))))
+      (slime-check "Only the last one"
+        (string-match-p "\\`[^\n]*> (progn "
+                        (slime-cli-tests--check
+                         0 ":SECOND" (list "repl" "--last" "1" "-s" session))))
+      (slime-cli-tests--check 0 "characters omitted.*\n.*2 3)\n\\[package"
+                              (list "repl" "--limit" "5" "-s" session))
+      ;; The values themselves
+      (slime-cli-tests--check 0 "=> (3 2)"
+                              (list "eval" "-s" session
+                                    "(list (length *) (length **))"))
+      ;; Unfinished input is private.
+      (goto-char (point-max))
+      (insert "(unfinished")
+      (slime-check "Unfinished input is omitted"
+        (not (string-match-p "unfinished"
+                             (slime-cli-tests--check
+                              0 "SECOND" (list "repl" "-s" session)))))
+      (slime-repl-delete-current-input)
+      ;; While something is running
+      (slime-eval '(cl:defvar cl-user::*go* nil))
+      (insert "(loop until cl-user::*go* do (sleep 0.01))")
+      (call-interactively 'slime-repl-return)
+      (insert "(typed ahead")
+      (let ((output (slime-cli-tests--check
+                     0 "(loop until .*\n\\[package: .*still being evaluated"
+                     (list "repl" "--last" "1" "-s" session))))
+        (slime-check "Typeahead is omitted"
+          (not (string-match-p "typed ahead" output))))
+      (slime-cli-tests--check 1 "is busy"
+                              (list "repl" "propose" "1" "-s" session))
+      (slime-cli-tests--check 0 "=> T" (list "eval" "-s" session
+                                             "(setq cl-user::*go* t)"))
+      (slime-sync-to-top-level 5)
+      (slime-repl-delete-current-input)
+      (slime-cli-shared-repl-mode -1)
+      (slime-sync-to-top-level 5)
+      (slime-cli-tests--check 1 "hasn't shared" (list "repl" "-s" session))
+      (slime-cli-tests--submit "(list :private)")
+      (slime-cli-tests--check 0 "=> NIL" (list "eval" "-s" session "*")))))
+
+(def-slime-test slime-cli-propose-input ()
+  "Let swank-cli propose input for the REPL."
+  '(())
+  (let ((session (slime-cli-tests--session)))
+    (with-current-buffer (slime-output-buffer)
+      (slime-repl-delete-current-input)
+      (slime-cli-shared-repl-mode 1)
+      (cl-flet ((propose (status regexp &rest args)
+                  (slime-cli-tests--check
+                   status regexp
+                   (append (list "repl" "propose" "-s" session) args))))
+        (propose 0 "at the user's prompt" "(list 1\n      2)\n"
+                 "-m" "Two\nlines")
+        (slime-check "The form is there, but not evaluated"
+          (and (equal "(list 1\n      2)" (slime-cli-tests--input))
+               (not (slime-rex-continuations))))
+        (slime-check "Point is at the end" (eobp))
+        (slime-check "The message is before the prompt"
+          (save-excursion
+            (goto-char slime-repl-prompt-start-mark)
+            (looking-back "^; \\[swank-cli\\] Two\n; lines\n" (point-min))))
+        (slime-check "It's marked"
+          (cl-some (lambda (overlay)
+                     (equal "[swank-cli] " (overlay-get overlay 'before-string)))
+                   (overlays-at slime-repl-input-start-mark)))
+        (goto-char (point-max))
+        ;; The agent can correct itself.
+        (propose 0 "at the user's prompt" "(list 3)")
+        (slime-check "It's replaced" (equal "(list 3)" (slime-cli-tests--input)))
+        ;; But it can't touch what the user wrote.
+        (goto-char (1- (point-max)))
+        (insert " 4")
+        (propose 1 "is typing" "(list 5)")
+        (slime-check "The edit is still there"
+          (equal "(list 3 4)" (slime-cli-tests--input)))
+        (slime-cli-tests--submit)
+        (slime-cli-tests--check 0 "> (list 3 4)\n(3 4)\n\\[package"
+                                (list "repl" "--last" "1" "-s" session))
+        (slime-check "It can be recalled"
+          (equal "(list 3 4)" (car slime-repl-input-history)))
+        ;; The old proposal doesn't confuse the next one.
+        (propose 0 "at the user's prompt" "(list 6)")
+        (slime-cli-tests--submit)
+        (slime-check "It's evaluated"
+          (equal '(6) (slime-eval 'cl:*))))
+      (slime-cli-shared-repl-mode -1))))
 
 (provide 'slime-cli-tests)

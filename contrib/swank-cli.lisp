@@ -45,6 +45,7 @@
            #:share-debugger
            #:stopped-threads
            #:debug-in-emacs
+           #:share-repl
            #:*sessions-directory*
            #:*max-finished-jobs*
            #:*max-finished-size*))
@@ -214,6 +215,17 @@ them, mostly output, is longer than this many characters.")
                  :name (format nil "swank-cli ~a" (job-name job))))
     job))
 
+(defvar *shared-repl* nil
+  "The connection of the REPL that the user has shared, or nil.")
+
+(defun shared-repl-values ()
+  (let ((connection *shared-repl*))
+    (cond ((member connection swank::*connections*)
+           (swank::connection.repl-values connection))
+          (t
+           ;; Let the values of old connections be garbage.
+           (setf *shared-repl* nil)))))
+
 (defun run-job (job package readtable)
   (setf (job-thread job) (current-thread))
   (let* ((state :aborted)
@@ -231,7 +243,12 @@ them, mostly output, is longer than this many characters.")
          (*terminal-io* io)
          (*package* package)
          (*readtable* readtable)
-         (swank:*park-debuggers* :always))
+         (swank:*park-debuggers* :always)
+         ;; The last values in the user's REPL, if it's shared.
+         (repl-values (shared-repl-values))
+         (* (first repl-values))
+         (** (second repl-values))
+         (*** (third repl-values)))
     (unwind-protect
          (with-simple-restart (abort "Abort job ~a." (job-name job))
            (let ((swank:*sldb-quit-restart* (find-restart 'abort)))
@@ -550,19 +567,76 @@ is about to leave it."
                     *debugger-timeout*)
         (fail "~a was resumed." name))))
 
-(define-operation :handoff (name stop message)
-  (let ((debuggee (find-stopped name stop))
-        (connection (swank::default-connection)))
-    (unless connection
+(defun user-connection ()
+  "Return the connection to the user's Emacs."
+  (or (swank::default-connection)
       (fail "The user's Emacs isn't connected to this Lisp. Ask them to use~%  ~
              M-x slime-connect-session RET ~a RET~%~
              and then repeat this command."
-            (getf *session* :name)))
+            (getf *session* :name))))
+
+(define-operation :handoff (name stop message)
+  (let ((debuggee (find-stopped name stop))
+        (connection (user-connection)))
     (let ((new (hand-over debuggee connection
                           (format nil "[swank-cli] ~a"
                                   (or message "Please have a look at this.")))))
       (list :name (debuggee-name new)
             :stop (debuggee.id new)))))
+
+;;; The contrib slime-cli implements these in Emacs, which also checks
+;;; that the user has shared the REPL.
+
+(defparameter *emacs-timeout* 10
+  "Wait this many seconds for an answer from Emacs.")
+
+(defun call-emacs (function &rest args)
+  "Call FUNCTION, a string, in the user's Emacs and return its value.
+This is like SWANK:ED-RPC, but doesn't wait forever."
+  (let ((connection (user-connection))
+        (tag (swank::make-tag)))
+    (destructuring-bind (&optional (status :timeout) &rest values)
+        (swank::with-connection (connection)
+          (swank::send-to-emacs
+           `(:ed-rpc ,(swank::current-thread-id) ,tag ,function ,@args))
+          (third (wait-until (lambda ()
+                               (values (swank::wait-for-event
+                                        `(:emacs-return ,tag result) t)))
+                             *emacs-timeout*)))
+      (case status
+        (:ok (first values))
+        (:timeout (fail "The user's Emacs doesn't answer."))
+        (:ed-rpc-forbidden
+         (fail "The user's Emacs can't do that. Ask them to enable the ~
+                contrib slime-cli, or a newer version of it."))
+        (t (fail "Error in the user's Emacs:~{ ~a~}" values))))))
+
+(defun check-repl (state)
+  "Signal an error if the REPL can't be used."
+  (case state
+    (:not-shared
+     (fail "The user hasn't shared a REPL. Ask them to use this command in ~
+            the REPL, if they want to:~%  M-x slime-cli-share"))
+    (:typing
+     (fail "The user is typing something else. Try again later, or show them ~
+            the form in another way."))
+    (:busy (fail "The user's REPL is busy; try again later."))
+    (:reading
+     (fail "The user's REPL is waiting for input of the program; try again ~
+            later."))
+    (t state)))
+
+(define-operation :read-repl ((last 5) limit)
+  (check-type last (integer 0))
+  (let ((reply (call-emacs "slime-cli-read-repl" last limit)))
+    (when (eq (getf reply :state) :not-shared)
+      (check-repl :not-shared))
+    reply))
+
+(define-operation :propose (source message)
+  (check-type source string)
+  (list :state (check-repl
+                (call-emacs "slime-cli-propose-input" source message))))
 
 (define-operation :output (name start limit)
   (output-plist (job-output (find-job name)) :start start :limit limit))
@@ -748,6 +822,16 @@ Return what a client needs to know to find it."
   "Open the thread called NAME in the Emacs that is calling this."
   (hand-over (find-stopped name nil) swank::*emacs-connection* nil)
   t)
+
+
+(defun share-repl (flag)
+  "Let jobs use the values of the REPL in the Emacs that is calling this.
+If FLAG is false, don't let them.  Emacs itself decides about the text."
+  (cond (flag
+         (setf *shared-repl* swank::*emacs-connection*))
+        ((eq *shared-repl* swank::*emacs-connection*)
+         (setf *shared-repl* nil)))
+  (and flag t))
 
 
 ;;;; Loading applications

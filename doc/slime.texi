@@ -3312,6 +3312,15 @@ In a debugger buffer, copy a command that shows this debugger to the kill
 ring. Paste it to the agent. Both of you can use the debugger, but
 swank-cli refuses to resume the thread unless it's told that you agree.
 
+In the REPL, enable @code{slime-cli-shared-repl-mode} and copy a command
+that shows the REPL. While this mode is on, an agent can read the text in
+the REPL's buffer, including what was there before, but not the input that
+you haven't submitted. It can also use the values of @code{*}, @code{**},
+and @code{***}, and propose a form: the form appears after
+your prompt with the label @samp{[swank-cli]}, and you can edit it, submit
+it with @kbd{RET}, or delete it. Use @kbd{M-x slime-cli-shared-repl-mode}
+to stop sharing.
+
 @item M-x slime-connect-session
 Connect to a Lisp that is available to swank-cli, for example one that
 was started by @command{swank-cli start}.

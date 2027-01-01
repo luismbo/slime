@@ -55,6 +55,14 @@ Debugging. THREAD is a stopped job, like j7, or other thread, like d3:
                              for help. TEXT is displayed there. Afterwards,
                              use wait to find out when the user is done.
 
+The user's REPL in Emacs, if they have shared it with M-x slime-cli-share:
+  repl                       Print the last interactions. --last N: how many.
+                             Default: 5. In eval, the variables *, **, and ***
+                             have the values of the last results there.
+  repl propose [FORM] [-m TEXT]
+                             Insert FORM at the prompt, for the user to edit
+                             and submit, or not. TEXT is displayed above it.
+
   guide                      Print advice for LLM agents.
 
 Forms are read from standard input if they are omitted or \"-\". That
@@ -321,6 +329,7 @@ Exit status:
     (:start nil "--start" integer)
     (:end nil "--end" integer)
     (:stop nil "--stop" integer)
+    (:last nil "--last" integer)
     (:take-over nil "--take-over" integer)
     (:core nil "--core")
     (:lisp nil "--lisp")
@@ -1332,6 +1341,30 @@ It's plain ASCII, so it doesn't depend on the Lisp's default encoding."
   (list :others (remove name (getf reply :others)
                         :key (lambda (other) (getf other :name))
                         :test #'equal)))
+
+(define-command "repl" (options &optional action form)
+  (cond ((null action) (read-repl options))
+        ((string= action "propose")
+         (request options :propose :source (read-source form options)
+                                   :message (getf options :message))
+         (out "The form is at the user's prompt. They decide whether to run ~
+               it; \"swank-cli repl\" shows what happened.~%")
+         0)
+        (t (fail "Unknown action: repl ~a. See swank-cli help." action))))
+
+(defun read-repl (options)
+  (let* ((reply (request options :read-repl :last (getf options :last)
+                                            :limit (limit options)))
+         (omitted (getf reply :omitted)))
+    (when (plusp omitted)
+      (out "[~d characters omitted; see --limit]~%" omitted))
+    (print-text (getf reply :text))
+    (out "[package: ~a~a]~%" (getf reply :package)
+         (ecase (getf reply :state)
+           (:ready "")
+           (:busy "; the last form is still being evaluated")
+           (:reading "; the program is waiting for input")))
+    0))
 
 (define-command "jobs" (options)
   (let ((reply (request options :jobs)))

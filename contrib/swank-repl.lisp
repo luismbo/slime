@@ -29,6 +29,7 @@
    connection
    connection.socket-io
    connection.repl-results
+   connection.repl-values
    connection.user-input
    connection.user-output
    connection.user-io
@@ -264,7 +265,9 @@ LISTENER-EVAL directly, so that spacial variables *, etc are set."
 (defslimefun clear-repl-variables ()
   (let ((variables '(*** ** * /// // / +++ ++ +)))
     (loop for variable in variables
-       do (setf (symbol-value variable) nil))))
+       do (setf (symbol-value variable) nil))
+    (when *emacs-connection*
+      (setf (connection.repl-values *emacs-connection*) '()))))
 
 (defvar *send-repl-results-function* 'send-repl-results-to-emacs)
 
@@ -278,6 +281,7 @@ LISTENER-EVAL directly, so that spacial variables *, etc are set."
            (setq *** **  ** *  * (car values)
                  /// //  // /  / values
                  +++ ++  ++ +  + last-form)
+           (setf (connection.repl-values *emacs-connection*) (list * ** ***))
            (funcall *send-repl-results-function* values))))))
   nil)
 

@@ -336,6 +336,22 @@
                                             :arguments '("99") :wait 10)
                           :state :values)))))
 
+(deftest-cli emacs-does-not-answer ()
+  (check (failed-p (request :read-repl) "isn't connected"))
+  (check (failed-p (request :propose :source "1") "isn't connected"))
+  (let ((old swank-cli::*emacs-timeout*))
+    (with-server (port :dont-close t :secret "sesame")
+      (with-client (s port "sesame")
+        (check (answers-p s))
+        (unwind-protect
+             (progn
+               (setf swank-cli::*emacs-timeout* 0.2)
+               (check (failed-p (request :read-repl) "doesn't answer"))
+               (check (search "slime-cli-read-repl"
+                              (read-event s "(:ed-rpc "))))
+          (setf swank-cli::*emacs-timeout* old))
+        (check (answers-p s))))))
+
 (deftest-cli permission-for-emacs-debuggers ()
   (with-server (port :dont-close t :secret "sesame")
     (with-client (s port "sesame")
