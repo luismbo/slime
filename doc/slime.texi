@@ -3282,7 +3282,7 @@ $ swank-cli start --asdf-tree ~/src --system my-app
 The core doesn't need to contain Swank. If it was saved with its own
 @code{:toplevel} function, that function must call
 @code{(swank-cli:serve :can-quit t)}. @command{swank-cli stop} makes the
-Lisp quit. These commands don't work on Windows yet.
+Lisp quit.
 
 Each evaluation is a @dfn{job} with its own thread. If there's an error,
 the thread waits in the debugger until it's resumed by another command.

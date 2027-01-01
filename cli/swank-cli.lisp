@@ -459,11 +459,14 @@ likewise in :REGISTRY.")
         when (and session (equal (getf session :host) (machine-instance)))
           collect (list* :file file session)))
 
+(defun directory-form (name)
+  (format nil "~a/" (string-right-trim "/" #+win32 (substitute #\/ #\\ name)
+                                           #-win32 name)))
+
 (defun normalize-directory (name)
   "Make directory names comparable."
-  (let ((name (string-right-trim "/" (substitute #\/ #\\ name))))
-    #+(or win32 windows) (setf name (string-downcase name))
-    (concatenate 'string name "/")))
+  #+win32 (string-downcase (directory-form name))
+  #-win32 (directory-form name))
 
 (defun root-depth (session directory)
   "Return a number, if DIRECTORY is inside of SESSION's root."
@@ -687,6 +690,21 @@ likewise in :REGISTRY.")
           return result
         do (sleep 1/20)))
 
+(defun absolute-name (name)
+  "Make the native file NAME absolute."
+  (if (or (find (char name 0) "/\\")
+          ;; Windows
+          (eql 1 (position #\: name)))
+      name
+      (format nil "~a/~a" (string-right-trim "/\\" (current-directory)) name)))
+
+;;; The rest of the program uses these functions to deal with processes:
+;;; FULL-NAME, DIRECTORY-EXISTS-P, FIND-PROGRAM, SPAWN, PROCESS-PID,
+;;; PROCESS-ALIVE-P, and KILL-PROCESS. Names of files are native strings.
+
+#-win32
+(progn
+
 (defun run-shell (script &rest args)
   "Run SCRIPT with ARGS as $1 etc. Return true if it succeeds."
   (let ((command (list* "-c" script "swank-cli" args)))
@@ -695,14 +713,6 @@ likewise in :REGISTRY.")
     #+miser
     (eql 0 (miser-sys:process-exit-code
             (miser-sys:run-program (cons "/bin/sh" command))))))
-
-(defun absolute-name (name)
-  "Make the native file NAME absolute."
-  (if (or (find (char name 0) "/\\")
-          ;; Windows
-          (eql 1 (position #\: name)))
-      name
-      (format nil "~a/~a" (string-right-trim "/\\" (current-directory)) name)))
 
 (defun without-dots (name)
   "Resolve . and .. in the absolute NAME like the shell's cd does."
@@ -716,6 +726,307 @@ likewise in :REGISTRY.")
           while end)
     (format nil "/~{~a~^/~}" (reverse parts))))
 
+(defun full-name (name)
+  (without-dots (absolute-name name)))
+
+(defun directory-exists-p (name)
+  (run-shell "test -d \"$1\"" name))
+
+(defun find-program (name)
+  "Return what to use as the program's name, or nil."
+  (and (run-shell "command -v \"$1\"" name)
+       name))
+
+(defparameter *launch-script* "
+# $1: root  $2: log  $3: file for the PID  Others: the command
+cd \"$1\" || exit 1
+log=$2 pid=$3
+shift 3
+# Survive the terminal and the process group of whoever started us.
+if command -v setsid >/dev/null 2>&1; then
+    detach=setsid
+else
+    detach=nohup
+fi
+$detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
+    </dev/null >\"$log\" 2>&1 &
+")
+
+(defun spawn (command root log)
+  "Run COMMAND, a list, in the directory ROOT. Return the process or nil.
+It doesn't depend on the terminal. Its output goes to the file LOG."
+  (let ((pid-file (format nil "~a.pid" log)))
+    (unwind-protect
+         (and (apply #'run-shell *launch-script* root log pid-file command)
+              (wait-until (lambda ()
+                            (ignore-errors
+                             (parse-integer (file-contents pid-file))))
+                          60))
+      (ignore-errors (delete-file (native-pathname pid-file))))))
+
+(defun process-pid (process)
+  process)
+
+(defun process-alive-p (process)
+  (run-shell "kill -0 \"$1\" 2>/dev/null" (princ-to-string process)))
+
+(defun kill-process (process)
+  (run-shell "kill \"$1\"" (princ-to-string process)))
+
+) ; #-win32
+
+
+;;; Windows. RUN-PROGRAM would attach the new Lisp to our console, and it
+;;; would be killed when that is closed. So call the system directly.
+;;;
+;;; Foreign memory is never freed here, since this program exits soon.
+
+#+win32
+(progn
+
+(defmacro call-windows (name &rest arguments)
+  "Call the function NAME of kernel32.dll.
+ARGUMENTS are integers, preceded by their type: :POINTER, which includes
+handles and sizes, or :INT. The result is an integer, too. Its type is :INT
+unless NAME is a list of the name and the type."
+  (let ((result (if (consp name) (second name) :int))
+        (name (if (consp name) (first name) name))
+        (types (loop for (type) on arguments by #'cddr collect type))
+        (values (loop for (nil value) on arguments by #'cddr collect value)))
+    #+sbcl
+    (flet ((alien-type (type)
+             (ecase type
+               (:pointer '(sb-alien:unsigned 64))
+               (:int '(sb-alien:unsigned 32)))))
+      `(sb-alien:alien-funcall
+        (sb-alien:extern-alien ,name (function ,(alien-type result)
+                                               ,@(mapcar #'alien-type types)))
+        ,@values))
+    #+miser
+    (flet ((ffi-type (type)
+             (ecase type (:pointer :uint64) (:int :uint32))))
+      `(miser-ffi:foreign-call
+        (miser-ffi:foreign-symbol-pointer ,name)
+        (miser-ffi:make-foreign-signature
+         ,(ffi-type result) ',(mapcar #'ffi-type types))
+        ,@values))))
+
+(defun last-error ()
+  #+sbcl (sb-win32:get-last-error)
+  #+miser (miser-ffi:foreign-last-error))
+
+(defun octet-at (address)
+  #+sbcl (sb-sys:sap-ref-8 (sb-sys:int-sap address) 0)
+  #+miser (miser-ffi:foreign-ref (miser-ffi:make-foreign-pointer address)
+                                 :uint8))
+
+(defun (setf octet-at) (octet address)
+  #+sbcl (setf (sb-sys:sap-ref-8 (sb-sys:int-sap address) 0) octet)
+  #+miser (setf (miser-ffi:foreign-ref (miser-ffi:make-foreign-pointer address)
+                                       :uint8)
+                octet))
+
+(defun peek (address size)
+  "Return the unsigned integer of SIZE octets at ADDRESS."
+  (loop for i below size
+        sum (ash (octet-at (+ address i)) (* 8 i))))
+
+(defun poke (address size integer)
+  (dotimes (i size)
+    (setf (octet-at (+ address i)) (ldb (byte 8 (* 8 i)) integer))))
+
+(defun allocate (size)
+  "Return the address of SIZE octets, which are 0."
+  (let ((address #+sbcl (sb-sys:sap-int
+                         (sb-alien:alien-sap
+                          (sb-alien:make-alien (sb-alien:unsigned 8) size)))
+                 #+miser (miser-ffi:foreign-pointer-address
+                          (miser-ffi:foreign-alloc size))))
+    (dotimes (i size address)
+      (setf (octet-at (+ address i)) 0))))
+
+(defun foreign-struct (size &rest fields)
+  "Return the address of a struct.
+FIELDS are lists of an offset, a size, and the value."
+  (let ((address (allocate size)))
+    (loop for (offset size value) in fields
+          do (poke (+ address offset) size value))
+    address))
+
+(defun foreign-string (string)
+  "Return the address of STRING in UTF-16."
+  (let* ((units (loop for char across string
+                      for code = (char-code char)
+                      if (< code #x10000)
+                        collect code
+                      else
+                        collect (+ #xD800 (ash (- code #x10000) -10))
+                        and collect (+ #xDC00 (ldb (byte 10 0) code))))
+         (address (allocate (* 2 (1+ (length units))))))
+    (loop for unit in units
+          for i from address by 2
+          do (poke i 2 unit))
+    address))
+
+(defun lisp-string (address length)
+  (let ((octets (make-array (* 2 length) :element-type '(unsigned-byte 8))))
+    (dotimes (i (length octets))
+      (setf (aref octets i) (octet-at (+ address i))))
+    (decode-utf16 octets 0 nil)))
+
+(defun full-name (name)
+  "Make NAME absolute and resolve . and .. in it. Use / as the separator."
+  (let* ((size 32768)
+         (buffer (allocate (* 2 size)))
+         (length (call-windows "GetFullPathNameW"
+                               :pointer (foreign-string name) :int size
+                               :pointer buffer :pointer 0)))
+    (unless (< 0 length size)
+      (fail "~a isn't a valid name." name))
+    (substitute #\/ #\\ (lisp-string buffer length))))
+
+(defun file-attributes (name)
+  "Return an integer, or nil if there is no such file."
+  (let ((attributes (call-windows "GetFileAttributesW"
+                                  :pointer (foreign-string name))))
+    (and (/= attributes #xFFFFFFFF) attributes)))
+
+(defun directory-exists-p (name)
+  (let ((attributes (file-attributes name)))
+    (and attributes (logtest attributes #x10))))
+
+(defun find-program (name)
+  "Return the absolute name of the program, or nil."
+  (let ((directories (if (find-if (lambda (c) (find c "/\\:")) name)
+                         '(nil)
+                         (split-path (or (getenv "PATH") "")))))
+    (loop for directory in directories
+          do (loop for type in '("" ".exe")
+                   for file = (full-name (format nil "~@[~a/~]~a~a" directory
+                                                 name type))
+                   when (and (eql (mismatch ".exe" file :from-end t
+                                                        :test #'char-equal)
+                                  0)
+                             (file-attributes file)
+                             (not (directory-exists-p file)))
+                     do (return-from find-program file)))))
+
+(defun split-path (path)
+  (loop for start = 0 then (1+ end)
+        for end = (position #\; path :start start)
+        for directory = (string-trim "\" " (subseq path start end))
+        unless (string= directory "")
+          collect directory
+        while end))
+
+(defun quote-argument (argument)
+  "Quote ARGUMENT such that the C library of the new process understands it."
+  (with-output-to-string (out)
+    (let ((backslashes 0))
+      (flet ((backslashes (count)
+               (dotimes (i count) (write-char #\\ out))))
+        (write-char #\" out)
+        (loop for char across argument
+              do (case char
+                   (#\\ (incf backslashes))
+                   (t
+                    ;; They are only special before double quotes.
+                    (backslashes (if (char= char #\")
+                                     (1+ (* 2 backslashes))
+                                     backslashes))
+                    (setf backslashes 0)
+                    (write-char char out))))
+        (backslashes (* 2 backslashes))
+        (write-char #\" out)))))
+
+(defun open-inheritable (name access disposition)
+  "Return a handle that child processes can use."
+  (let ((handle (call-windows
+                 ("CreateFileW" :pointer)
+                 :pointer (foreign-string name) :int access
+                 :int 7                 ; others can read, write, and delete
+                 ;; SECURITY_ATTRIBUTES
+                 :pointer (foreign-struct 24 '(0 4 24) '(16 4 1))
+                 :int disposition :int #x80 :pointer 0)))
+    (when (= handle #xFFFFFFFFFFFFFFFF)
+      (fail "Can't open ~a (error ~d)." name (last-error)))
+    handle))
+
+(defun handle-list (&rest handles)
+  "Return a PROC_THREAD_ATTRIBUTE_LIST, so that only HANDLES are inherited.
+Otherwise, someone who reads our output from a pipe would wait for the
+new process, too."
+  (let ((size (allocate 8))
+        (array (allocate (* 8 (length handles)))))
+    (loop for handle in handles
+          for address from array by 8
+          do (poke address 8 handle))
+    (call-windows "InitializeProcThreadAttributeList"
+                  :pointer 0 :int 1 :int 0 :pointer size)
+    (let ((list (allocate (peek size 8))))
+      (when (or (zerop (call-windows "InitializeProcThreadAttributeList"
+                                     :pointer list :int 1 :int 0
+                                     :pointer size))
+                (zerop (call-windows "UpdateProcThreadAttribute"
+                                     :pointer list :int 0
+                                     :pointer #x20002 ; HANDLE_LIST
+                                     :pointer array
+                                     :pointer (* 8 (length handles))
+                                     :pointer 0 :pointer 0)))
+        (fail "Can't start a process (error ~d)." (last-error)))
+      list)))
+
+(defun spawn (command root log)
+  "Run COMMAND, a list, in the directory ROOT. Return the process or nil.
+It doesn't depend on the terminal. Its output goes to the file LOG."
+  (let* ((input (open-inheritable "NUL" #x80000000 3))
+         (output (open-inheritable log #x40000000 2))
+         (startup-info (foreign-struct
+                        112             ; STARTUPINFOEXW
+                        '(0 4 112)
+                        '(60 4 #x100)   ; STARTF_USESTDHANDLES
+                        (list 80 8 input)
+                        (list 88 8 output)
+                        (list 96 8 output)
+                        (list 104 8 (handle-list input output))))
+         (process-information (allocate 24)))
+    (flet ((create (flags)
+             (/= 0 (call-windows
+                    "CreateProcessW"
+                    :pointer (foreign-string (first command))
+                    :pointer (foreign-string
+                              (format nil "~{~a~^ ~}"
+                                      (mapcar #'quote-argument command)))
+                    :pointer 0 :pointer 0 :int 1
+                    ;; A console of its own, without a window.
+                    :int (logior #x08000000
+                                 #x00080000 ; STARTUPINFOEXW
+                                 flags)
+                    :pointer 0
+                    :pointer (foreign-string (substitute #\\ #\/ root))
+                    :pointer startup-info
+                    :pointer process-information))))
+      ;; Terminals and agents can put their processes in a job that is
+      ;; killed as a whole. Leave it, if that's allowed.
+      (and (or (create #x01000000)
+               (create 0))
+           (cons (peek (+ process-information 16) 4)
+                 (peek process-information 8))))))
+
+(defun process-pid (process)
+  (car process))
+
+(defun process-alive-p (process)
+  ;; It's still running if waiting for it times out.
+  (= #x102 (call-windows "WaitForSingleObject"
+                         :pointer (cdr process) :int 0)))
+
+(defun kill-process (process)
+  (call-windows "TerminateProcess" :pointer (cdr process) :int 1))
+
+) ; #+win32
+
+
 (defun existing-file (name)
   (let ((name (absolute-name name)))
     (with-open-file (stream (native-pathname name) :if-does-not-exist nil
@@ -725,7 +1036,9 @@ likewise in :REGISTRY.")
     name))
 
 (defun lisp-kind (program)
-  (let ((name (subseq program (1+ (or (position #\/ program :from-end t) -1)))))
+  (let ((name (string-downcase
+               (subseq program (1+ (or (position #\/ program :from-end t)
+                                       -1))))))
     (cond ((search "sbcl" name) :sbcl)
           ((search "miser" name) :miser)
           (t (fail "Don't know how to run ~a. The name should contain sbcl or ~
@@ -742,9 +1055,7 @@ likewise in :REGISTRY.")
                                  (- (length core) 4))
                             '("miser"))
                            (t '("sbcl")))))
-    (or (find-if (lambda (program)
-                   (run-shell "command -v \"$1\"" program))
-                 candidates)
+    (or (some #'find-program candidates)
         (fail "Can't find ~{~a~^ or ~}; see --lisp." candidates))))
 
 (defun lisp-command (options boot-file)
@@ -752,12 +1063,14 @@ likewise in :REGISTRY.")
   (let ((lisp (find-lisp options))
         (core (and (getf options :core)
                    (existing-file (getf options :core))))
-        (args (getf options :lisp-args)))
+        (args (getf options :lisp-args))
+        (boot "(swank-cli-boot::boot)"))
     (ecase (lisp-kind lisp)
       ;; All runtime options must precede the toplevel options.
       (:sbcl `(,lisp "--noinform" ,@(and core (list "--core" core))
-                     ,@args "--load" ,boot-file))
-      (:miser `(,lisp ,@(and core (list core)) ,@args "-l" ,boot-file)))))
+                     ,@args "--load" ,boot-file "--eval" ,boot))
+      (:miser `(,lisp ,@(and core (list core))
+                      ,@args "-l" ,boot-file "-e" ,boot)))))
 
 (defun portable-string (string)
   "Return a Lisp expression, as a string, that evaluates to STRING.
@@ -773,9 +1086,8 @@ It's plain ASCII, so it doesn't depend on the Lisp's default encoding."
   (cl:load (cl:funcall #+sbcl 'sb-ext:parse-native-namestring
                        #+miser 'miser-sys:parse-native-namestring
                        ~a)))
-\(cl:funcall (cl:intern \"BOOT\" :swank-cli-boot)
-            :name ~a
-            :root ~a)~%"
+\(cl:setf (cl:symbol-value (cl:intern \"*NAME*\" :swank-cli-boot)) ~a
+         (cl:symbol-value (cl:intern \"*ROOT*\" :swank-cli-boot)) ~a)~%"
             (portable-string (native-name (merge-pathnames "server.lisp"
                                                         *directory*)))
             (portable-string name)
@@ -784,21 +1096,6 @@ It's plain ASCII, so it doesn't depend on the Lisp's default encoding."
 (defun native-name (pathname)
   #+sbcl (sb-ext:native-namestring pathname)
   #+miser (miser-sys:native-namestring pathname))
-
-(defparameter *launch-script* "
-# $1: root  $2: log  $3: file for the PID  Others: the command
-cd \"$1\" || exit 1
-log=$2 pid=$3
-shift 3
-# Survive the terminal and the process group of whoever started us.
-if command -v setsid >/dev/null 2>&1; then
-    detach=setsid
-else
-    detach=nohup
-fi
-$detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
-    </dev/null >\"$log\" 2>&1 &
-")
 
 (defun file-contents (name)
   "Return the contents of the file or nil."
@@ -829,39 +1126,37 @@ $detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
                        (random (expt 36 8) (make-random-state t))))
          (log (format nil "~a.log" base))
          (boot-file (format nil "~a.lisp" base))
-         (pid-file (format nil "~a.pid" base))
          (command (lisp-command options boot-file))
-         (pid nil)
+         (known (mapcar (lambda (s) (getf s :id)) (read-sessions)))
+         (process nil)
          (exited nil)
          (session nil))
     (ensure-directories-exist directory)
     ;; The log could contain anything.
-    (run-shell "chmod 700 \"$1\"" (native-name directory))
+    #-win32 (run-shell "chmod 700 \"$1\"" (native-name directory))
     (write-boot-file boot-file name root)
     (unwind-protect
          (progn
-           (unless (apply #'run-shell *launch-script* root log pid-file command)
+           (setf process (spawn command root log))
+           (unless process
              (fail "Can't start ~a in ~a." (first command) root))
            (wait-until
             (let ((next-check 0))
               (lambda ()
-                (unless pid
-                  (setf pid (ignore-errors
-                             (parse-integer (file-contents pid-file)))))
-                (when pid
-                  (setf session (find pid (read-sessions)
-                                      :key (lambda (s) (getf s :pid))))
-                  (when (and (null session)
-                             (> (get-internal-real-time) next-check))
-                    (setf next-check (+ (get-internal-real-time)
-                                        internal-time-units-per-second)
-                          exited (not (run-shell "kill -0 \"$1\" 2>/dev/null"
-                                                 (princ-to-string pid))))))
+                (setf session (find-if (lambda (s)
+                                         (started-session-p s process name
+                                                            root known))
+                                       (read-sessions)))
+                (when (and (null session)
+                           (> (get-internal-real-time) next-check))
+                  (setf next-check (+ (get-internal-real-time)
+                                      internal-time-units-per-second)
+                        exited (not (process-alive-p process))))
                 (or session exited)))
             (getf options :start-timeout 120))
            (unless session
-             (when (and pid (not exited))
-               (run-shell "kill \"$1\"" (princ-to-string pid)))
+             (unless exited
+               (kill-process process))
              (fail "The Lisp ~:[wasn't ready in time, so it was killed~;exited ~
                     before it was ready~].~@[ Was ~a saved with its own ~
                     :toplevel? Then that must call (swank-cli:serve).~]~%~
@@ -869,19 +1164,29 @@ $detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
                    exited (getf options :core) log
                    (last-lines (or (file-contents log) "") 20)))
            (values session log))
-      (ignore-errors (delete-file (native-pathname boot-file)))
-      (ignore-errors (delete-file (native-pathname pid-file))))))
+      (ignore-errors (delete-file (native-pathname boot-file))))))
+
+(defun started-session-p (session process name root known)
+  "Is SESSION the one of the PROCESS that we've started?"
+  (declare (ignorable name root known))
+  (or (eql (getf session :pid) (process-pid process))
+      ;; On Windows, the program in $PATH could be a small one that starts
+      ;; the real Lisp.
+      #+win32
+      (and (not (member (getf session :id) known :test #'equal))
+           (equal (getf session :name) name)
+           (equal (normalize-directory (getf session :root))
+                  (normalize-directory root)))))
 
 (defun existing-directory (name)
   "Return the absolute name of a directory that must exist."
-  (let ((name (without-dots
-               (absolute-name
+  (let* ((home (getenv #+win32 "USERPROFILE" #-win32 "HOME"))
+         (name (full-name
                 ;; Shells don't expand this in --asdf-tree=~/src.
-                (if (and (eql 0 (search "~/" (format nil "~a/" name)))
-                         (getenv "HOME"))
-                    (format nil "~a~a" (getenv "HOME") (subseq name 1))
-                    name)))))
-    (unless (run-shell "test -d \"$1\"" name)
+                (if (and home (eql 0 (search "~/" (directory-form name))))
+                    (format nil "~a~a" home (subseq name 1))
+                    name))))
+    (unless (directory-exists-p name)
       (fail "There is no directory ~a." name))
     name))
 
@@ -910,15 +1215,10 @@ $detach /bin/sh -c 'echo $$ >\"$0\"; exec \"$@\"' \"$pid\" \"$@\" \\
       (prin1-to-string string))))
 
 (defun start (options)
-  #+(or win32 windows)
-  (fail "The start command doesn't work on Windows yet. Start the Lisp ~
-         yourself and evaluate there:~%  ~
-         (swank:swank-require :swank-cli) (swank-cli:serve)")
-  (let* ((root (normalize-directory
-                (without-dots
-                 (absolute-name (getf options :root (current-directory))))))
+  (let* ((root (directory-form
+                (full-name (getf options :root (current-directory)))))
          (sessions (remove-if-not #'alive-p (read-sessions)))
-         (same-root (remove root sessions
+         (same-root (remove (normalize-directory root) sessions
                             :test-not #'equal
                             :key (lambda (s)
                                    (normalize-directory (getf s :root)))))

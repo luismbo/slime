@@ -15,6 +15,7 @@
 #+sbcl (let ((*error-output* (make-broadcast-stream)))
          (require :sb-bsd-sockets))
 #+miser (require "miser-socket")
+#+(and miser win32) (require "miser-ffi")
 
 (defvar *directory* *load-truename*
   "The directory of this file; the name doesn't matter.")

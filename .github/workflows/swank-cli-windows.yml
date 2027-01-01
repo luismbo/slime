@@ -75,3 +75,8 @@ jobs:
       shell: pwsh
       timeout-minutes: 8
       run: ./test/swank-cli-windows-tests.ps1 ${{ matrix.server }} ${{ matrix.client }}
+    - name: Test the start command
+      if: always()
+      shell: pwsh
+      timeout-minutes: 8
+      run: ./test/swank-cli-windows-start-tests.ps1 ${{ matrix.server }} ${{ matrix.client }}

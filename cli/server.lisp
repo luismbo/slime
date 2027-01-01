@@ -77,7 +77,10 @@ This way, code that already refers to the old version still works."
     ;; So that the new contribs can be loaded.
     (setf *modules* (remove-if #'swank-p *modules* :key #'string))))
 
-(defun boot (&key name root)
+(defvar *name* nil "The name of the session.")
+(defvar *root* nil "The session's directory, a native name.")
+
+(defun boot (&aux (name *name*) (root *root*))
   "Serve requests forever."
   (ensure-swank)
   ;; This is already the process's directory, but a saved core can have
